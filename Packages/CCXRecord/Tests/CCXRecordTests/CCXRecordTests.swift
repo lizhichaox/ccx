@@ -1895,7 +1895,8 @@ struct CCXRecordTests {
         try RecordingFileSecurity.ensureSecureStagingDirectory(at: root)
         defer { try? fm.removeItem(at: root) }
 
-        // 1. Large 1280x832 region retains full 900-frame budget (not clamped to 63 by 256MB RAM cap).
+        // 1. Large 1280x832 region retains full 900-frame budget (not clamped to 63 by 256MB RAM cap),
+        //    and its unlinked F_NOCACHE spool descriptor leaves zero visible .spool file on disk.
         let largeURL = root.appendingPathComponent("CCX-Rec-large.gif")
         let largeEncoder = try GifRecordingEncoder(
             outputURL: largeURL,
@@ -1905,13 +1906,19 @@ struct CCXRecordTests {
         #expect(largeEncoder.maxFrames == GifRecordingEncoder.defaultMaxFrameCount)
         let largeSpoolURL = largeEncoder.spoolFileURLForTesting
         var st = stat()
-        #expect(lstat(largeSpoolURL.path, &st) == 0 && (st.st_mode & 0o777) == 0o600)
+        #expect(lstat(largeSpoolURL.path, &st) != 0 && errno == ENOENT)
+        let openSpoolInfo = await largeEncoder.debugSpoolDescriptorInfo()
+        #expect(openSpoolInfo.isOpen)
+        #expect(openSpoolInfo.permissions == 0o600)
+        #expect(openSpoolInfo.linkCount == 0)
         largeEncoder.cancel()
         #expect(await largeEncoder.debugIsDestinationReleased())
+        let closedSpoolInfo = await largeEncoder.debugSpoolDescriptorInfo()
+        #expect(!closedSpoolInfo.isOpen)
         #expect(!fm.fileExists(atPath: largeURL.path))
         #expect(!fm.fileExists(atPath: largeSpoolURL.path))
 
-        // 2. Multi-frame 320x240 BGRA spool -> valid GIF with exact frame count, 0600 permissions, and cleaned spool.
+        // 2. Multi-frame 320x240 BGRA spool -> valid GIF with exact frame count, 0600 permissions, and zero on-disk .spool path.
         let animURL = root.appendingPathComponent("CCX-Rec-anim.gif")
         let animEncoder = try GifRecordingEncoder(
             outputURL: animURL,
@@ -1919,6 +1926,7 @@ struct CCXRecordTests {
             fps: 30
         )
         let animSpoolURL = animEncoder.spoolFileURLForTesting
+        #expect(!fm.fileExists(atPath: animSpoolURL.path))
         for idx in 0..<24 {
             let r = UInt8((idx * 29 + 20) % 256)
             let g = UInt8(255 - ((idx * 10) % 256))
@@ -1926,9 +1934,14 @@ struct CCXRecordTests {
             let pb = try #require(makeTestBGRAPixelBuffer(width: 320, height: 240, r: r, g: g, b: b))
             animEncoder.appendVideo(pixelBuffer: pb, pts: CMTime(value: CMTimeValue(idx), timescale: 30))
         }
+        #expect(!fm.fileExists(atPath: animSpoolURL.path))
+        let animOpenInfo = await animEncoder.debugSpoolDescriptorInfo()
+        #expect(animOpenInfo.isOpen && animOpenInfo.permissions == 0o600 && animOpenInfo.linkCount == 0)
         let summary = try await animEncoder.finish()
         #expect(summary.frameCount == 24)
         #expect(await animEncoder.debugIsDestinationReleased())
+        let animClosedInfo = await animEncoder.debugSpoolDescriptorInfo()
+        #expect(!animClosedInfo.isOpen)
         #expect(!fm.fileExists(atPath: animSpoolURL.path))
         #expect(lstat(animURL.path, &st) == 0 && (st.st_mode & 0o777) == 0o600)
 
@@ -2139,6 +2152,448 @@ struct CCXRecordTests {
                 #expect(triggered == ["save", "reveal", "quickSave", "copy", "discard"])
             }
         }
+    }
+
+    @Test @MainActor func saveAsCancelRecoveryPreservesRecordingAndRestoresHUD() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ccx-save-cancel-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let suiteName = "CCXRecordSaveCancel-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let region = RecordingRegion(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            localRect: CGRect(x: 100, y: 100, width: 420, height: 280),
+            screenRect: CGRect(x: 100, y: 100, width: 420, height: 280),
+            scale: 2
+        )
+        let stagedURL = root.appendingPathComponent("CCX-Rec-save-cancel.mp4")
+        let payload = Data("staged-video-payload".utf8)
+        try payload.write(to: stagedURL)
+        let result = RecordingResult(
+            fileURL: stagedURL,
+            format: .mp4,
+            duration: 5.0,
+            fileSizeBytes: Int64(payload.count),
+            pixelSize: CGSize(width: 840, height: 560),
+            screenRect: region.screenRect
+        )
+
+        let coordinator = RecordingCoordinator(settingsStore: RecordingSettingsStore(defaults: defaults))
+        var outcomes: [RecordingOutcome] = []
+        var saveRequests: [(result: RecordingResult, complete: @MainActor (Bool) -> Void)] = []
+        var discardPrompts = 0
+        coordinator.confirmDiscardHandler = {
+            discardPrompts += 1
+            return true
+        }
+        coordinator.onRequestSavePanel = { requestedResult, complete in
+            saveRequests.append((requestedResult, complete))
+        }
+
+        coordinator.startSession(region: region) { outcomes.append($0) }
+        coordinator.setStagedFileURLForTesting(stagedURL)
+        coordinator.setPhaseForTesting(.completed(result))
+        coordinator.refreshChromeForTesting()
+
+        let controlPanel = try #require(coordinator.controlPanelForTesting)
+        let controlWin = controlPanel.windowNumber
+        #expect(controlPanel.isVisible)
+
+        // 1. Trigger Save As via Cmd+S: session stays active, control HUD hides, save is in flight.
+        if controlWin > 0 {
+            #expect(coordinator.handleLocalKeyDown(keyCode: 1, modifiers: [.command], chars: "s", windowNumber: controlWin, isEditingText: false))
+        } else {
+            controlPanel.onSave?()
+        }
+        #expect(saveRequests.count == 1)
+        #expect(saveRequests[0].result == result)
+        #expect(coordinator.isSessionActive)
+        #expect(coordinator.isSavePanelInFlightForTesting)
+        #expect(controlPanel.alphaValue == 0)
+        #expect(controlPanel.ignoresMouseEvents)
+        #expect(!controlPanel.isVisible)
+        #expect(outcomes.isEmpty)
+
+        // 2. Duplicate save / copy / quickSave / discard triggers are ignored while Save As is in flight.
+        controlPanel.onSave?()
+        controlPanel.onCopy?()
+        controlPanel.onQuickSave?()
+        controlPanel.onDiscard?()
+        if controlWin > 0 {
+            #expect(!coordinator.handleLocalKeyDown(keyCode: 1, modifiers: [.command], chars: "s", windowNumber: controlWin, isEditingText: false))
+            #expect(!coordinator.handleLocalKeyDown(keyCode: 53, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+            #expect(!coordinator.handleLocalKeyDown(keyCode: 13, modifiers: [.command], chars: "w", windowNumber: controlWin, isEditingText: false))
+        }
+        #expect(saveRequests.count == 1)
+        #expect(discardPrompts == 0)
+        #expect(coordinator.isSessionActive)
+        #expect(outcomes.isEmpty)
+        #expect(try Data(contentsOf: stagedURL) == payload)
+
+        // 3. Cancel in Save As (didSave == false): restores completed HUD and keeps recording file untouched.
+        saveRequests[0].complete(false)
+        #expect(coordinator.isSessionActive)
+        #expect(!coordinator.isSavePanelInFlightForTesting)
+        #expect(coordinator.phase == .completed(result))
+        #expect(controlPanel.alphaValue == 1)
+        #expect(!controlPanel.ignoresMouseEvents)
+        #expect(controlPanel.isVisible)
+        #expect(outcomes.isEmpty)
+        #expect(try Data(contentsOf: stagedURL) == payload)
+
+        // Calling a stale completion closure a second time is a safe no-op.
+        saveRequests[0].complete(true)
+        #expect(coordinator.isSessionActive)
+        #expect(outcomes.isEmpty)
+
+        // 4. Re-triggering Save As after cancel and confirming (didSave == true) tears down without deleting file or re-firing .save.
+        controlPanel.onSave?()
+        #expect(saveRequests.count == 2)
+        #expect(coordinator.isSavePanelInFlightForTesting)
+        saveRequests[1].complete(true)
+        #expect(!coordinator.isSessionActive)
+        #expect(!coordinator.isSavePanelInFlightForTesting)
+        #expect(outcomes.count == 1)
+        if case .cancelled? = outcomes.first {
+            // Expected: avoids double-presenting Save As in AppDelegate while ending session tokens.
+        } else {
+            Issue.record("Expected .cancelled teardown outcome after external Save As succeeded, got \(outcomes)")
+        }
+        #expect(try Data(contentsOf: stagedURL) == payload)
+
+        // 5. Legacy fallback when onRequestSavePanel == nil still emits .save(result) and keeps staged file.
+        let legacyCoordinator = RecordingCoordinator(settingsStore: RecordingSettingsStore(defaults: defaults))
+        var legacyOutcomes: [RecordingOutcome] = []
+        legacyCoordinator.startSession(region: region) { legacyOutcomes.append($0) }
+        legacyCoordinator.setStagedFileURLForTesting(stagedURL)
+        legacyCoordinator.setPhaseForTesting(.completed(result))
+        legacyCoordinator.controlPanelForTesting?.onSave?()
+        #expect(!legacyCoordinator.isSessionActive)
+        #expect(legacyOutcomes.count == 1)
+        if case .save(let savedResult)? = legacyOutcomes.first {
+            #expect(savedResult == result)
+        } else {
+            Issue.record("Expected legacy .save outcome when onRequestSavePanel is nil")
+        }
+        #expect(try Data(contentsOf: stagedURL) == payload)
+    }
+
+    @Test @MainActor func discardConfirmationGuardsLiveAndCompletedSessionsWhileReadyAndCountdownCancelInstantly() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ccx-discard-confirm-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let suiteName = "CCXRecordDiscardConfirm-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let region = RecordingRegion(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            localRect: CGRect(x: 100, y: 100, width: 400, height: 300),
+            screenRect: CGRect(x: 100, y: 100, width: 400, height: 300),
+            scale: 2
+        )
+
+        func makeCoordinator(shouldConfirm: @escaping () -> Bool, promptCounter: @escaping () -> Void) -> RecordingCoordinator {
+            let coordinator = RecordingCoordinator(settingsStore: RecordingSettingsStore(defaults: defaults))
+            coordinator.confirmDiscardHandler = {
+                promptCounter()
+                return shouldConfirm()
+            }
+            return coordinator
+        }
+
+        // 1. .ready and .countdown cancel instantly on Esc, Cmd+W, and X button without prompting.
+        for instantPhase in [RecordingPhase.ready, RecordingPhase.countdown(remaining: 3)] {
+            for trigger in ["esc", "cmdW", "button"] {
+                var prompts = 0
+                let coordinator = makeCoordinator(shouldConfirm: { false }, promptCounter: { prompts += 1 })
+                coordinator.startSession(region: region) { _ in }
+                coordinator.setPhaseForTesting(instantPhase)
+                let controlPanel = try #require(coordinator.controlPanelForTesting)
+                let controlWin = controlPanel.windowNumber
+                switch trigger {
+                case "esc":
+                    if controlWin > 0 {
+                        #expect(coordinator.handleLocalKeyDown(keyCode: 53, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+                    } else {
+                        coordinator.requestDiscardActiveSession()
+                    }
+                case "cmdW":
+                    if controlWin > 0 {
+                        #expect(coordinator.handleLocalKeyDown(keyCode: 13, modifiers: [.command], chars: "w", windowNumber: controlWin, isEditingText: false))
+                    } else {
+                        coordinator.requestDiscardActiveSession()
+                    }
+                default:
+                    controlPanel.onCancel?()
+                }
+                #expect(prompts == 0)
+                #expect(!coordinator.isSessionActive)
+            }
+        }
+
+        // 2. .recording and .paused under 2.0s cancel instantly without prompting.
+        for shortPhase in [RecordingPhase.recording, RecordingPhase.paused] {
+            var prompts = 0
+            let coordinator = makeCoordinator(shouldConfirm: { false }, promptCounter: { prompts += 1 })
+            coordinator.startSession(region: region) { _ in }
+            coordinator.setPhaseForTesting(shortPhase)
+            coordinator.setElapsedSecondsForTesting(1.9)
+            coordinator.controlPanelForTesting?.onCancel?()
+            #expect(prompts == 0)
+            #expect(!coordinator.isSessionActive)
+        }
+
+        // 3. .recording and .paused at >= 2.0s prompt on Esc, Cmd+W, and X button.
+        for longPhase in [RecordingPhase.recording, RecordingPhase.paused] {
+            var prompts = 0
+            var allowDiscard = false
+            let coordinator = makeCoordinator(shouldConfirm: { allowDiscard }, promptCounter: { prompts += 1 })
+            let stagedURL = root.appendingPathComponent("CCX-Rec-live-\(UUID().uuidString).mp4")
+            try Data("live".utf8).write(to: stagedURL)
+            coordinator.startSession(region: region) { _ in }
+            coordinator.setStagedFileURLForTesting(stagedURL)
+            coordinator.setPhaseForTesting(longPhase)
+            coordinator.setElapsedSecondsForTesting(2.0)
+
+            let controlPanel = try #require(coordinator.controlPanelForTesting)
+            let controlWin = controlPanel.windowNumber
+            if controlWin > 0 {
+                #expect(coordinator.handleLocalKeyDown(keyCode: 53, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+                #expect(coordinator.handleLocalKeyDown(keyCode: 13, modifiers: [.command], chars: "w", windowNumber: controlWin, isEditingText: false))
+            }
+            controlPanel.onCancel?()
+            #expect(prompts == (controlWin > 0 ? 3 : 1))
+            #expect(coordinator.isSessionActive)
+            #expect(fm.fileExists(atPath: stagedURL.path))
+
+            allowDiscard = true
+            controlPanel.onCancel?()
+            #expect(!coordinator.isSessionActive)
+            #expect(!fm.fileExists(atPath: stagedURL.path))
+        }
+
+        // 4. .completed always prompts on Esc, Cmd+W, and X button regardless of short duration.
+        do {
+            var prompts = 0
+            var allowDiscard = false
+            let coordinator = makeCoordinator(shouldConfirm: { allowDiscard }, promptCounter: { prompts += 1 })
+            let stagedURL = root.appendingPathComponent("CCX-Rec-completed-\(UUID().uuidString).mp4")
+            try Data("completed".utf8).write(to: stagedURL)
+            let completed = RecordingResult(
+                fileURL: stagedURL,
+                format: .mp4,
+                duration: 0.4,
+                fileSizeBytes: 9,
+                pixelSize: CGSize(width: 800, height: 600),
+                screenRect: region.screenRect
+            )
+            coordinator.startSession(region: region) { _ in }
+            coordinator.setStagedFileURLForTesting(stagedURL)
+            coordinator.setPhaseForTesting(.completed(completed))
+
+            let controlPanel = try #require(coordinator.controlPanelForTesting)
+            let controlWin = controlPanel.windowNumber
+            if controlWin > 0 {
+                #expect(coordinator.handleLocalKeyDown(keyCode: 53, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+                #expect(coordinator.handleLocalKeyDown(keyCode: 13, modifiers: [.command], chars: "w", windowNumber: controlWin, isEditingText: false))
+            }
+            controlPanel.onDiscard?()
+            #expect(prompts == (controlWin > 0 ? 3 : 1))
+            #expect(coordinator.isSessionActive)
+            #expect(fm.fileExists(atPath: stagedURL.path))
+
+            allowDiscard = true
+            controlPanel.onDiscard?()
+            #expect(!coordinator.isSessionActive)
+            #expect(!fm.fileExists(atPath: stagedURL.path))
+        }
+    }
+
+    @Test @MainActor func countdownEmitsMenuBarCountdownStatusAndSkipsOnReturnOrSpace() async throws {
+        // Model formatting invariants for countdown vs elapsed status.
+        let countdownStatus = RecordingMenuBarStatus(isPaused: false, elapsedSeconds: 0, format: .mp4, countdownRemaining: 3)
+        #expect(countdownStatus.isCountingDown)
+        #expect(countdownStatus.formattedElapsed == "3…")
+        let nonPositiveCountdown = RecordingMenuBarStatus(isPaused: false, elapsedSeconds: 12, format: .mp4, countdownRemaining: 0)
+        #expect(!nonPositiveCountdown.isCountingDown)
+        #expect(nonPositiveCountdown.countdownRemaining == nil)
+        #expect(nonPositiveCountdown.formattedElapsed == "00:12")
+
+        let suiteName = "CCXRecordCountdownSkip-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = RecordingSettingsStore(defaults: defaults)
+        store.save(RecordingSettings(format: .gif, countdownSeconds: 3))
+
+        let region = RecordingRegion(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            localRect: CGRect(x: 100, y: 100, width: 320, height: 240),
+            screenRect: CGRect(x: 100, y: 100, width: 320, height: 240),
+            scale: 2
+        )
+
+        // 1. Full countdown emits 3…, 2…, 1… through onStatusChanged and then starts capture once.
+        do {
+            let coordinator = RecordingCoordinator(settingsStore: store)
+            coordinator.countdownStepDurationForTesting = .milliseconds(25)
+            var statuses: [RecordingMenuBarStatus?] = []
+            var captureStarts = 0
+            coordinator.onStatusChanged = { statuses.append($0) }
+            coordinator.startCaptureHandlerForTesting = { _, _ in captureStarts += 1 }
+
+            coordinator.startSession(region: region) { _ in }
+            coordinator.controlPanelForTesting?.onStart?()
+
+            for _ in 0..<40 where captureStarts == 0 {
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(captureStarts == 1)
+
+            let countdownTexts = statuses.compactMap { status -> String? in
+                guard let status, status.isCountingDown else { return nil }
+                return status.formattedElapsed
+            }
+            #expect(countdownTexts == ["3…", "2…", "1…"])
+            coordinator.cancelActiveSession()
+            let finalStatus = try #require(statuses.last)
+            #expect(finalStatus == nil)
+        }
+
+        // 2. Pressing Return (36), Keypad Enter (76), or Space (49) with empty modifiers skips remaining countdown immediately.
+        for skipKeyCode: UInt16 in [36, 76, 49] {
+            let coordinator = RecordingCoordinator(settingsStore: store)
+            coordinator.countdownStepDurationForTesting = .seconds(10)
+            var statuses: [RecordingMenuBarStatus?] = []
+            var captureStarts = 0
+            coordinator.onStatusChanged = { statuses.append($0) }
+            coordinator.startCaptureHandlerForTesting = { _, _ in captureStarts += 1 }
+
+            coordinator.startSession(region: region) { _ in }
+            coordinator.controlPanelForTesting?.onStart?()
+
+            for _ in 0..<30 where coordinator.phase != .countdown(remaining: 3) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(coordinator.phase == .countdown(remaining: 3))
+            let latestStatus = statuses.compactMap { $0 }.last
+            #expect(latestStatus?.countdownRemaining == 3)
+            #expect(latestStatus?.formattedElapsed == "3…")
+
+            let controlWin = try #require(coordinator.controlPanelWindowNumberForTesting)
+            #expect(controlWin > 0)
+
+            // Modified Return/Space must NOT skip countdown.
+            #expect(!coordinator.handleLocalKeyDown(keyCode: skipKeyCode, modifiers: [.command], chars: "", windowNumber: controlWin, isEditingText: false))
+            #expect(captureStarts == 0)
+
+            // Unmodified Return/Space immediately launches capture once (no double-start on repeat press).
+            #expect(coordinator.handleLocalKeyDown(keyCode: skipKeyCode, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+            #expect(captureStarts == 1)
+            #expect(coordinator.handleLocalKeyDown(keyCode: skipKeyCode, modifiers: [], chars: "", windowNumber: controlWin, isEditingText: false))
+            #expect(captureStarts == 1)
+
+            coordinator.cancelActiveSession()
+        }
+    }
+
+    @Test @MainActor func displayDisconnectHidesBorderPanelAndSkipsStaleRedraws() throws {
+        let suiteName = "CCXRecordDisconnectBorder-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let region = RecordingRegion(
+            displayID: 888_888,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 120, width: 640, height: 480),
+            screenRect: CGRect(x: 120, y: 120, width: 640, height: 480),
+            scale: 2
+        )
+
+        for activePhase in [RecordingPhase.recording, RecordingPhase.paused] {
+            let coordinator = RecordingCoordinator(settingsStore: RecordingSettingsStore(defaults: defaults))
+            var stopCalls = 0
+            coordinator.screenLookupForTesting = { _ in nil }
+            coordinator.stopHandlerForTesting = { stopCalls += 1 }
+
+            coordinator.startSession(region: region) { _ in }
+            let borderPanel = try #require(coordinator.borderPanelForTesting)
+            #expect(borderPanel.isVisible)
+            coordinator.setPhaseForTesting(activePhase)
+            coordinator.refreshChromeForTesting()
+
+            coordinator.triggerScreenParametersChangedForTesting()
+
+            #expect(stopCalls == 1)
+            #expect(coordinator.isBorderHiddenForDisconnectedDisplayForTesting)
+            #expect(!borderPanel.isVisible)
+
+            let renderCountAtDisconnect = borderPanel.renderCountForTesting
+            coordinator.setPhaseForTesting(.finalizing)
+            coordinator.refreshChromeForTesting()
+            #expect(borderPanel.renderCountForTesting == renderCountAtDisconnect)
+            #expect(!borderPanel.isVisible)
+
+            coordinator.cancelActiveSession()
+        }
+    }
+
+    @Test func restrictedSpoolFileUnlinksImmediatelySupportsFNoCacheIOAndRejectsSymlinks() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ccx-spool-sec-\(UUID().uuidString)", isDirectory: true)
+        try RecordingFileSecurity.ensureSecureStagingDirectory(at: root)
+        defer { try? fm.removeItem(at: root) }
+
+        let spoolURL = root.appendingPathComponent(".CCX-Rec-test.gif.spool")
+        let fd = try RecordingFileSecurity.createRestrictedSpoolFile(at: spoolURL)
+        defer { _ = Darwin.close(fd) }
+
+        // Directory entry is unlinked immediately while the open fd retains a 0600 anonymous inode.
+        var pathStat = stat()
+        #expect(lstat(spoolURL.path, &pathStat) != 0 && errno == ENOENT)
+
+        var fdStat = stat()
+        #expect(fstat(fd, &fdStat) == 0)
+        #expect((fdStat.st_mode & S_IFMT) == S_IFREG)
+        #expect((fdStat.st_mode & 0o777) == 0o600)
+        #expect(fdStat.st_nlink == 0)
+        #expect(fdStat.st_uid == getuid())
+
+        // Write and pread arbitrary non-page-aligned bytes cleanly through the unlinked F_NOCACHE fd.
+        let payload = Data((0..<13_579).map { UInt8(($0 &* 37 &+ 11) & 0xFF) })
+        let written = payload.withUnsafeBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.write(fd, base, payload.count)
+        }
+        #expect(written == payload.count)
+
+        var readBack = [UInt8](repeating: 0, count: payload.count)
+        let readCount = readBack.withUnsafeMutableBytes { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.pread(fd, base, payload.count, 0)
+        }
+        #expect(readCount == payload.count)
+        #expect(Data(readBack) == payload)
+
+        // Symlink at spool path is still rejected without touching the symlink target.
+        let victim = root.appendingPathComponent("victim.dat")
+        try Data("intact".utf8).write(to: victim)
+        let symlinkSpool = root.appendingPathComponent(".CCX-Rec-link.gif.spool")
+        try fm.createSymbolicLink(at: symlinkSpool, withDestinationURL: victim)
+        #expect(throws: Error.self) {
+            _ = try RecordingFileSecurity.createRestrictedSpoolFile(at: symlinkSpool)
+        }
+        #expect(try Data(contentsOf: victim) == Data("intact".utf8))
     }
 }
 

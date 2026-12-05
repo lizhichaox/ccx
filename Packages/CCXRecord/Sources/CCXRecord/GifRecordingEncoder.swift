@@ -11,8 +11,9 @@ import UniformTypeIdentifiers
 /// Disk-spooled animated GIF encoder backed by ImageIO (`CGImageDestination`).
 ///
 /// Unique downscaled BGRA frames are fingerprinted directly from locked pixel buffers
-/// (both 1:1 and scaled paths) and streamed sequentially to a private `0600` temporary
-/// spool file with O(1) resident memory, then assembled into the final GIF at `finish()`.
+/// (both 1:1 and scaled paths) and streamed sequentially to an unlinked, `F_NOCACHE`,
+/// `0600` temporary spool file descriptor with O(1) resident memory, then assembled into
+/// the final GIF at `finish()`.
 public final class GifRecordingEncoder: @unchecked Sendable {
     public static let defaultMaxFrameCount = 900
     /// 4 GiB disk spool budget (decoupled from process RAM so large screen areas keep full 900 frames).
@@ -81,7 +82,6 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     public let maxFrames: Int
 
     private var spoolFD: Int32 = -1
-    private var ownsSpoolFile = false
     private var nextSpoolOffset: Int64 = 0
     private var spoolScratch: [UInt8] = []
     private var spooledFrames: [SpooledFrameMeta] = []
@@ -165,7 +165,6 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         try RecordingFileSecurity.createRestrictedEmptyFile(at: outputURL)
         do {
             self.spoolFD = try RecordingFileSecurity.createRestrictedSpoolFile(at: self.spoolURL)
-            self.ownsSpoolFile = true
         } catch {
             RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
             throw error
@@ -176,10 +175,6 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         if spoolFD >= 0 {
             _ = Darwin.close(spoolFD)
             spoolFD = -1
-        }
-        if ownsSpoolFile {
-            RecordingFileSecurity.removeRegularFileIfPresent(at: spoolURL)
-            ownsSpoolFile = false
         }
     }
 
@@ -435,7 +430,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
                     }
                 }
 
-                self.closeAndRemoveSpool()
+                self.closeSpool()
                 if let streamError {
                     self.cleanupFinalizeArtifacts(removeOutput: true)
                     self.finishedError = streamError
@@ -498,20 +493,33 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         spoolScratch.removeAll(keepingCapacity: false)
         destination = nil
         lazyScaleContext = nil
-        closeAndRemoveSpool()
+        closeSpool()
         if removeOutput {
             RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
         }
     }
 
-    private func closeAndRemoveSpool() {
+    private func closeSpool() {
         if spoolFD >= 0 {
             _ = Darwin.close(spoolFD)
             spoolFD = -1
         }
-        if ownsSpoolFile {
-            RecordingFileSecurity.removeRegularFileIfPresent(at: spoolURL)
-            ownsSpoolFile = false
+    }
+
+    func debugSpoolDescriptorInfo() async -> (isOpen: Bool, permissions: mode_t, linkCount: Int) {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, self.spoolFD >= 0 else {
+                    continuation.resume(returning: (false, 0, 0))
+                    return
+                }
+                var st = stat()
+                guard fstat(self.spoolFD, &st) == 0 else {
+                    continuation.resume(returning: (false, 0, 0))
+                    return
+                }
+                continuation.resume(returning: (true, st.st_mode & 0o777, Int(st.st_nlink)))
+            }
         }
     }
 

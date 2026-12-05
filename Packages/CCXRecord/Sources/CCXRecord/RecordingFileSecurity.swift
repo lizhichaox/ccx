@@ -191,8 +191,10 @@ enum RecordingFileSecurity {
         _ = fchmod(fd, 0o600)
     }
 
-    /// Atomically creates a private `0600` read/write spool file at `url` (replacing any stale
-    /// regular file at that path) and returns the open descriptor.
+    /// Atomically creates an unlinked, private `0600` read/write spool file at `url` (replacing any
+    /// stale regular file at that path), disables OS page-cache retention via `F_NOCACHE`, and
+    /// immediately unlinks the directory entry so the kernel reclaims disk blocks automatically on
+    /// close or crash with zero path exposure.
     static func createRestrictedSpoolFile(at url: URL) throws -> Int32 {
         try validateOutputURLForWriting(url)
         let (parentFD, fileName) = try openParentDirectory(for: url)
@@ -209,6 +211,17 @@ enum RecordingFileSecurity {
             )
         }
         _ = fchmod(fd, 0o600)
+        _ = fcntl(fd, F_NOCACHE, 1)
+        if unlinkat(parentFD, fileName, 0) != 0 && errno != ENOENT {
+            let reason = String(cString: strerror(errno))
+            _ = Darwin.close(fd)
+            throw RecordingError.writerInitializationFailed(
+                CCXL10n.text(
+                    "Could not unlink recording spool file: \(reason)",
+                    zh: "无法解除录屏缓存文件链接：\(reason)"
+                )
+            )
+        }
         return fd
     }
 

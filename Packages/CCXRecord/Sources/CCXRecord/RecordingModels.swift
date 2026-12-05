@@ -409,20 +409,34 @@ public enum RecordingPhase: Equatable, Sendable {
     case completed(RecordingResult)
 }
 
-/// Lightweight status summary mirrored into the menu bar controller while recording.
+/// Lightweight status summary mirrored into the menu bar controller while recording or counting down.
 public struct RecordingMenuBarStatus: Equatable, Sendable {
     public let isPaused: Bool
     public let elapsedSeconds: TimeInterval
     public let format: RecordingFormat
+    public let countdownRemaining: Int?
 
-    public init(isPaused: Bool, elapsedSeconds: TimeInterval, format: RecordingFormat) {
+    public init(
+        isPaused: Bool,
+        elapsedSeconds: TimeInterval,
+        format: RecordingFormat,
+        countdownRemaining: Int? = nil
+    ) {
         self.isPaused = isPaused
         self.elapsedSeconds = elapsedSeconds
         self.format = format
+        self.countdownRemaining = countdownRemaining.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    public var isCountingDown: Bool {
+        countdownRemaining != nil
     }
 
     public var formattedElapsed: String {
-        RecordingResult.formatDuration(elapsedSeconds)
+        if let countdownRemaining {
+            return "\(countdownRemaining)…"
+        }
+        return RecordingResult.formatDuration(elapsedSeconds)
     }
 }
 

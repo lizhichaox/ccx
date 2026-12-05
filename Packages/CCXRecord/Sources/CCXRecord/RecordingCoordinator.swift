@@ -11,10 +11,21 @@ import ScreenCaptureKit
 @MainActor
 public final class RecordingCoordinator {
     private static let logger = Logger(subsystem: "com.lizhichaox.ccx", category: "RecordingCoordinator")
+    private static let discardConfirmationThresholdSeconds: TimeInterval = 2.0
     private nonisolated static let activeStagedURLs = OSAllocatedUnfairLock<Set<URL>>(initialState: [])
 
     public var onStatusChanged: ((RecordingMenuBarStatus?) -> Void)?
     public var onNotice: ((String, String) -> Void)?
+    /// Optional Save As delegate invoked when the user chooses Save As (`⌘S` or Save button)
+    /// from the `.completed` HUD.
+    ///
+    /// While in flight, the session stays active with the completed control panel temporarily hidden
+    /// and duplicate actions ignored. Invoke the completion closure on `@MainActor` with `true` once
+    /// the save is confirmed/handed off (tearing down the session with `.cancelled` and
+    /// `deleteStagedFile: false` so `result.fileURL` stays intact without re-triggering `.save`),
+    /// or `false` if the user cancels the save dialog (restoring the completed HUD with
+    /// `result.fileURL` preserved). When `nil`, Save As falls back to legacy `.save(result)` output.
+    public var onRequestSavePanel: ((RecordingResult, @escaping @MainActor (Bool) -> Void) -> Void)?
 
     public private(set) var isSessionActive = false
     public private(set) var phase: RecordingPhase = .ready
@@ -40,6 +51,12 @@ public final class RecordingCoordinator {
     nonisolated(unsafe) private var stagedFileURL: URL?
 
     private var isStartingRecording = false
+    private var isSavePanelInFlight = false
+    private var savePanelRequestID: UInt64 = 0
+    private var isDiscardConfirmationInFlight = false
+    private var pendingCountdownSettings: RecordingSettings?
+    private var hasLaunchedCaptureForCurrentStart = false
+    private var isBorderHiddenForDisconnectedDisplay = false
     nonisolated(unsafe) private var countdownTask: Task<Void, Never>?
     private var accumulatedElapsed: TimeInterval = 0
     private var activeSegmentStartTime: TimeInterval?
@@ -116,6 +133,12 @@ public final class RecordingCoordinator {
         self.effectiveSettings = nil
         self.phase = .ready
         self.isStartingRecording = false
+        self.isSavePanelInFlight = false
+        self.savePanelRequestID &+= 1
+        self.isDiscardConfirmationInFlight = false
+        self.pendingCountdownSettings = nil
+        self.hasLaunchedCaptureForCurrentStart = false
+        self.isBorderHiddenForDisconnectedDisplay = false
         self.accumulatedElapsed = 0
         self.activeSegmentStartTime = nil
         self.lastEmittedElapsedSecond = nil
@@ -157,12 +180,12 @@ public final class RecordingCoordinator {
         control.onStart = { [weak self] in self?.beginRecording() }
         control.onTogglePause = { [weak self] in self?.togglePause() }
         control.onStop = { [weak self] in self?.stopActiveRecording() }
-        control.onCancel = { [weak self] in self?.cancelActiveSession() }
+        control.onCancel = { [weak self] in self?.requestUserDiscard() }
         control.onCopy = { [weak self] in self?.emitCompleted(.copy) }
         control.onSave = { [weak self] in self?.emitCompleted(.save) }
         control.onQuickSave = { [weak self] in self?.emitCompleted(.quickSave) }
         control.onReveal = { [weak self] in self?.emitCompleted(.reveal) }
-        control.onDiscard = { [weak self] in self?.cancelActiveSession() }
+        control.onDiscard = { [weak self] in self?.requestUserDiscard() }
 
         self.borderPanel = border
         self.controlPanel = control
@@ -264,12 +287,69 @@ public final class RecordingCoordinator {
         }
     }
 
+    /// Requests discarding the active session with user confirmation when a live recording
+    /// has reached 2 seconds or a completed recording has not yet been saved.
+    public func requestDiscardActiveSession() {
+        requestUserDiscard()
+    }
+
     public func cancelActiveSession() {
         guard isSessionActive else { return }
         tearDown(outcome: .cancelled, deleteStagedFile: true)
     }
 
     // MARK: - Private Recording Flow
+
+    private var requiresDiscardConfirmation: Bool {
+        switch phase {
+        case .completed:
+            true
+        case .recording, .paused:
+            currentElapsedSeconds() >= Self.discardConfirmationThresholdSeconds
+        case .ready, .countdown, .finalizing:
+            false
+        }
+    }
+
+    private func requestUserDiscard() {
+        guard isSessionActive, !isSavePanelInFlight, !isDiscardConfirmationInFlight else { return }
+        if requiresDiscardConfirmation {
+            let generation = sessionGeneration
+            let currentPhase = phase
+            isDiscardConfirmationInFlight = true
+            let confirmed = confirmDiscardHandler?() ?? Self.presentDiscardConfirmationAlert(for: currentPhase)
+            isDiscardConfirmationInFlight = false
+            guard isSessionActive, sessionGeneration == generation else { return }
+            guard confirmed else {
+                controlPanel?.makeKeyAndOrderFront(nil)
+                return
+            }
+        }
+        tearDown(outcome: .cancelled, deleteStagedFile: true)
+    }
+
+    private static func presentDiscardConfirmationAlert(for phase: RecordingPhase) -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = CCXL10n.text("Discard Recording?", zh: "丢弃录屏？")
+        if case .completed = phase {
+            alert.informativeText = CCXL10n.text(
+                "This unsaved recording will be permanently deleted.",
+                zh: "这段尚未保存的录屏将被永久删除。"
+            )
+        } else {
+            alert.informativeText = CCXL10n.text(
+                "Discarding now will permanently delete the recording in progress.",
+                zh: "现在丢弃将永久删除正在录制的内容。"
+            )
+        }
+        _ = alert.addButton(withTitle: CCXL10n.text("Keep", zh: "保留"))
+        let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard", zh: "丢弃"))
+        discardButton.hasDestructiveAction = true
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
 
     private func beginRecording() {
         guard isSessionActive,
@@ -280,6 +360,8 @@ public final class RecordingCoordinator {
         else { return }
         let generation = sessionGeneration
         isStartingRecording = true
+        hasLaunchedCaptureForCurrentStart = false
+        pendingCountdownSettings = nil
         borderPanel?.prepareForCapture(region: region)
         controlPanel?.setTemporarilyHidden(false)
         NSCursor.arrow.set()
@@ -290,6 +372,7 @@ public final class RecordingCoordinator {
 
         if delaySeconds > 0 || needsAsyncMicPrompt {
             countdownTask?.cancel()
+            let stepDuration = countdownStepDurationForTesting
             countdownTask = Task { @MainActor [weak self] in
                 guard let self, !Task.isCancelled, self.isSessionActive, self.sessionGeneration == generation else {
                     return
@@ -300,6 +383,7 @@ public final class RecordingCoordinator {
                 }
 
                 if delaySeconds > 0 {
+                    self.pendingCountdownSettings = runSettings
                     self.controlPanel?.makeKeyAndOrderFront(nil)
                     for remaining in stride(from: delaySeconds, through: 1, by: -1) {
                         guard !Task.isCancelled, self.isSessionActive, self.sessionGeneration == generation else {
@@ -307,8 +391,9 @@ public final class RecordingCoordinator {
                         }
                         self.phase = .countdown(remaining: remaining)
                         self.refreshChrome()
+                        self.emitMenuBarStatus()
                         do {
-                            try await Task.sleep(for: .seconds(1))
+                            try await Task.sleep(for: stepDuration)
                         } catch {
                             return
                         }
@@ -317,16 +402,37 @@ public final class RecordingCoordinator {
                         return
                     }
                 }
-                self.countdownTask = nil
-                self.removeGlobalKeyMonitor()
-                self.startRecordingCaptureFlow(region: region, settings: runSettings, generation: generation)
+                self.launchCaptureFromStart(region: region, settings: runSettings, generation: generation)
             }
             return
         }
 
         let runSettings = resolveSyncMicrophoneSettings(from: settings)
+        launchCaptureFromStart(region: region, settings: runSettings, generation: generation)
+    }
+
+    private func launchCaptureFromStart(
+        region: RecordingRegion,
+        settings runSettings: RecordingSettings,
+        generation: UInt64
+    ) {
+        guard isSessionActive, sessionGeneration == generation, !hasLaunchedCaptureForCurrentStart else {
+            return
+        }
+        hasLaunchedCaptureForCurrentStart = true
+        countdownTask?.cancel()
+        countdownTask = nil
+        pendingCountdownSettings = nil
         removeGlobalKeyMonitor()
         startRecordingCaptureFlow(region: region, settings: runSettings, generation: generation)
+    }
+
+    private func skipCountdownAndStartRecording() {
+        guard isSessionActive, case .countdown = phase, !hasLaunchedCaptureForCurrentStart, let region else {
+            return
+        }
+        let runSettings = pendingCountdownSettings ?? effectiveSettings ?? resolveSyncMicrophoneSettings(from: settings)
+        launchCaptureFromStart(region: region, settings: runSettings, generation: sessionGeneration)
     }
 
     private func resolveSyncMicrophoneSettings(from baseSettings: RecordingSettings) -> RecordingSettings {
@@ -385,6 +491,10 @@ public final class RecordingCoordinator {
         settings runSettings: RecordingSettings,
         generation: UInt64
     ) {
+        if let startCaptureHandlerForTesting {
+            startCaptureHandlerForTesting(region, runSettings)
+            return
+        }
         Task { @MainActor [weak self] in
             guard let self, self.isSessionActive, self.sessionGeneration == generation else { return }
             switch self.phase {
@@ -499,7 +609,33 @@ public final class RecordingCoordinator {
     }
 
     private func emitCompleted(_ kind: CompletedDisposition) {
-        guard case .completed(let result) = phase else { return }
+        guard case .completed(let result) = phase, !isSavePanelInFlight else { return }
+        if kind == .save, let requestSavePanel = onRequestSavePanel {
+            isSavePanelInFlight = true
+            savePanelRequestID &+= 1
+            let generation = sessionGeneration
+            let requestID = savePanelRequestID
+            controlPanel?.setTemporarilyHidden(true)
+            controlPanel?.orderOut(nil)
+            requestSavePanel(result) { [weak self] didSave in
+                guard let self,
+                      self.isSessionActive,
+                      self.sessionGeneration == generation,
+                      self.isSavePanelInFlight,
+                      self.savePanelRequestID == requestID
+                else {
+                    return
+                }
+                self.isSavePanelInFlight = false
+                if didSave {
+                    self.tearDown(outcome: .cancelled, deleteStagedFile: false)
+                } else {
+                    self.controlPanel?.setTemporarilyHidden(false)
+                    self.controlPanel?.makeKeyAndOrderFront(nil)
+                }
+            }
+            return
+        }
         let outcome: RecordingOutcome = switch kind {
         case .copy: .copy(result)
         case .save: .save(result)
@@ -522,9 +658,9 @@ public final class RecordingCoordinator {
     }
 
     private func refreshChrome() {
-        let displaySettings = effectiveSettings ?? settings
+        let displaySettings = effectiveSettings ?? pendingCountdownSettings ?? settings
         let elapsed = currentElapsedSeconds()
-        if let region {
+        if let region, !isBorderHiddenForDisconnectedDisplay {
             borderPanel?.update(phase: phase, region: region, settings: displaySettings)
         }
         controlPanel?.update(phase: phase, settings: displaySettings, elapsedSeconds: elapsed)
@@ -532,20 +668,28 @@ public final class RecordingCoordinator {
 
     private func emitMenuBarStatus(elapsed: TimeInterval? = nil) {
         let resolvedElapsed = elapsed ?? currentElapsedSeconds()
+        let activeFormat = (effectiveSettings ?? pendingCountdownSettings ?? settings).format
         switch phase {
+        case .countdown(let remaining):
+            onStatusChanged?(RecordingMenuBarStatus(
+                isPaused: false,
+                elapsedSeconds: 0,
+                format: activeFormat,
+                countdownRemaining: max(1, remaining)
+            ))
         case .recording:
             onStatusChanged?(RecordingMenuBarStatus(
                 isPaused: false,
                 elapsedSeconds: resolvedElapsed,
-                format: (effectiveSettings ?? settings).format
+                format: activeFormat
             ))
         case .paused:
             onStatusChanged?(RecordingMenuBarStatus(
                 isPaused: true,
                 elapsedSeconds: resolvedElapsed,
-                format: (effectiveSettings ?? settings).format
+                format: activeFormat
             ))
-        case .ready, .countdown, .finalizing, .completed:
+        case .ready, .finalizing, .completed:
             onStatusChanged?(nil)
         }
     }
@@ -594,9 +738,16 @@ public final class RecordingCoordinator {
 
     private func tearDown(outcome: RecordingOutcome, deleteStagedFile: Bool) {
         guard isSessionActive else { return }
+        let previousPhase = phase
         sessionGeneration &+= 1
         isSessionActive = false
         isStartingRecording = false
+        isSavePanelInFlight = false
+        savePanelRequestID &+= 1
+        isDiscardConfirmationInFlight = false
+        pendingCountdownSettings = nil
+        hasLaunchedCaptureForCurrentStart = false
+        isBorderHiddenForDisconnectedDisplay = false
         countdownTask?.cancel()
         countdownTask = nil
         stopElapsedTimer()
@@ -612,8 +763,14 @@ public final class RecordingCoordinator {
         let staged = stagedFileURL
         stagedFileURL = nil
         unregisterActiveStagedURL(staged)
-        if deleteStagedFile, let staged {
-            RecordingFileSecurity.removeRegularFileIfPresent(at: staged)
+        if deleteStagedFile {
+            if let staged {
+                RecordingFileSecurity.removeRegularFileIfPresent(at: staged)
+            }
+            if case .completed(let result) = previousPhase,
+               result.fileURL.standardizedFileURL != staged?.standardizedFileURL {
+                RecordingFileSecurity.removeRegularFileIfPresent(at: result.fileURL)
+            }
         }
 
         region = nil
@@ -670,6 +827,8 @@ public final class RecordingCoordinator {
                 )
                 cancelActiveSession()
             } else if isRecordingOrPaused {
+                isBorderHiddenForDisconnectedDisplay = true
+                borderPanel?.orderOut(nil)
                 if let fallbackScreen = NSScreen.main {
                     controlPanel?.updateVisibleFrame(fallbackScreen.visibleFrame)
                 }
@@ -678,8 +837,12 @@ public final class RecordingCoordinator {
                     "display.trianglebadge.exclamationmark"
                 )
                 stopActiveRecording()
-            } else if let fallbackScreen = NSScreen.main {
-                controlPanel?.updateVisibleFrame(fallbackScreen.visibleFrame)
+            } else {
+                isBorderHiddenForDisconnectedDisplay = true
+                borderPanel?.orderOut(nil)
+                if let fallbackScreen = NSScreen.main {
+                    controlPanel?.updateVisibleFrame(fallbackScreen.visibleFrame)
+                }
             }
             return
         }
@@ -739,6 +902,7 @@ public final class RecordingCoordinator {
         isEditingText: Bool
     ) -> Bool {
         guard isSessionActive else { return false }
+        guard !isSavePanelInFlight, !isDiscardConfirmationInFlight else { return false }
         guard !isEditingText else { return false }
         guard controlPanel?.isPopupMenuOpen != true else { return false }
 
@@ -764,10 +928,10 @@ public final class RecordingCoordinator {
                     }
                     return true
                 }
-                cancelActiveSession()
+                requestUserDiscard()
                 return true
             case .countdown, .recording, .paused, .completed:
-                cancelActiveSession()
+                requestUserDiscard()
                 return true
             case .finalizing:
                 // Never abort active finalization on accidental Escape.
@@ -830,7 +994,7 @@ public final class RecordingCoordinator {
                 return true
             }
             if mods == .command && chars == "w" {
-                cancelActiveSession()
+                requestUserDiscard()
                 return true
             }
 
@@ -844,13 +1008,17 @@ public final class RecordingCoordinator {
                 return true
             }
             if mods == .command && chars == "w" {
-                cancelActiveSession()
+                requestUserDiscard()
                 return true
             }
 
         case .countdown:
+            if (keyCode == 36 || keyCode == 76 || keyCode == 49) && mods.isEmpty {
+                skipCountdownAndStartRecording()
+                return true
+            }
             if mods == .command && chars == "w" {
-                cancelActiveSession()
+                requestUserDiscard()
                 return true
             }
             return false
@@ -879,7 +1047,7 @@ public final class RecordingCoordinator {
                     emitCompleted(.reveal)
                     return true
                 case "w":
-                    cancelActiveSession()
+                    requestUserDiscard()
                     return true
                 default:
                     break
@@ -949,16 +1117,38 @@ public final class RecordingCoordinator {
     var borderPanelWindowNumberForTesting: Int? { borderPanel?.windowNumber }
     var borderPanelForTesting: RecordingBorderPanel? { borderPanel }
     var controlPanelForTesting: RecordingControlPanel? { controlPanel }
+    var isSavePanelInFlightForTesting: Bool { isSavePanelInFlight }
+    var isBorderHiddenForDisconnectedDisplayForTesting: Bool { isBorderHiddenForDisconnectedDisplay }
 
+    var confirmDiscardHandler: (() -> Bool)?
     var screenLookupForTesting: ((CGDirectDisplayID) -> NSScreen?)?
     var stopHandlerForTesting: (() -> Void)?
+    var startCaptureHandlerForTesting: ((RecordingRegion, RecordingSettings) -> Void)?
+    var countdownStepDurationForTesting: Duration = .seconds(1)
 
     func setPhaseForTesting(_ testPhase: RecordingPhase) {
         self.phase = testPhase
     }
 
+    func setElapsedSecondsForTesting(_ seconds: TimeInterval) {
+        self.accumulatedElapsed = max(0, seconds)
+        self.activeSegmentStartTime = nil
+    }
+
+    func setStagedFileURLForTesting(_ url: URL?) {
+        unregisterActiveStagedURL(stagedFileURL)
+        stagedFileURL = url
+        if let url {
+            registerActiveStagedURL(url)
+        }
+    }
+
     func triggerScreenParametersChangedForTesting() {
         handleScreenParametersChanged()
+    }
+
+    func refreshChromeForTesting() {
+        refreshChrome()
     }
 
     private static func exactScreen(for displayID: CGDirectDisplayID) -> NSScreen? {
