@@ -2595,6 +2595,56 @@ struct CCXRecordTests {
         }
         #expect(try Data(contentsOf: victim) == Data("intact".utf8))
     }
+
+    @Test @MainActor func coordinatorDeinitTearsDownLockBackedResourcesCleanly() async throws {
+        let suiteName = "CCXRecordDeinitTeardown-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = RecordingSettingsStore(defaults: defaults)
+        store.save(RecordingSettings(format: .gif, countdownSeconds: 3))
+
+        let region = RecordingRegion(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1280, height: 800),
+            localRect: CGRect(x: 100, y: 100, width: 320, height: 240),
+            screenRect: CGRect(x: 100, y: 100, width: 320, height: 240),
+            scale: 2
+        )
+
+        let stagedURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CCX-Rec-deinit-\(UUID().uuidString).gif")
+        weak var weakBorderPanel: RecordingBorderPanel?
+        weak var weakControlPanel: RecordingControlPanel?
+        var trackedCountdownTask: Task<Void, Never>?
+
+        do {
+            let coordinator = RecordingCoordinator(settingsStore: store)
+            coordinator.countdownStepDurationForTesting = .seconds(30)
+            coordinator.startSession(region: region) { _ in }
+            coordinator.setStagedFileURLForTesting(stagedURL)
+            #expect(RecordingCoordinator.isActiveStagedURLForTesting(stagedURL))
+
+            weakBorderPanel = coordinator.borderPanelForTesting
+            weakControlPanel = coordinator.controlPanelForTesting
+            #expect(weakBorderPanel != nil)
+            #expect(weakControlPanel != nil)
+
+            // Trigger countdown so countdownTask is populated inside TeardownState.
+            coordinator.controlPanelForTesting?.onStart?()
+            for _ in 0..<20 where coordinator.countdownTask == nil {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            trackedCountdownTask = coordinator.countdownTask
+            #expect(trackedCountdownTask != nil)
+            // Let `coordinator` go out of scope without calling cancelActiveSession().
+        }
+
+        #expect(!RecordingCoordinator.isActiveStagedURLForTesting(stagedURL))
+        #expect(trackedCountdownTask?.isCancelled == true)
+        #expect(weakBorderPanel == nil || weakBorderPanel?.isVisible == false)
+        #expect(weakControlPanel == nil || weakControlPanel?.isVisible == false)
+    }
 }
 
 final class VideoRecordingWriterTests: XCTestCase {
