@@ -1,0 +1,649 @@
+import AppKit
+import CCXAnnotate
+import CCXCore
+
+/// Hosts `AnnotationActionToolbar` as a non-activating floating child panel attached to a `PinPanel`.
+@MainActor
+final class PinToolbarPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+
+    init(frame: CGRect, toolbar: AnnotationActionToolbar) {
+        super.init(
+            contentRect: frame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        sharingType = .none
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        toolbar.frame = CGRect(origin: .zero, size: frame.size)
+        toolbar.autoresizingMask = [.width, .height]
+        contentView = toolbar
+    }
+}
+
+/// Manages live non-destructive annotation editing, inline text entry, mosaic caching, and the
+/// floating `AnnotationActionToolbar` attached to an `.image` `PinPanel`.
+@MainActor
+final class PinAnnotationController: NSObject {
+    enum MouseDownOutcome {
+        case handled
+        case passThroughDragPin
+        case doubleClickedEmptyToCommit
+    }
+
+    enum DragInteraction {
+        case none
+        case drawing(AnnotationTool, origin: CGPoint)
+        case movingAnnotation(initial: AnnotationItem, startPoint: CGPoint, didPushUndo: Bool)
+        case resizingAnnotation(initial: AnnotationItem, handle: AnnotationHandle, didPushUndo: Bool)
+    }
+
+    let document = AnnotationDocument()
+    private(set) var baseImage: CGImage
+    private(set) var isToolbarVisible = false
+    private(set) var activeTool: AnnotationTool = .select
+    var currentStyle: AnnotationStyle
+
+    var onStyleUpdated: ((AnnotationStyle) -> Void)?
+    var onNeedRedraw: ((CGRect?) -> Void)?
+    var onShowHUD: ((String) -> Void)?
+    var onToolbarAction: ((AnnotationToolbarAction) -> Void)?
+
+    private var mosaicCache: MosaicImageCache?
+    private var sessionEntrySnapshot: (items: [AnnotationItem], selectedID: UUID?)?
+    var toolbarPanel: PinToolbarPanel?
+    var toolbarView: AnnotationActionToolbar?
+    private var customToolbarOffsetFromTopLeft: CGSize?
+
+    weak var hostPanel: PinPanel?
+    weak var hostContentView: NSView?
+
+    var activeDrag: DragInteraction = .none
+    var lastMouseCanvasPoint: CGPoint?
+    var lastCursor: NSCursor?
+
+    var inlineEditor: NSTextField?
+    var editingTextOrigin: CGPoint?
+    var editingOriginalItem: AnnotationItem?
+    var preEditStyle: AnnotationStyle?
+    var lastSyncedInlineFontSize: CGFloat?
+    var lastSyncedInlineColor: AnnotationColor?
+    var isEndingInlineEdit = false
+
+    var undoCoalescer = AnnotationUndoCoalescer()
+
+    internal var confirmDiscardAnnotationsHandler: (() -> Bool)?
+    private var isDiscardConfirmationInFlight = false
+    internal private(set) var bakeCountForTesting = 0
+
+    var isEditingText: Bool { inlineEditor != nil }
+    var hasSelectedAnnotation: Bool { document.selectedItem != nil }
+    var hasUncommittedSessionEdits: Bool {
+        sessionEntrySnapshot.map { $0.items != document.items } ?? !document.items.isEmpty
+    }
+    var shouldShowStyleBar: Bool {
+        activeTool.showsStyleBar || document.selectedItem != nil || isEditingText
+    }
+    var toolbarPanelForTesting: NSPanel? { toolbarPanel }
+    var toolbarViewForTesting: AnnotationActionToolbar? { toolbarView }
+    var inlineEditorForTesting: NSTextField? { inlineEditor }
+    var mosaicCacheForTesting: MosaicImageCache? { mosaicCache }
+    internal var lastCursorForTesting: NSCursor? { lastCursor }
+
+    init(baseImage: CGImage, initialStyle: AnnotationStyle) {
+        self.baseImage = baseImage
+        self.currentStyle = initialStyle
+        super.init()
+    }
+
+    // MARK: - Session Lifecycle
+
+    func replaceBaseImage(_ newBaseImage: CGImage) {
+        baseImage = newBaseImage
+        mosaicCache?.clear()
+        mosaicCache = nil
+        document.clear()
+        activeDrag = .none
+    }
+
+    func openToolbar(
+        on panel: PinPanel,
+        in contentView: NSView,
+        initialStyle: AnnotationStyle,
+        initialTool: AnnotationTool = .select
+    ) {
+        hostPanel = panel
+        hostContentView = contentView
+        currentStyle = initialStyle
+        activeTool = initialTool
+        activeDrag = .none
+        isDiscardConfirmationInFlight = false
+        customToolbarOffsetFromTopLeft = nil
+        undoCoalescer.resetAll()
+        sessionEntrySnapshot = (items: document.items, selectedID: document.selectedID)
+        if initialTool.isDrawingTool {
+            document.selectedID = nil
+        }
+        isToolbarVisible = true
+
+        let toolbar = AnnotationActionToolbar(preset: .pin)
+        toolbar.useScreenCoordinatesForDrag = true
+        toolbar.onAction = { [weak self, weak panel] action in
+            self?.handleToolbar(action, on: panel)
+        }
+        toolbar.onToolSelected = { [weak self, weak panel] tool in
+            self?.selectOrToggleTool(tool, on: panel)
+        }
+        toolbar.onStyleChanged = { [weak self, weak panel] style in
+            self?.applyStyle(style, on: panel)
+        }
+        toolbar.onSizeChanged = { [weak self, weak panel] size in
+            self?.handleToolbarSizeChanged(size, on: panel)
+        }
+        toolbar.onSizeEditingStateChanged = { [weak self] editing in
+            self?.handleSliderSizeEditingStateChanged(editing)
+        }
+        toolbar.onDragMoved = { [weak self, weak panel] topLeft in
+            guard let self, let panel else { return }
+            self.moveToolbar(toProposedTopLeft: topLeft, relativeTo: panel)
+        }
+        toolbar.onResetPosition = { [weak self, weak panel] in
+            guard let self, let panel else { return }
+            self.customToolbarOffsetFromTopLeft = nil
+            self.repositionToolbar(for: panel)
+        }
+
+        let visible = Self.visibleFrame(for: panel)
+        let initialFrame = AnnotationActionToolbar.frame(
+            for: panel.frame,
+            in: visible,
+            topInset: 0,
+            showsStyleBar: shouldShowStyleBar,
+            preset: .pin
+        )
+        let floating = PinToolbarPanel(frame: initialFrame, toolbar: toolbar)
+        toolbarView = toolbar
+        toolbarPanel = floating
+
+        panel.addChildWindow(floating, ordered: .above)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !reduceMotion {
+            floating.alphaValue = 0
+        }
+        floating.orderFrontRegardless()
+        syncToolbar(on: panel)
+        repositionToolbar(for: panel)
+        if !reduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                floating.animator().alphaValue = 1
+            }
+        }
+    }
+
+    func closeToolbar(on panel: PinPanel, commit: Bool) -> CGImage? {
+        if isEditingText {
+            if commit, let hostContentView {
+                commitInlineTextEditor(in: hostContentView, baseSize: panel.baseSize, on: panel)
+            } else {
+                cancelInlineTextEditor(in: hostContentView)
+            }
+        }
+
+        let didMutate = sessionEntrySnapshot.map { $0.items != document.items } ?? !document.items.isEmpty
+        if !commit, let snapshot = sessionEntrySnapshot {
+            document.replaceAll(items: snapshot.items, selectedID: snapshot.selectedID)
+        }
+        sessionEntrySnapshot = nil
+        isToolbarVisible = false
+        isDiscardConfirmationInFlight = false
+        activeTool = .select
+        activeDrag = .none
+        document.draft = nil
+        lastMouseCanvasPoint = nil
+        lastCursor = nil
+        undoCoalescer.resetAll()
+        document.selectedID = nil
+
+        detachAndCloseToolbarPanel(from: panel)
+        NSCursor.arrow.set()
+
+        let result: CGImage? = (commit && didMutate) ? bakedImage(baseSize: panel.baseSize) : nil
+        if document.items.isEmpty && !document.canRedo {
+            document.clear()
+        }
+        mosaicCache?.clear()
+        mosaicCache = nil
+        onNeedRedraw?(nil)
+        return result
+    }
+
+    /// Lightweight teardown when the owning `PinPanel` is closing (no wasted full-res bake).
+    func teardownForClose(on panel: PinPanel) {
+        if isEditingText {
+            cancelInlineTextEditor(in: hostContentView)
+        }
+        sessionEntrySnapshot = nil
+        isToolbarVisible = false
+        isDiscardConfirmationInFlight = false
+        confirmDiscardAnnotationsHandler = nil
+        activeTool = .select
+        activeDrag = .none
+        document.draft = nil
+        document.selectedID = nil
+        lastMouseCanvasPoint = nil
+        lastCursor = nil
+        undoCoalescer.resetAll()
+        detachAndCloseToolbarPanel(from: panel)
+        mosaicCache?.clear()
+        mosaicCache = nil
+        hostPanel = nil
+        hostContentView = nil
+        onStyleUpdated = nil
+        onNeedRedraw = nil
+        onShowHUD = nil
+        onToolbarAction = nil
+        NSCursor.arrow.set()
+    }
+
+    private func detachAndCloseToolbarPanel(from panel: PinPanel) {
+        if let toolbar = toolbarView {
+            toolbar.cancelDragging()
+            toolbar.onAction = nil
+            toolbar.onToolSelected = nil
+            toolbar.onStyleChanged = nil
+            toolbar.onSizeChanged = nil
+            toolbar.onSizeEditingStateChanged = nil
+            toolbar.onDragMoved = nil
+            toolbar.onDragStateChanged = nil
+            toolbar.onResetPosition = nil
+        }
+        if let floating = toolbarPanel {
+            if panel.childWindows?.contains(floating) == true {
+                panel.removeChildWindow(floating)
+            }
+            floating.contentView = nil
+            floating.close()
+        }
+        toolbarPanel = nil
+        toolbarView = nil
+        customToolbarOffsetFromTopLeft = nil
+    }
+
+    func handleParentWindowDidMove(for panel: PinPanel) {
+        guard isToolbarVisible, !(toolbarView?.isDragging ?? false) else { return }
+        repositionToolbar(for: panel)
+    }
+
+    func handleParentFrameDidChange(for panel: PinPanel) {
+        guard isToolbarVisible else { return }
+        repositionToolbar(for: panel)
+        refreshCursorAtLastMousePoint(for: panel)
+        if let field = inlineEditor, let hostContentView {
+            syncInlineEditorAppearance(field, in: hostContentView, baseSize: panel.baseSize)
+        }
+    }
+
+    func handleParentWindowDidResignKey(for panel: PinPanel) {
+        guard isToolbarVisible else { return }
+        if case .none = activeDrag {
+            return
+        }
+        activeDrag = .none
+        if document.draft != nil {
+            document.draft = nil
+            onNeedRedraw?(nil)
+        }
+    }
+
+    func repositionToolbar(for panel: PinPanel) {
+        guard isToolbarVisible, let floating = toolbarPanel, let toolbar = toolbarView else { return }
+        syncToolbar(on: panel)
+        let showStyleBar = shouldShowStyleBar
+        let size = showStyleBar
+            ? AnnotationActionToolbar.expandedSize(for: .pin)
+            : AnnotationActionToolbar.preferredSize(for: .pin)
+        let visible = Self.visibleFrame(for: panel)
+
+        let nextFrame: CGRect
+        if let offset = customToolbarOffsetFromTopLeft {
+            let anchor = CGPoint(x: panel.frame.minX + offset.width, y: panel.frame.maxY + offset.height)
+            nextFrame = AnnotationActionToolbar.clampedFrame(
+                anchoredAtTopLeft: anchor,
+                size: size,
+                in: visible,
+                topInset: 0
+            )
+        } else {
+            nextFrame = AnnotationActionToolbar.frame(
+                for: panel.frame,
+                in: visible,
+                topInset: 0,
+                showsStyleBar: showStyleBar,
+                preset: .pin
+            )
+        }
+
+        if floating.frame != nextFrame {
+            floating.setFrame(nextFrame, display: true)
+            toolbar.frame = CGRect(origin: .zero, size: nextFrame.size)
+            toolbar.layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func moveToolbar(toProposedTopLeft topLeft: CGPoint, relativeTo panel: PinPanel) {
+        guard isToolbarVisible, let floating = toolbarPanel, let toolbar = toolbarView else { return }
+        let size = toolbar.isStyleBarVisible
+            ? AnnotationActionToolbar.expandedSize(for: .pin)
+            : AnnotationActionToolbar.preferredSize(for: .pin)
+        let proposedRect = CGRect(
+            x: topLeft.x,
+            y: topLeft.y - size.height,
+            width: size.width,
+            height: size.height
+        )
+        let visible = Self.visibleFrame(for: proposedRect) ?? Self.visibleFrame(for: panel)
+        let clamped = AnnotationActionToolbar.clampedFrame(
+            anchoredAtTopLeft: topLeft,
+            size: size,
+            in: visible,
+            topInset: 0
+        )
+        customToolbarOffsetFromTopLeft = CGSize(
+            width: clamped.minX - panel.frame.minX,
+            height: clamped.maxY - panel.frame.maxY
+        )
+        floating.setFrame(clamped, display: true)
+    }
+
+    // MARK: - Rendering & Baking
+
+    func drawLiveAnnotations(in context: CGContext, dirtyRect: CGRect? = nil, baseSize: CGSize) {
+        guard baseSize.width.isFinite, baseSize.height.isFinite, baseSize.width > 0, baseSize.height > 0 else { return }
+        let canvasBounds = CGRect(origin: .zero, size: baseSize)
+        let cullPadding: CGFloat = 48
+        context.saveGState()
+        context.clip(to: canvasBounds)
+
+        let scale = backingScale(for: baseSize)
+        let mosaicProvider: ((MosaicMode, StrokeSize) -> MosaicFilteredSurface?)? =
+            activeMosaicRegion(within: canvasBounds).map { region in
+                let cache = ensureMosaicCache()
+                cache.setActiveRegion(localRect: region, screenSize: baseSize)
+                return { mode, size in
+                    cache.filteredSurface(mode: mode, size: size, backingScale: scale)
+                }
+            }
+
+        for item in document.items where item.id != editingOriginalItem?.id {
+            if let dirtyRect, !item.boundingBox.insetBy(dx: -cullPadding, dy: -cullPadding).intersects(dirtyRect) {
+                continue
+            }
+            AnnotationRenderer.draw(item, in: context, screenBounds: canvasBounds, mosaicSurface: mosaicProvider)
+        }
+        if let draft = document.draft {
+            AnnotationRenderer.draw(draft, in: context, screenBounds: canvasBounds, mosaicSurface: mosaicProvider)
+        }
+        for item in document.items where item.id != editingOriginalItem?.id && item.id != document.selectedID {
+            if case let .mosaic(raw, _) = item.kind {
+                if let dirtyRect, !item.boundingBox.insetBy(dx: -cullPadding, dy: -cullPadding).intersects(dirtyRect) {
+                    continue
+                }
+                AnnotationRenderer.drawMosaicGuide(for: raw, isDraft: false, in: context)
+            }
+        }
+        if let draft = document.draft, case let .mosaic(raw, _) = draft.kind {
+            AnnotationRenderer.drawMosaicGuide(for: raw, isDraft: true, in: context)
+        }
+        context.restoreGState()
+
+        if let selected = document.selectedItem, selected.id != editingOriginalItem?.id {
+            let shouldDrawChrome = dirtyRect.map {
+                selected.boundingBox.insetBy(dx: -cullPadding, dy: -cullPadding).intersects($0)
+            } ?? true
+            if shouldDrawChrome {
+                AnnotationRenderer.drawSelectionChrome(for: selected, in: context)
+            }
+        }
+    }
+
+    func bakedImage(baseSize: CGSize) -> CGImage {
+        if isEditingText, let hostContentView {
+            commitInlineTextEditor(in: hostContentView, baseSize: baseSize, on: hostPanel)
+        }
+        guard !document.items.isEmpty else { return baseImage }
+        bakeCountForTesting += 1
+        let canvasBounds = CGRect(origin: .zero, size: baseSize)
+        let mosaicRegion = activeMosaicRegion(within: canvasBounds)
+        return AnnotationRenderer.bake(
+            baseImage: baseImage,
+            localSelectionRect: mosaicRegion ?? canvasBounds,
+            pixelCropRect: CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height),
+            screenSize: baseSize,
+            document: document,
+            mosaicCache: mosaicRegion != nil ? ensureMosaicCache() : nil
+        ) ?? baseImage
+    }
+
+    private func activeMosaicRegion(within canvasBounds: CGRect) -> CGRect? {
+        guard PinLayout.isFiniteRect(canvasBounds), !canvasBounds.isEmpty else { return nil }
+        var union: CGRect = .null
+        for item in document.items where item.id != editingOriginalItem?.id {
+            if case let .mosaic(raw, _) = item.kind, PinLayout.isFiniteRect(raw) {
+                let rect = raw.standardized.intersection(canvasBounds)
+                if !rect.isNull, !rect.isEmpty {
+                    union = union.isNull ? rect : union.union(rect)
+                }
+            }
+        }
+        if let draft = document.draft, case let .mosaic(raw, _) = draft.kind, PinLayout.isFiniteRect(raw) {
+            let rect = raw.standardized.intersection(canvasBounds)
+            if !rect.isNull, !rect.isEmpty {
+                union = union.isNull ? rect : union.union(rect)
+            }
+        }
+        return union.isNull || union.isEmpty ? nil : union
+    }
+
+    private func ensureMosaicCache() -> MosaicImageCache {
+        if let mosaicCache { return mosaicCache }
+        let knownOpaque: Bool
+        switch baseImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            knownOpaque = true
+        default:
+            knownOpaque = false
+        }
+        let created = MosaicImageCache(baseImage: baseImage, knownOpaque: knownOpaque)
+        mosaicCache = created
+        return created
+    }
+
+    private func backingScale(for baseSize: CGSize) -> CGFloat {
+        guard baseSize.width.isFinite, baseSize.width > 0 else { return 1 }
+        return max(1, CGFloat(baseImage.width) / baseSize.width)
+    }
+
+    // MARK: - Tool, Style & Discard Coordination
+
+    func requestCancelSession(on panel: PinPanel?) {
+        guard isToolbarVisible, !isDiscardConfirmationInFlight else { return }
+        if hasUncommittedSessionEdits || hasUnsavedInlineTextDraft {
+            isDiscardConfirmationInFlight = true
+            let confirmed = confirmDiscardAnnotationsHandler?() ?? Self.presentDiscardConfirmationAlert()
+            isDiscardConfirmationInFlight = false
+            guard isToolbarVisible else { return }
+            guard confirmed else {
+                panel?.makeKey()
+                return
+            }
+        }
+        onToolbarAction?(.cancel)
+    }
+
+    private static func presentDiscardConfirmationAlert() -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = CCXL10n.text("Discard Annotations?", zh: "丢弃标注？")
+        alert.informativeText = CCXL10n.text(
+            "Your unsaved annotations in this editing session will be discarded.",
+            zh: "本次编辑中尚未提交的标注将被丢弃。"
+        )
+        _ = alert.addButton(withTitle: CCXL10n.text("Keep Editing", zh: "继续编辑"))
+        let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard", zh: "丢弃"))
+        discardButton.hasDestructiveAction = true
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func handleToolbar(_ action: AnnotationToolbarAction, on panel: PinPanel?) {
+        switch action {
+        case .undo:
+            performUndo(on: panel)
+        case .redo:
+            performRedo(on: panel)
+        case .scroll, .record, .pin:
+            break
+        case .cancel:
+            requestCancelSession(on: panel)
+        case .ocr, .done, .copy, .save:
+            onToolbarAction?(action)
+        }
+    }
+
+    func syncToolbar(on panel: PinPanel?) {
+        guard let toolbar = toolbarView else { return }
+        let selectedItem = document.selectedItem
+        let effectiveStyleTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
+        let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
+        toolbar.update(
+            activeTool: activeTool,
+            styleTool: effectiveStyleTool,
+            style: effectiveStyle,
+            showStyleBar: shouldShowStyleBar,
+            canUndo: document.canUndo,
+            canRedo: document.canRedo
+        )
+    }
+
+    func selectOrToggleTool(_ tool: AnnotationTool, on panel: PinPanel?) {
+        if let hostContentView, isEditingText {
+            commitInlineTextEditor(
+                in: hostContentView,
+                baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero,
+                on: panel ?? hostPanel
+            )
+        }
+        let target: AnnotationTool = (tool != .select && activeTool == tool) ? .select : tool
+        setActiveTool(target, on: panel)
+    }
+
+    func setActiveTool(_ tool: AnnotationTool, on panel: PinPanel?) {
+        guard activeTool != tool else { return }
+        activeTool = tool
+        if tool.isDrawingTool {
+            document.selectedID = nil
+        }
+        undoCoalescer.resetAll()
+        onNeedRedraw?(nil)
+        if let panel {
+            repositionToolbar(for: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+        }
+    }
+
+    private func applyStyle(_ style: AnnotationStyle, on panel: PinPanel?) {
+        undoCoalescer.resetScroll()
+        currentStyle = style
+        onStyleUpdated?(style)
+        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
+            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
+        } else {
+            document.updateSelectedStyle { $0 = style }
+        }
+        onNeedRedraw?(nil)
+        if let panel {
+            repositionToolbar(for: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+        }
+    }
+
+    private func handleSliderSizeEditingStateChanged(_ editing: Bool) {
+        undoCoalescer.setSliderEditing(editing, selectedItemID: document.selectedID)
+    }
+
+    private func handleToolbarSizeChanged(_ size: StrokeSize, on panel: PinPanel?) {
+        let targetID = document.selectedID
+        let shouldRecordUndo = undoCoalescer.shouldRecordUndoForSliderChange(
+            selectedItemID: targetID,
+            isEditingText: isEditingText
+        )
+        let mutated = applyStrokeSize(size, recordUndo: shouldRecordUndo, showHUD: false, on: panel)
+        undoCoalescer.recordSliderChange(selectedItemID: targetID, didMutate: mutated)
+    }
+
+    @discardableResult
+    func applyStrokeSize(
+        _ size: StrokeSize,
+        recordUndo: Bool,
+        showHUD: Bool,
+        on panel: PinPanel?
+    ) -> Bool {
+        currentStyle.size = size
+        onStyleUpdated?(currentStyle)
+
+        let mutatedSelected: Bool
+        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
+            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
+            mutatedSelected = false
+        } else {
+            mutatedSelected = document.updateSelectedStyle(recordUndo: recordUndo) { $0.size = size }
+        }
+
+        if showHUD {
+            let selectedItem = document.selectedItem
+            let effectiveTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
+            let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
+            onShowHUD?(effectiveTool.formattedSizeHUDLabel(for: size, mosaicMode: effectiveStyle.mosaicMode))
+        }
+
+        onNeedRedraw?(nil)
+        if let panel {
+            syncToolbar(on: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+        }
+        return mutatedSelected
+    }
+
+    func setSelectedAnnotationID(_ id: UUID?, on panel: PinPanel?) {
+        guard document.selectedID != id else { return }
+        document.selectedID = id
+        undoCoalescer.resetAll()
+    }
+
+    private static func visibleFrame(for panel: PinPanel) -> CGRect {
+        visibleFrame(for: panel.frame)
+            ?? NSScreen.main?.visibleFrame
+            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    private static func visibleFrame(for rect: CGRect) -> CGRect? {
+        let screens = NSScreen.screens.map { ($0.frame, $0.visibleFrame) }
+        return PinLayout.bestScreenFrame(for: rect, in: screens)
+    }
+}
