@@ -561,13 +561,16 @@ public final class AnnotationActionToolbar: NSView {
             nil
         }
 
+        let expandedHeight = expandedSize(for: preset).height
+        let compactHeight = preferredSize(for: preset).height
+
         if let anchor = validAnchor {
             let cursorGap: CGFloat = 14
             let interiorShortcutDistance: CGFloat = 200
             let belowY = safeSelection.minY - gap - size.height
-            let belowFits = belowY >= safeBounds.minY
+            let belowFits = safeSelection.minY - gap - expandedHeight >= safeBounds.minY
             let aboveY = safeSelection.maxY + gap
-            let aboveFits = aboveY + size.height <= usableMaxY
+            let aboveFits = aboveY + expandedHeight <= usableMaxY
             let distToBottom = abs(anchor.y - safeSelection.minY)
             let distToTop = abs(safeSelection.maxY - anchor.y)
             let preferAbove = anchor.y > safeSelection.midY
@@ -583,26 +586,34 @@ public final class AnnotationActionToolbar: NSView {
                 placedInside = false
             } else {
                 placedInside = true
-                let compactHeight = preferredSize(for: preset).height
+                let expandedEdgePadY = min(gap, max(0, (usableMaxY - safeBounds.minY - expandedHeight) / 2))
                 let edgePadY = min(gap, max(0, (usableMaxY - safeBounds.minY - size.height) / 2))
                 let minInsideY = safeBounds.minY + edgePadY
                 let maxInsideY = max(minInsideY, usableMaxY - edgePadY - size.height)
-                let fitsBelowCursor = anchor.y - cursorGap - compactHeight >= safeBounds.minY + edgePadY
+                // Evaluate below-cursor room against the full 80pt expanded toolbar so opening a
+                // drawing tool never flips or pushes the primary bar vertically.
+                let fitsBelowCursor = anchor.y - cursorGap - expandedHeight >= safeBounds.minY + expandedEdgePadY
                 let primaryTopY = fitsBelowCursor
                     ? (anchor.y - cursorGap)
-                    : (anchor.y + cursorGap + compactHeight)
+                    : max(anchor.y + cursorGap + compactHeight, safeBounds.minY + expandedEdgePadY + expandedHeight)
                 y = min(max((primaryTopY - size.height).rounded(), minInsideY), maxInsideY)
             }
 
-            let rawX = (anchor.x - copyButtonCenterXOffset(for: preset)).rounded()
+            let copyOffset = copyButtonCenterXOffset(for: preset)
+            let rawX = (anchor.x - copyOffset).rounded()
+            // Keep the cursor-anchored toolbar horizontally aligned with/overlapping the selection
+            // so left-edge or left-half resizes never strand the toolbar far to the left of selection.minX.
+            let minSelectionX = min(safeSelection.minX, safeSelection.midX - size.width / 2).rounded()
+            let maxSelectionX = max(minSelectionX, (safeSelection.maxX - copyOffset).rounded())
+            let selectionAlignedX = min(max(rawX, minSelectionX), maxSelectionX)
             let x: CGFloat
             if placedInside {
                 let edgePadX = min(gap, max(0, (safeBounds.width - size.width) / 2))
                 let minInsideX = safeBounds.minX + edgePadX
                 let maxInsideX = max(minInsideX, safeBounds.maxX - edgePadX - size.width)
-                x = min(max(rawX, minInsideX), maxInsideX)
+                x = min(max(selectionAlignedX, minInsideX), maxInsideX)
             } else {
-                x = min(max(rawX, safeBounds.minX), maxX)
+                x = min(max(selectionAlignedX, safeBounds.minX), maxX)
             }
             let clampedY = placedInside ? y : min(max(y, safeBounds.minY), maxY)
             return CGRect(origin: CGPoint(x: x, y: clampedY), size: size)
@@ -610,9 +621,9 @@ public final class AnnotationActionToolbar: NSView {
 
         var y = safeSelection.minY - gap - size.height
         var placedInside = false
-        if y < safeBounds.minY {
+        if safeSelection.minY - gap - expandedHeight < safeBounds.minY {
             y = safeSelection.maxY + gap
-            if y + size.height > usableMaxY {
+            if y + expandedHeight > usableMaxY {
                 y = safeSelection.minY + gap
                 placedInside = true
             }

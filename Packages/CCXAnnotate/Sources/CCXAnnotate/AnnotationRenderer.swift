@@ -156,7 +156,12 @@ public enum AnnotationRenderer {
         case let .text(origin, content):
             guard origin.x.isFinite, origin.y.isFinite, !content.isEmpty else { return }
             let bounded = AnnotationItem.boundedText(content)
-            let rect = AnnotationItem.textBoundingBox(origin: origin, content: bounded, fontSize: item.style.size.fontSize)
+            let rect = AnnotationItem.textBoundingBox(
+                origin: origin,
+                content: bounded,
+                fontSize: item.style.size.fontSize,
+                maxWidth: item.textMaxWidth ?? 640
+            )
             let attributed = NSAttributedString(
                 string: bounded,
                 attributes: AnnotationItem.textAttributes(color: item.style.color, fontSize: item.style.size.fontSize)

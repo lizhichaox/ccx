@@ -5,7 +5,7 @@ import Metal
 
 /// Filtered backing surface (either an active-selection ROI crop or the full image)
 /// anchored in full-image top-left pixel coordinates.
-public struct MosaicFilteredSurface: @unchecked Sendable {
+public struct MosaicFilteredSurface: Sendable {
     public let image: CGImage
     /// Origin of `image` inside the full `baseImage` in top-left `CGImage` pixel coordinates.
     public let pixelOrigin: CGPoint
@@ -30,10 +30,11 @@ public final class MosaicImageCache {
         let pixelStrength: Int
     }
 
-    public static let defaultMaxCachedBytes = 128 * 1024 * 1024
-    private static let maxCachedVariants = 4
+    public static let defaultMaxCachedBytes = 192 * 1024 * 1024
+    internal static let maxFullImageCachedVariants = 4
+    internal static let maxROICachedVariants = 16
     private static let maxPixelCount = 120_000_000
-    private static let maxBaseRGBACacheBytes = 64 * 1024 * 1024
+    internal static let maxBaseRGBACacheBytes = 96 * 1024 * 1024
     private static let maxBackingScale: CGFloat = 16
     private static let maxBlurRadiusPixels: CGFloat = 256
     private static let roiFullCoverageThreshold: CGFloat = 0.75
@@ -42,7 +43,7 @@ public final class MosaicImageCache {
 
     private static let frostedVeilColor = CIColor(red: 0.557, green: 0.600, blue: 0.659, alpha: 0.08)
 
-    private nonisolated static let sharedCIContext: CIContext = {
+    private static let sharedCIContext: CIContext = {
         // Prefer Metal GPU context; CPU fallbacks handle headless sandboxes where createCGImage returns nil.
         if let device = MTLCreateSystemDefaultDevice() {
             return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
@@ -51,14 +52,16 @@ public final class MosaicImageCache {
     }()
 
     public let baseImage: CGImage
+    public let knownOpaque: Bool
     private let maxCachedBytes: Int
     private var ciSourceStorage: CIImage?
     private lazy var rgbColorSpace: CGColorSpace = Self.resolvedRGBColorSpace(for: baseImage)
     private var cachedBaseRGBA: [UInt8]?
     private var cachedHasTransparency: Bool?
-    private nonisolated(unsafe) var didUseGPUContext = false
     internal private(set) var baseRasterizationCount = 0
     internal var cachedVariantCount: Int { cache.count + roiCache.count }
+    internal var fullImageCachedVariantCount: Int { cache.count }
+    internal var roiCachedVariantCount: Int { roiCache.count }
     internal var cachedByteCount: Int { totalCachedBytes + totalROICachedBytes }
     internal var residentByteCount: Int { totalCachedBytes + totalROICachedBytes + (cachedBaseRGBA?.count ?? 0) }
     private var cache: [CacheKey: CGImage] = [:]
@@ -72,14 +75,16 @@ public final class MosaicImageCache {
     private var totalROICachedBytes = 0
     private var roiAccessOrder: [CacheKey] = []
 
-    public init(baseImage: CGImage, maxCachedBytes: Int = MosaicImageCache.defaultMaxCachedBytes) {
+    public init(
+        baseImage: CGImage,
+        maxCachedBytes: Int = MosaicImageCache.defaultMaxCachedBytes,
+        knownOpaque: Bool = false
+    ) {
         self.baseImage = baseImage
         self.maxCachedBytes = max(1, maxCachedBytes)
-    }
-
-    deinit {
-        if didUseGPUContext {
-            Self.sharedCIContext.clearCaches()
+        self.knownOpaque = knownOpaque
+        if knownOpaque {
+            self.cachedHasTransparency = false
         }
     }
 
@@ -92,7 +97,9 @@ public final class MosaicImageCache {
         return created
     }
 
-    /// Releases all cached filtered variants, the rasterized RGBA scratch buffer, and pooled GPU intermediates.
+    /// Releases all cached filtered variants and the rasterized RGBA scratch buffer for this instance.
+    /// Leaves the process-wide `sharedCIContext` intact (already configured with `.cacheIntermediates: false`)
+    /// so closing one pin or overlay never flushes Metal caches for other active sessions.
     public func clear() {
         cache.removeAll()
         variantBytes.removeAll()
@@ -102,10 +109,6 @@ public final class MosaicImageCache {
         activeROIRect = nil
         cachedBaseRGBA = nil
         ciSourceStorage = nil
-        if didUseGPUContext {
-            Self.sharedCIContext.clearCaches()
-            didUseGPUContext = false
-        }
     }
 
     private func clearROICache() {
@@ -215,6 +218,11 @@ public final class MosaicImageCache {
             return cached
         }
 
+        if let fullCached = cache[key] {
+            touchCacheKey(key)
+            return MosaicFilteredSurface(image: fullCached, pixelOrigin: .zero, fullImageSize: fullSize)
+        }
+
         let surface: MosaicFilteredSurface?
         switch mode {
         case .pixelate:
@@ -273,31 +281,45 @@ public final class MosaicImageCache {
     }
 
     private func evictIfNeeded(preferEvictingROI: Bool) {
+        while cache.count > Self.maxFullImageCachedVariants, let evicted = accessOrder.first {
+            evictFullImageKey(evicted)
+        }
+        while roiCache.count > Self.maxROICachedVariants, let evictedROI = roiAccessOrder.first {
+            evictROIKey(evictedROI)
+        }
         let baseBytes = cachedBaseRGBA?.count ?? 0
-        while (cache.count + roiCache.count > Self.maxCachedVariants
-            || (cache.count + roiCache.count > 1 && (totalCachedBytes + totalROICachedBytes + baseBytes) > maxCachedBytes))
+        while cache.count + roiCache.count > 1,
+              (totalCachedBytes + totalROICachedBytes + baseBytes) > maxCachedBytes
         {
             if preferEvictingROI, let evictedROI = roiAccessOrder.first {
-                roiAccessOrder.removeFirst()
-                roiCache.removeValue(forKey: evictedROI)
-                if let removedBytes = roiVariantBytes.removeValue(forKey: evictedROI) {
-                    totalROICachedBytes = max(0, totalROICachedBytes - removedBytes)
-                }
+                evictROIKey(evictedROI)
             } else if let evicted = accessOrder.first {
-                accessOrder.removeFirst()
-                cache.removeValue(forKey: evicted)
-                if let removedBytes = variantBytes.removeValue(forKey: evicted) {
-                    totalCachedBytes = max(0, totalCachedBytes - removedBytes)
-                }
+                evictFullImageKey(evicted)
             } else if let evictedROI = roiAccessOrder.first {
-                roiAccessOrder.removeFirst()
-                roiCache.removeValue(forKey: evictedROI)
-                if let removedBytes = roiVariantBytes.removeValue(forKey: evictedROI) {
-                    totalROICachedBytes = max(0, totalROICachedBytes - removedBytes)
-                }
+                evictROIKey(evictedROI)
             } else {
                 break
             }
+        }
+    }
+
+    private func evictFullImageKey(_ key: CacheKey) {
+        if let idx = accessOrder.firstIndex(of: key) {
+            accessOrder.remove(at: idx)
+        }
+        cache.removeValue(forKey: key)
+        if let removedBytes = variantBytes.removeValue(forKey: key) {
+            totalCachedBytes = max(0, totalCachedBytes - removedBytes)
+        }
+    }
+
+    private func evictROIKey(_ key: CacheKey) {
+        if let idx = roiAccessOrder.firstIndex(of: key) {
+            roiAccessOrder.remove(at: idx)
+        }
+        roiCache.removeValue(forKey: key)
+        if let removedBytes = roiVariantBytes.removeValue(forKey: key) {
+            totalROICachedBytes = max(0, totalROICachedBytes - removedBytes)
         }
     }
 
@@ -705,7 +727,6 @@ public final class MosaicImageCache {
             height: roi.height
         )
         if let masked = gpuBlurCIImage(radius: radius) {
-            didUseGPUContext = true
             if let gpuROI = Self.sharedCIContext.createCGImage(masked, from: roiExtentCI, format: .RGBA8, colorSpace: rgbColorSpace)
                 ?? Self.sharedCIContext.createCGImage(masked, from: roiExtentCI) {
                 return MosaicFilteredSurface(image: gpuROI, pixelOrigin: roi.origin, fullImageSize: fullSize)
@@ -725,7 +746,7 @@ public final class MosaicImageCache {
         let safeRadius = min(max(radius, 0.5), Self.maxBlurRadiusPixels)
         let ciSource = ensureCISource()
         let extent = ciSource.extent
-        let preserveAlpha = cachedHasTransparency ?? Self.mayHaveTransparency(baseImage)
+        let preserveAlpha = !knownOpaque && (cachedHasTransparency ?? Self.mayHaveTransparency(baseImage))
         guard let blur = CIFilter(name: "CIGaussianBlur") else { return nil }
         blur.setValue(ciSource.clampedToExtent(), forKey: kCIInputImageKey)
         blur.setValue(safeRadius, forKey: kCIInputRadiusKey)
@@ -768,7 +789,6 @@ public final class MosaicImageCache {
     internal func gpuBlurredImage(radius: CGFloat) -> CGImage? {
         guard let masked = gpuBlurCIImage(radius: radius) else { return nil }
         let extent = ensureCISource().extent
-        didUseGPUContext = true
         return Self.sharedCIContext.createCGImage(masked, from: extent, format: .RGBA8, colorSpace: rgbColorSpace)
             ?? Self.sharedCIContext.createCGImage(masked, from: extent)
     }

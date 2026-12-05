@@ -18,16 +18,25 @@ public final class ShortcutCheatSheetView: NSView {
     public let titleText: String
     public let entries: [ShortcutCheatSheetEntry]
 
+    internal private(set) var keyPillViews: [NSView] = []
+    internal private(set) var descriptionLabels: [NSTextField] = []
+    internal var onAnnouncementForTesting: ((String, NSAccessibilityPriorityLevel) -> Void)?
+    private var hasAnnouncedVisible = false
+
     public static var snipOverlayEntries: [ShortcutCheatSheetEntry] {
         [
             ShortcutCheatSheetEntry(keys: "1–8", description: CCXL10n.text("Annotation tools", zh: "切换标注工具")),
             ShortcutCheatSheetEntry(keys: "V", description: CCXL10n.text("Select / move item", zh: "选择 / 移动标注")),
             ShortcutCheatSheetEntry(keys: "[ / ]", description: CCXL10n.text("Adjust stroke size", zh: "调整粗细 / 强度")),
             ShortcutCheatSheetEntry(keys: "⌘Z / ⇧⌘Z", description: CCXL10n.text("Undo / redo", zh: "撤销 / 重做")),
+            ShortcutCheatSheetEntry(keys: "⌘A", description: CCXL10n.text("Select full screen", zh: "全选整个屏幕")),
             ShortcutCheatSheetEntry(keys: "Space + Drag", description: CCXL10n.text("Reposition selection", zh: "拖动调整选区位置")),
+            ShortcutCheatSheetEntry(keys: "⌥ + Arrows", description: CCXL10n.text("Resize selection", zh: "微调选区尺寸")),
             ShortcutCheatSheetEntry(keys: "Shift + Drag", description: CCXL10n.text("Lock 1:1 / snap", zh: "锁定比例 / 对齐")),
-            ShortcutCheatSheetEntry(keys: "C", description: CCXL10n.text("Copy color hex", zh: "拷贝吸管色值")),
+            ShortcutCheatSheetEntry(keys: "C", description: CCXL10n.text("Copy pixel color", zh: "拷贝吸管色值")),
             ShortcutCheatSheetEntry(keys: "T / L / R", description: CCXL10n.text("OCR / Scroll / Record", zh: "识字 / 长截屏 / 录屏")),
+            ShortcutCheatSheetEntry(keys: "⌘C", description: CCXL10n.text("Copy selection", zh: "拷贝选区图片")),
+            ShortcutCheatSheetEntry(keys: "⌘S / ⇧⌘S", description: CCXL10n.text("Save / Quick Save", zh: "保存 / 快速保存")),
             ShortcutCheatSheetEntry(keys: "↩ / Esc", description: CCXL10n.text("Pin / cancel", zh: "贴图 / 取消")),
         ]
     }
@@ -41,8 +50,8 @@ public final class ShortcutCheatSheetView: NSView {
             ShortcutCheatSheetEntry(keys: "T", description: CCXL10n.text("Copy text (OCR) / select", zh: "识别文字 / 选择文本")),
             ShortcutCheatSheetEntry(keys: "⇧⌘T", description: CCXL10n.text("Reopen closed pin", zh: "恢复刚关闭的贴图")),
             ShortcutCheatSheetEntry(keys: "⌘C / ⌘S", description: CCXL10n.text("Copy / save PNG", zh: "拷贝 / 保存图片")),
-            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Annotate / thumbnail", zh: "标注 / 缩略图模式")),
-            ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Dismiss / close pin", zh: "退出编辑 / 关闭贴图")),
+            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Annotate / commit / restore", zh: "标注 / 完成编辑 / 还原缩略图")),
+            ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Step back / exit edit / close", zh: "逐步退出编辑 / 关闭贴图")),
         ]
     }
 
@@ -51,6 +60,8 @@ public final class ShortcutCheatSheetView: NSView {
         self.entries = entries
         super.init(frame: .zero)
         wantsLayer = true
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(title)
         setUpHierarchy()
     }
 
@@ -61,6 +72,86 @@ public final class ShortcutCheatSheetView: NSView {
 
     override public func hitTest(_ point: NSPoint) -> NSView? {
         nil
+    }
+
+    override public func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if let currentWindow = window, currentWindow !== newWindow {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSWindow.willCloseNotification,
+                object: currentWindow
+            )
+        }
+        if newWindow == nil {
+            announceDismissedIfNeeded()
+        }
+    }
+
+    override public func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let currentWindow = window {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(hostWindowWillClose(_:)),
+                name: NSWindow.willCloseNotification,
+                object: currentWindow
+            )
+            if !isHiddenOrHasHiddenAncestor {
+                announceShownIfNeeded()
+            }
+        } else {
+            announceDismissedIfNeeded()
+        }
+    }
+
+    override public func viewDidHide() {
+        super.viewDidHide()
+        announceDismissedIfNeeded()
+    }
+
+    override public func viewDidUnhide() {
+        super.viewDidUnhide()
+        if window != nil, !isHiddenOrHasHiddenAncestor {
+            announceShownIfNeeded()
+        }
+    }
+
+    @objc private func hostWindowWillClose(_ notification: Notification) {
+        announceDismissedIfNeeded()
+    }
+
+    private func announceShownIfNeeded() {
+        guard !hasAnnouncedVisible else { return }
+        hasAnnouncedVisible = true
+        let message = CCXL10n.text(
+            "\(titleText) shown. Press question mark or Escape to close.",
+            zh: "已显示\(titleText)，按 ? 或 Esc 关闭。"
+        )
+        postAccessibilityAnnouncement(message, priority: .medium)
+    }
+
+    private func announceDismissedIfNeeded() {
+        guard hasAnnouncedVisible else { return }
+        hasAnnouncedVisible = false
+        let message = CCXL10n.text(
+            "\(titleText) closed.",
+            zh: "已关闭\(titleText)。"
+        )
+        postAccessibilityAnnouncement(message, priority: .medium)
+    }
+
+    private func postAccessibilityAnnouncement(_ message: String, priority: NSAccessibilityPriorityLevel) {
+        onAnnouncementForTesting?(message, priority)
+        let target: Any = (NSApp as Any?) ?? (window as Any?) ?? self
+        NSAccessibility.post(
+            element: target,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: priority.rawValue,
+            ]
+        )
     }
 
     private func setUpHierarchy() {
@@ -137,10 +228,26 @@ public final class ShortcutCheatSheetView: NSView {
         stack.addArrangedSubview(separator)
         separator.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
+        var pills: [NSView] = []
+        var descriptions: [NSTextField] = []
+        pills.reserveCapacity(entries.count)
+        descriptions.reserveCapacity(entries.count)
+
         for entry in entries {
-            let row = Self.makeEntryRow(entry)
+            let (row, keyPill, descLabel) = Self.makeEntryRow(entry)
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            pills.append(keyPill)
+            descriptions.append(descLabel)
+        }
+        keyPillViews = pills
+        descriptionLabels = descriptions
+
+        // Equalize every left-hand keycap pill width so all descriptions align on one vertical column.
+        if let firstPill = pills.first {
+            NSLayoutConstraint.activate(
+                pills.dropFirst().map { $0.widthAnchor.constraint(equalTo: firstPill.widthAnchor) }
+            )
         }
 
         NSLayoutConstraint.activate([
@@ -157,7 +264,7 @@ public final class ShortcutCheatSheetView: NSView {
         ])
     }
 
-    private static func makeEntryRow(_ entry: ShortcutCheatSheetEntry) -> NSView {
+    private static func makeEntryRow(_ entry: ShortcutCheatSheetEntry) -> (row: NSView, keyPill: NSView, descLabel: NSTextField) {
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -172,12 +279,15 @@ public final class ShortcutCheatSheetView: NSView {
         keyPill.layer?.borderWidth = 0.5
         keyPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         keyPill.translatesAutoresizingMaskIntoConstraints = false
+        keyPill.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        keyPill.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         let keyLabel = NSTextField(labelWithString: entry.keys)
         keyLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
         keyLabel.textColor = .white
         keyLabel.alignment = .center
         keyLabel.translatesAutoresizingMaskIntoConstraints = false
+        keyLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
         keyPill.addSubview(keyLabel)
 
         NSLayoutConstraint.activate([
@@ -193,9 +303,10 @@ public final class ShortcutCheatSheetView: NSView {
         descLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         descLabel.lineBreakMode = .byTruncatingTail
         descLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        descLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
         row.addArrangedSubview(keyPill)
         row.addArrangedSubview(descLabel)
-        return row
+        return (row, keyPill, descLabel)
     }
 }

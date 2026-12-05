@@ -477,38 +477,52 @@ public struct AnnotationItem: Identifiable, Equatable, Sendable {
     public let id: UUID
     public var kind: AnnotationKind
     public var style: AnnotationStyle
+    /// Optional word-wrap width (in AppKit points) captured from the live inline text editor so
+    /// committed rendering and hit-testing wrap identically to editing instead of expanding to 640pt.
+    public var textMaxWidth: CGFloat?
 
-    public init(id: UUID = UUID(), kind: AnnotationKind, style: AnnotationStyle) {
+    public init(
+        id: UUID = UUID(),
+        kind: AnnotationKind,
+        style: AnnotationStyle,
+        textMaxWidth: CGFloat? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.style = style
+        self.textMaxWidth = textMaxWidth
     }
 
     /// Upper safety bounds preventing unbounded memory/CPU growth from extreme freehand drags or pasted text.
     public static let maxPolylinePoints = 10_000
     public static let maxTextLength = 4_096
 
-    /// Returns a copy whose text length and polyline point count are bounded within safety caps.
+    /// Returns a copy whose text length, wrap width, and polyline point count are bounded within safety caps.
     /// Fast O(1) no-op when the item is already within limits.
     public func sanitized() -> AnnotationItem {
-        switch kind {
+        var copy = self
+        var changed = false
+        if let maxWidth = copy.textMaxWidth, !maxWidth.isFinite {
+            copy.textMaxWidth = nil
+            changed = true
+        }
+        switch copy.kind {
         case let .pen(points) where points.count > Self.maxPolylinePoints:
-            var copy = self
             copy.kind = .pen(Array(points.prefix(Self.maxPolylinePoints)))
-            return copy
+            changed = true
         case let .highlighter(points) where points.count > Self.maxPolylinePoints:
-            var copy = self
             copy.kind = .highlighter(Array(points.prefix(Self.maxPolylinePoints)))
-            return copy
+            changed = true
         case let .text(origin, content) where content.utf8.count > Self.maxTextLength:
             let bounded = Self.boundedText(content)
-            guard bounded != content else { return self }
-            var copy = self
-            copy.kind = .text(origin: origin, content: bounded)
-            return copy
+            if bounded != content {
+                copy.kind = .text(origin: origin, content: bounded)
+                changed = true
+            }
         default:
-            return self
+            break
         }
+        return changed ? copy : self
     }
 
     public var boundingBox: CGRect {
@@ -529,7 +543,12 @@ public struct AnnotationItem: Identifiable, Equatable, Sendable {
         case let .pen(points), let .highlighter(points):
             return Self.polylineBounds(points)
         case let .text(origin, content):
-            return Self.textBoundingBox(origin: origin, content: content, fontSize: style.size.fontSize)
+            return Self.textBoundingBox(
+                origin: origin,
+                content: content,
+                fontSize: style.size.fontSize,
+                maxWidth: textMaxWidth ?? 640
+            )
         case let .counter(center, _):
             guard center.x.isFinite, center.y.isFinite else { return .zero }
             let r = style.size.counterDiameter / 2

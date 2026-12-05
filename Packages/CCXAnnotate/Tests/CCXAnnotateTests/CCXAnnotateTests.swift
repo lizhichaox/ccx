@@ -2056,7 +2056,7 @@ struct CCXAnnotateTests {
         #expect(topRight.minY >= midSelection.maxY)
         #expect(topRight.minX + copyOffset == 1000)
 
-        // 3. Drag ending at top-left corner -> above selection clamped to minX == bounds.minX.
+        // 3. Drag ending at top-left corner -> above selection aligned to selection.minX (never stranding left).
         let topLeft = AnnotationActionToolbar.frame(
             for: midSelection,
             in: bounds,
@@ -2065,9 +2065,9 @@ struct CCXAnnotateTests {
             anchorPoint: CGPoint(x: 200, y: 700)
         )
         #expect(topLeft.minY >= midSelection.maxY)
-        #expect(topLeft.minX == bounds.minX)
+        #expect(topLeft.minX == midSelection.minX)
 
-        // 4. Drag ending at bottom-left corner -> below selection near anchor.x.
+        // 4. Drag ending at bottom-left corner -> below selection aligned to selection.minX (never stranding 542pt left).
         let rightSelection = CGRect(x: 700, y: 300, width: 600, height: 300)
         let bottomLeft = AnnotationActionToolbar.frame(
             for: rightSelection,
@@ -2077,9 +2077,9 @@ struct CCXAnnotateTests {
             anchorPoint: CGPoint(x: 700, y: 300)
         )
         #expect(bottomLeft.maxY <= rightSelection.minY)
-        #expect(bottomLeft.minX + copyOffset == 700)
+        #expect(bottomLeft.minX == rightSelection.minX)
 
-        // 5. Tall bottom-edge selection with pointer at bottom-right stays inside near pointer instead of jumping 800pt up.
+        // 5. Tall bottom-edge selection with pointer at bottom-right stays inside near pointer with room for expanded style bar.
         let tallBottomSelection = CGRect(x: 200, y: 0, width: 800, height: 800)
         let tallBottom = AnnotationActionToolbar.frame(
             for: tallBottomSelection,
@@ -2088,8 +2088,18 @@ struct CCXAnnotateTests {
             showsStyleBar: false,
             anchorPoint: CGPoint(x: 1000, y: 0)
         )
-        #expect(tallBottom.minY == 14)
+        let tallBottomExpanded = AnnotationActionToolbar.frame(
+            for: tallBottomSelection,
+            in: bounds,
+            topInset: topInset,
+            showsStyleBar: true,
+            anchorPoint: CGPoint(x: 1000, y: 0)
+        )
+        #expect(tallBottom.minY == 48)
+        #expect(tallBottom.maxY == tallBottomExpanded.maxY)
+        #expect(tallBottomExpanded.minY == 8)
         #expect(tallBottom.minX + copyOffset == 1000)
+        #expect(tallBottomExpanded.minX == tallBottom.minX)
 
         // 6. Full-screen selection near center pointer places toolbar just below pointer and keeps primary top stationary when expanded.
         let centerCompact = AnnotationActionToolbar.frame(
@@ -2123,6 +2133,526 @@ struct CCXAnnotateTests {
             )
             #expect(safeFrame.origin.x.isFinite && safeFrame.origin.y.isFinite)
             #expect(bounds.contains(safeFrame))
+        }
+    }
+
+    @Test func textMaxWidthWrapsBoundingBoxHitTestingAndRenderedPixelsConsistently() throws {
+        let origin = CGPoint(x: 20, y: 180)
+        let longText = "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta"
+        let style = AnnotationStyle(color: .red, size: .medium)
+
+        // Default textMaxWidth is nil (640pt wrap width), preserving existing Kind.text(origin:content:) callers.
+        let defaultItem = AnnotationItem(kind: .text(origin: origin, content: longText), style: style)
+        #expect(defaultItem.textMaxWidth == nil)
+        #expect(defaultItem.boundingBox == AnnotationItem.textBoundingBox(
+            origin: origin,
+            content: longText,
+            fontSize: style.size.fontSize,
+            maxWidth: 640
+        ))
+
+        // Explicit narrow textMaxWidth wraps identically in boundingBox, hitTest, translated, and sanitized.
+        let wrappedItem = AnnotationItem(
+            kind: .text(origin: origin, content: longText),
+            style: style,
+            textMaxWidth: 96
+        )
+        let expectedWrappedBox = AnnotationItem.textBoundingBox(
+            origin: origin,
+            content: longText,
+            fontSize: style.size.fontSize,
+            maxWidth: 96
+        )
+        #expect(wrappedItem.boundingBox == expectedWrappedBox)
+        #expect(wrappedItem.boundingBox.width < defaultItem.boundingBox.width)
+        #expect(wrappedItem.boundingBox.height > defaultItem.boundingBox.height * 1.8)
+
+        // Hit-testing matches wrapped multi-line lower area and rejects far-right unwrapped area.
+        let lowerWrappedPoint = CGPoint(x: origin.x + 24, y: expectedWrappedBox.minY + 10)
+        #expect(wrappedItem.hitTest(point: lowerWrappedPoint))
+        #expect(!defaultItem.hitTest(point: lowerWrappedPoint))
+        let farRightPoint = CGPoint(x: origin.x + 220, y: origin.y - 10)
+        #expect(!wrappedItem.hitTest(point: farRightPoint))
+        #expect(defaultItem.hitTest(point: farRightPoint))
+
+        // Translating and sanitizing preserve finite textMaxWidth; non-finite textMaxWidth sanitizes to nil.
+        let moved = wrappedItem.translated(by: CGSize(width: 15, height: -10))
+        #expect(moved.textMaxWidth == 96)
+        let oversizedWithWidth = AnnotationItem(
+            kind: .text(origin: origin, content: String(repeating: "A", count: AnnotationItem.maxTextLength + 50)),
+            style: style,
+            textMaxWidth: 120
+        ).sanitized()
+        #expect(oversizedWithWidth.textMaxWidth == 120)
+        let nanWidthItem = AnnotationItem(
+            kind: .text(origin: origin, content: "Hi"),
+            style: style,
+            textMaxWidth: .nan
+        ).sanitized()
+        #expect(nanWidthItem.textMaxWidth == nil)
+
+        // Document replaceItem records undo when textMaxWidth changes.
+        let doc = AnnotationDocument()
+        doc.commit(defaultItem)
+        var narrowed = defaultItem
+        narrowed.textMaxWidth = 96
+        #expect(doc.replaceItem(narrowed, recordUndo: true))
+        #expect(doc.items[0].textMaxWidth == 96)
+        #expect(doc.undo())
+        #expect(doc.items[0].textMaxWidth == nil)
+
+        // Pixel-level rendering verification: AnnotationRenderer.draw wraps text to item.textMaxWidth.
+        func renderText(_ item: AnnotationItem) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil,
+                width: 400,
+                height: 200,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+            ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 200))
+            AnnotationRenderer.draw(item, in: ctx, screenBounds: CGRect(x: 0, y: 0, width: 400, height: 200), mosaicImage: nil)
+            return try #require(ctx.makeImage())
+        }
+
+        func countRedInkPixels(in image: CGImage, topDownRect: CGRect) throws -> Int {
+            var count = 0
+            for y in Int(topDownRect.minY)..<Int(topDownRect.maxY) {
+                for x in Int(topDownRect.minX)..<Int(topDownRect.maxX) {
+                    let px = try samplePixel(in: image, x: x, y: y)
+                    if px.r > 120 { count += 1 }
+                }
+            }
+            return count
+        }
+
+        let wrappedImage = try renderText(wrappedItem)
+        let wideImage = try renderText(defaultItem)
+
+        // Lower wrapped band (AppKit y = 80..145 -> top-down y = 55..120, x = 20..120) has ink only for wrappedItem.
+        let lowerBand = CGRect(x: 20, y: 55, width: 100, height: 65)
+        #expect(try countRedInkPixels(in: wrappedImage, topDownRect: lowerBand) > 40)
+        #expect(try countRedInkPixels(in: wideImage, topDownRect: lowerBand) == 0)
+
+        // Right extension past wrap column (AppKit y = 155..185 -> top-down y = 15..45, x = 150..360) has ink only for wideImage.
+        let rightBand = CGRect(x: 150, y: 15, width: 210, height: 30)
+        #expect(try countRedInkPixels(in: wrappedImage, topDownRect: rightBand) == 0)
+        #expect(try countRedInkPixels(in: wideImage, topDownRect: rightBand) > 40)
+    }
+
+    @Test func mosaicCacheKnownOpaqueROICap16FullImageReuse6KBaseAndDeinitSafety() async throws {
+        // 1. Create a premultiplied-alpha opaque RGBA image (mimicking ScreenCaptureKit BGRA8 snapshots).
+        let width = 800
+        let height = 500
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.18, green: 0.34, blue: 0.56, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+        for x in stride(from: 0, to: width, by: 10) {
+            ctx.fill(CGRect(x: x, y: 0, width: 4, height: height))
+        }
+        let opaqueRGBA = try #require(ctx.makeImage())
+
+        // Default knownOpaque == false preserves alpha passes in GPU blur until scanned.
+        let defaultCache = MosaicImageCache(baseImage: opaqueRGBA)
+        #expect(!defaultCache.knownOpaque)
+        let defaultGraph = try #require(defaultCache.gpuBlurCIImage(radius: 16)).debugDescription
+        #expect(defaultGraph.contains("unpremultiply"))
+        #expect(defaultGraph.contains("_srcIn"))
+
+        // knownOpaque == true immediately skips both redundant alpha passes in gpuBlurCIImage.
+        let opaqueCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
+        #expect(opaqueCache.knownOpaque)
+        let fastGraph = try #require(opaqueCache.gpuBlurCIImage(radius: 16)).debugDescription
+        #expect(!fastGraph.contains("unpremultiply"))
+        #expect(!fastGraph.contains("swizzle_rgb1"))
+        #expect(!fastGraph.contains("_srcIn"))
+        let fastBlur = try #require(opaqueCache.filteredImage(mode: .blur, size: .medium, backingScale: 2))
+        #expect(try sampleRGBA(in: fastBlur, x: 400, y: 250).a == 255)
+
+        // 2. MosaicFilteredSurface conforms cleanly to Sendable (no @unchecked) and crosses concurrency boundaries.
+        let screenSize = CGSize(width: 400, height: 250)
+        opaqueCache.setActiveRegion(localRect: CGRect(x: 40, y: 40, width: 80, height: 60), screenSize: screenSize)
+        let firstSurface = try #require(opaqueCache.filteredSurface(mode: .pixelate, size: .small, backingScale: 2))
+        let sentSize = await Task.detached { firstSurface.fullImageSize }.value
+        #expect(sentSize == CGSize(width: width, height: height))
+
+        // 3. ROI variant cache holds up to 16 entries (covering all 11-14 slider steps without thrashing)
+        //    and evicts LRU beyond 16, while respecting tight maxCachedBytes budgets.
+        let roiCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
+        roiCache.setActiveRegion(localRect: CGRect(x: 40, y: 40, width: 60, height: 50), screenSize: screenSize)
+
+        // Gather all distinct pixelate strengths (up to 11 steps: 4, 6, ..., 24) + 5 distinct blur strengths = 16 variants.
+        var pixelateSizes: [StrokeSize] = []
+        var seenBlocks: Set<CGFloat> = []
+        for step in 0...100 {
+            let s = StrokeSize(progress: CGFloat(step) / 100.0)
+            if seenBlocks.insert(s.mosaicBlockSize).inserted {
+                pixelateSizes.append(s)
+            }
+        }
+        var blurSizes: [StrokeSize] = []
+        var seenRadii: Set<CGFloat> = []
+        for step in 0...100 {
+            let s = StrokeSize(progress: CGFloat(step) / 100.0)
+            if seenRadii.insert(s.blurRadius).inserted {
+                blurSizes.append(s)
+            }
+        }
+        #expect(pixelateSizes.count >= 11)
+        #expect(blurSizes.count >= 14)
+
+        var firstPixelateSurface: MosaicFilteredSurface?
+        for size in pixelateSizes {
+            let s = try #require(roiCache.filteredSurface(mode: .pixelate, size: size, backingScale: 1))
+            if firstPixelateSurface == nil { firstPixelateSurface = s }
+        }
+        let blurToFillCap = Array(blurSizes.prefix(max(0, 16 - pixelateSizes.count)))
+        for size in blurToFillCap {
+            #expect(roiCache.filteredSurface(mode: .blur, size: size, backingScale: 1) != nil)
+        }
+        #expect(roiCache.roiCachedVariantCount == 16)
+        // Re-fetching the very first pixelate step hits the exact cached CGImage (zero thrashing across 16 steps).
+        let refetched = try #require(roiCache.filteredSurface(mode: .pixelate, size: pixelateSizes[0], backingScale: 1))
+        #expect(refetched.image === firstPixelateSurface?.image)
+
+        // Adding additional blur steps beyond 16 caps roiCachedVariantCount at 16.
+        for size in blurSizes.dropFirst(blurToFillCap.count) {
+            #expect(roiCache.filteredSurface(mode: .blur, size: size, backingScale: 1) != nil)
+        }
+        #expect(roiCache.roiCachedVariantCount == 16)
+
+        // Tight byte budget (~1.2 MB vs ~354 KB per ROI tile) bounds ROI variants below 16 via byte eviction.
+        let tightROICache = MosaicImageCache(baseImage: opaqueRGBA, maxCachedBytes: 1_200_000, knownOpaque: true)
+        tightROICache.setActiveRegion(localRect: CGRect(x: 40, y: 40, width: 60, height: 50), screenSize: screenSize)
+        for size in pixelateSizes {
+            _ = tightROICache.filteredSurface(mode: .pixelate, size: size, backingScale: 1)
+        }
+        #expect(tightROICache.roiCachedVariantCount >= 2 && tightROICache.roiCachedVariantCount < 16)
+        #expect(tightROICache.residentByteCount <= 1_200_000)
+
+        // 4. filteredSurface reuses an already-cached full-image cache[key] on roiCache miss without recomputing.
+        let reuseCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
+        let cachedFull = try #require(reuseCache.filteredImage(mode: .pixelate, size: .medium, backingScale: 2))
+        #expect(reuseCache.fullImageCachedVariantCount == 1)
+        reuseCache.setActiveRegion(localRect: CGRect(x: 40, y: 40, width: 60, height: 50), screenSize: screenSize)
+        #expect(reuseCache.roiCachedVariantCount == 0)
+
+        let reusedSurface = try #require(reuseCache.filteredSurface(mode: .pixelate, size: .medium, backingScale: 2))
+        #expect(reusedSurface.image === cachedFull)
+        #expect(reusedSurface.pixelOrigin == .zero)
+        #expect(reuseCache.roiCachedVariantCount == 0)
+
+        // A different uncached key computes an ROI tile normally.
+        let freshROI = try #require(reuseCache.filteredSurface(mode: .pixelate, size: .large, backingScale: 2))
+        #expect(freshROI.image.width < width / 2)
+        #expect(reuseCache.roiCachedVariantCount == 1)
+
+        // 5. maxBaseRGBACacheBytes is 96 MiB and default budget covers >64 MiB (6K 81.4 MB / 4K More Space 92.2 MB)
+        //    without re-rasterizing the base image on every slider step.
+        #expect(MosaicImageCache.maxBaseRGBACacheBytes == 96 * 1024 * 1024)
+        #expect(MosaicImageCache.defaultMaxCachedBytes >= 192 * 1024 * 1024)
+
+        let largeW = 6016
+        let largeH = 3384 // 6K Pro Display XDR = 81.4 MB (> old 64 MiB limit, <= new 96 MiB limit)
+        let largeCtx = try #require(CGContext(
+            data: nil,
+            width: largeW,
+            height: largeH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        largeCtx.setFillColor(red: 0.3, green: 0.5, blue: 0.7, alpha: 1)
+        largeCtx.fill(CGRect(x: 0, y: 0, width: largeW, height: largeH))
+        let image6K = try #require(largeCtx.makeImage())
+        let cache6K = MosaicImageCache(baseImage: image6K, knownOpaque: true)
+        #expect(cache6K.filteredImage(mode: .pixelate, size: .small, backingScale: 1) != nil)
+        #expect(cache6K.filteredImage(mode: .pixelate, size: .large, backingScale: 1) != nil)
+        #expect(cache6K.baseRasterizationCount == 1)
+        #expect(cache6K.residentByteCount <= MosaicImageCache.defaultMaxCachedBytes)
+        cache6K.clear()
+
+        // 6. Deallocating one cache instance after GPU blur leaves another active cache intact and responsive.
+        let activeCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
+        let activeBlur = try #require(activeCache.filteredImage(mode: .blur, size: .medium, backingScale: 2))
+        do {
+            let transientCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
+            _ = try #require(transientCache.filteredImage(mode: .blur, size: .large, backingScale: 2))
+        }
+        let activeBlurAfter = try #require(activeCache.filteredImage(mode: .blur, size: .medium, backingScale: 2))
+        #expect(activeBlurAfter === activeBlur)
+        #expect(activeCache.filteredImage(mode: .blur, size: .small, backingScale: 2) != nil)
+    }
+
+    @Test func toolbarPreventsLeftStrandingAndVerticalStyleBarTeleport() {
+        let wideBounds = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+        let laptopBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        let topInset: CGFloat = 32
+
+        for preset in [AnnotationToolbarPreset.snip, .pin] {
+            let width = AnnotationActionToolbar.preferredSize(for: preset).width
+            let copyOffset = AnnotationActionToolbar.copyButtonCenterXOffset(for: preset)
+
+            // 1. Left-edge resize on a right-side selection anchors flush at selection.minX (never stranding ~542pt left).
+            let rightSideSelection = CGRect(x: 1200, y: 400, width: width + 100, height: 300)
+            let leftEdgeFrame = AnnotationActionToolbar.frame(
+                for: rightSideSelection,
+                in: wideBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: rightSideSelection.minX, y: rightSideSelection.minY)
+            )
+            #expect(leftEdgeFrame.minX == rightSideSelection.minX)
+            #expect(leftEdgeFrame.maxY <= rightSideSelection.minY)
+
+            // 2. Left-half resize keeps toolbar aligned with selection instead of drifting far left of selection.minX.
+            let leftHalfFrame = AnnotationActionToolbar.frame(
+                for: rightSideSelection,
+                in: wideBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: rightSideSelection.minX + 120, y: rightSideSelection.minY)
+            )
+            #expect(leftHalfFrame.minX == rightSideSelection.minX)
+
+            // 3. Narrow right-side selection with left-edge anchor centers over selection instead of stranding left.
+            let narrowSelection = CGRect(x: 1300, y: 400, width: 240, height: 200)
+            let narrowLeftAnchor = AnnotationActionToolbar.frame(
+                for: narrowSelection,
+                in: wideBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: narrowSelection.minX, y: narrowSelection.minY)
+            )
+            #expect(abs(narrowLeftAnchor.midX - narrowSelection.midX) <= 1)
+            #expect(narrowLeftAnchor.minX <= narrowSelection.minX && narrowLeftAnchor.maxX >= narrowSelection.maxX)
+
+            // 4. Right-edge anchor on wide selection preserves Copy-under-cursor alignment.
+            let rightEdgeFrame = AnnotationActionToolbar.frame(
+                for: rightSideSelection,
+                in: wideBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: rightSideSelection.maxX, y: rightSideSelection.minY)
+            )
+            #expect(rightEdgeFrame.minX + copyOffset == rightSideSelection.maxX)
+
+            // 5. Near-bottom exterior selection (minY = 60, only enough for 40pt compact bar but not 80pt expanded bar):
+            //    both compact and expanded choose identical placement without vertically teleporting.
+            let nearBottomTall = CGRect(x: 200, y: 60, width: width + 100, height: 320)
+            let nearBottomTallCompact = AnnotationActionToolbar.frame(
+                for: nearBottomTall,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: nearBottomTall.maxX, y: nearBottomTall.minY)
+            )
+            let nearBottomTallExpanded = AnnotationActionToolbar.frame(
+                for: nearBottomTall,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: true,
+                preset: preset,
+                anchorPoint: CGPoint(x: nearBottomTall.maxX, y: nearBottomTall.minY)
+            )
+            #expect(nearBottomTallCompact.maxY == nearBottomTallExpanded.maxY)
+            #expect(nearBottomTallCompact.minX == nearBottomTallExpanded.minX)
+            #expect(laptopBounds.contains(nearBottomTallExpanded))
+
+            let nearBottomShort = CGRect(x: 200, y: 60, width: width + 100, height: 120)
+            let nearBottomShortCompact = AnnotationActionToolbar.frame(
+                for: nearBottomShort,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset,
+                anchorPoint: CGPoint(x: nearBottomShort.maxX, y: nearBottomShort.minY)
+            )
+            let nearBottomShortExpanded = AnnotationActionToolbar.frame(
+                for: nearBottomShort,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: true,
+                preset: preset,
+                anchorPoint: CGPoint(x: nearBottomShort.maxX, y: nearBottomShort.minY)
+            )
+            // Consistently placed above selection for both compact and expanded (no below->above flip).
+            #expect(nearBottomShortCompact.minY >= nearBottomShort.maxY)
+            #expect(nearBottomShortExpanded.minY == nearBottomShortCompact.minY)
+
+            // 6. Interior cursor-anchored placement near bottom and across full vertical range keeps primary top stationary.
+            for anchorY in [CGFloat(0), 20, 50, 70, 95, 102, 120, 500, 900, 950] {
+                let compact = AnnotationActionToolbar.frame(
+                    for: laptopBounds,
+                    in: laptopBounds,
+                    topInset: topInset,
+                    showsStyleBar: false,
+                    preset: preset,
+                    anchorPoint: CGPoint(x: 800, y: anchorY)
+                )
+                let expanded = AnnotationActionToolbar.frame(
+                    for: laptopBounds,
+                    in: laptopBounds,
+                    topInset: topInset,
+                    showsStyleBar: true,
+                    preset: preset,
+                    anchorPoint: CGPoint(x: 800, y: anchorY)
+                )
+                #expect(compact.maxY == expanded.maxY, "Primary bar teleported at anchorY=\(anchorY) for \(preset)")
+                #expect(compact.minX == expanded.minX)
+                #expect(laptopBounds.contains(compact))
+                #expect(laptopBounds.contains(expanded))
+                #expect(expanded.maxY <= laptopBounds.maxY - topInset)
+            }
+
+            // 7. Non-anchored placement near bottom edge also accounts for 80pt expanded height (no below->above flip).
+            let nonAnchoredNearBottom = CGRect(x: 200, y: 60, width: width + 100, height: 200)
+            let naCompact = AnnotationActionToolbar.frame(
+                for: nonAnchoredNearBottom,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: false,
+                preset: preset
+            )
+            let naExpanded = AnnotationActionToolbar.frame(
+                for: nonAnchoredNearBottom,
+                in: laptopBounds,
+                topInset: topInset,
+                showsStyleBar: true,
+                preset: preset
+            )
+            #expect(naCompact.minY >= nonAnchoredNearBottom.maxY)
+            #expect(naExpanded.minY == naCompact.minY)
+        }
+    }
+
+    @Test func shortcutCheatSheetCopyUniformKeycapColumnsAndVoiceOverAnnouncements() throws {
+        // 1. Verify corrected English/Chinese copy and added core Snip shortcuts.
+        CCXL10n.withLanguageForTesting(.en) {
+            let snipEntries = ShortcutCheatSheetView.snipOverlayEntries
+            let colorEntry = snipEntries.first { $0.keys == "C" }
+            #expect(colorEntry?.description == "Copy pixel color")
+            #expect(!snipEntries.contains { $0.description.localizedCaseInsensitiveContains("hex") })
+
+            let snipKeys = Set(snipEntries.map(\.keys))
+            #expect(snipKeys.contains("⌘C"))
+            #expect(snipKeys.contains("⌘S / ⇧⌘S"))
+            #expect(snipKeys.contains("⌘A"))
+            #expect(snipKeys.contains("⌥ + Arrows"))
+
+            let pinEntries = ShortcutCheatSheetView.pinWindowEntries
+            let doubleClick = pinEntries.first { $0.keys == "Double-Click" }
+            let esc = pinEntries.first { $0.keys == "Esc" }
+            #expect(doubleClick != nil && doubleClick?.description != "Annotate / thumbnail")
+            #expect(doubleClick?.description.contains("Annotate") == true)
+            #expect(esc != nil && esc?.description != "Dismiss / close pin")
+            #expect(esc?.description.contains("close") == true)
+        }
+
+        CCXL10n.withLanguageForTesting(.zhHans) {
+            let snipEntries = ShortcutCheatSheetView.snipOverlayEntries
+            #expect(snipEntries.first { $0.keys == "C" }?.description == "拷贝吸管色值")
+            let snipKeys = Set(snipEntries.map(\.keys))
+            #expect(snipKeys.contains("⌘C"))
+            #expect(snipKeys.contains("⌘S / ⇧⌘S"))
+            #expect(snipKeys.contains("⌘A"))
+            #expect(snipKeys.contains("⌥ + Arrows"))
+        }
+
+        // 2. Verify uniform keycap pill width and aligned description column in both presets and languages.
+        let descFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        for language in CCXLanguage.allCases {
+            try CCXL10n.withLanguageForTesting(language) {
+                for entries in [ShortcutCheatSheetView.snipOverlayEntries, ShortcutCheatSheetView.pinWindowEntries] {
+                    let hud = ShortcutCheatSheetView(entries: entries)
+                    let fitting = hud.fittingSize
+                    hud.frame = CGRect(origin: .zero, size: fitting)
+                    hud.layoutSubtreeIfNeeded()
+
+                    #expect(hud.keyPillViews.count == entries.count)
+                    #expect(hud.descriptionLabels.count == entries.count)
+
+                    let firstPillWidth = try #require(hud.keyPillViews.first).frame.width
+                    #expect(firstPillWidth >= 84)
+                    for pill in hud.keyPillViews {
+                        #expect(abs(pill.frame.width - firstPillWidth) <= 0.5)
+                    }
+
+                    let firstDescMinX = try #require(hud.descriptionLabels.first).convert(NSPoint.zero, to: hud).x
+                    for label in hud.descriptionLabels {
+                        let minX = label.convert(NSPoint.zero, to: hud).x
+                        #expect(abs(minX - firstDescMinX) <= 0.5)
+                        let measured = (label.stringValue as NSString).size(withAttributes: [.font: descFont]).width
+                        #expect(measured <= label.frame.width + 1.5, "Description clipped: \(label.stringValue)")
+                    }
+                }
+            }
+        }
+
+        // 3. Verify VoiceOver announcements on attach/remove (Snip overlay path) and window close (Pin panel path).
+        for language in CCXLanguage.allCases {
+            CCXL10n.withLanguageForTesting(language) {
+                var overlayAnnouncements: [(message: String, priority: NSAccessibilityPriorityLevel)] = []
+                let overlayHUD = ShortcutCheatSheetView(entries: ShortcutCheatSheetView.snipOverlayEntries)
+                overlayHUD.onAnnouncementForTesting = { message, priority in
+                    overlayAnnouncements.append((message, priority))
+                }
+                #expect(overlayAnnouncements.isEmpty)
+
+                let overlayWindow = NSWindow(
+                    contentRect: CGRect(x: 0, y: 0, width: 600, height: 500),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                overlayWindow.contentView?.addSubview(overlayHUD)
+                #expect(overlayAnnouncements.count == 1)
+                #expect(overlayAnnouncements[0].priority == .medium)
+                #expect(overlayAnnouncements[0].message.contains(overlayHUD.titleText))
+
+                overlayHUD.removeFromSuperview()
+                #expect(overlayAnnouncements.count == 2)
+                #expect(overlayAnnouncements[1].priority == .medium)
+                #expect(overlayAnnouncements[1].message != overlayAnnouncements[0].message)
+
+                // Pin panel path: dismissing by closing the host panel posts dismissed announcement once.
+                var pinAnnouncements: [(message: String, priority: NSAccessibilityPriorityLevel)] = []
+                let pinHUD = ShortcutCheatSheetView(entries: ShortcutCheatSheetView.pinWindowEntries)
+                pinHUD.onAnnouncementForTesting = { message, priority in
+                    pinAnnouncements.append((message, priority))
+                }
+                let childPanel = NSPanel(
+                    contentRect: CGRect(x: 0, y: 0, width: 420, height: 340),
+                    styleMask: [.borderless, .nonactivatingPanel],
+                    backing: .buffered,
+                    defer: false
+                )
+                childPanel.contentView = pinHUD
+                #expect(pinAnnouncements.count == 1)
+                childPanel.close()
+                #expect(pinAnnouncements.count == 2)
+                // Subsequent superview/window teardown must not double-announce dismissal.
+                childPanel.contentView = nil
+                #expect(pinAnnouncements.count == 2)
+            }
         }
     }
 }
