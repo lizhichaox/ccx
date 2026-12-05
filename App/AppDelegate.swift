@@ -15,6 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let recordingsDirectoryKey = "CCXRecordingsDirectory"
     private nonisolated static let maxQuickSaveSuffixAttempts = 9_999
     private nonisolated static let maxRetainedPasteboardRecordings = 3
+    private nonisolated static let pasteboardCleanupQueue = DispatchQueue(
+        label: "com.lizhichaox.ccx.pasteboard-cleanup",
+        qos: .utility
+    )
     private static let fileTimestampFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -22,12 +26,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return formatter
     }()
 
+    private struct PendingRecordingSave {
+        let result: RecordingResult
+        let onComplete: (@MainActor (Bool) -> Void)?
+    }
+
     private let clipboardStore: ClipboardStore
     private let pinManager: PinManager
     private let snipCoordinator: SnipCoordinator
     private let recordingCoordinator: RecordingCoordinator
     private let hotKeyManager: GlobalHotKeyManager
     private let toast: ToastHUD
+    private let permissionStatusModel = PermissionStatusModel()
     private let updateManager = AppUpdateManager()
     private let activityArbiter = ActivityArbiter()
 
@@ -55,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isPresentingSavePanel = false
     private weak var activeSavePanel: NSSavePanel?
     private var activeRecordingSave: RecordingResult?
-    private var pendingRecordingSaves: [RecordingResult] = []
+    private var pendingRecordingSaves: [PendingRecordingSave] = []
     private var isRelaunching = false
     private var didBecomeActiveObserver: NSObjectProtocol?
 
@@ -93,7 +103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.activityArbiter.setCondition(.pin, active: self.pinManager.pinCount > 0)
         }
         pinManager.onClosedPinHistoryChanged = { [weak self] in
-            self?.menuBarController?.refresh()
+            guard let self else { return }
+            self.menuBarController?.refresh()
+            self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
         }
         pinManager.onRequestSavePNG = { [weak self] image in
             self?.presentSavePanel(for: image)
@@ -121,8 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         RecordingCoordinator.cleanupTemporaryRecordings()
-        DispatchQueue.global(qos: .utility).async {
+        Self.pasteboardCleanupQueue.async {
             Self.cleanupPasteboardRecordings()
+        }
+        DispatchQueue.global(qos: .utility).async {
             AppUpdateInstaller.cleanupStaleStagingDirectories()
         }
 
@@ -136,23 +150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.activityArbiter.canInstallSilentlyNow ?? false
         }
         updateManager.onBlockedByActiveSession = { [weak self] in
-            guard let self else { return }
-            if self.activityArbiter.isActive(.recordingSession) {
-                self.toast.show(
-                    CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
-                    symbolName: "record.circle.fill"
-                )
-            } else if self.activityArbiter.isActive(.savePanel) {
-                self.toast.show(
-                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
-                    symbolName: "square.and.arrow.down"
-                )
-            } else {
-                self.toast.show(
-                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
-                    symbolName: "square.and.arrow.down"
-                )
-            }
+            self?.showTerminationBlockedToast()
         }
         updateManager.onUserFacingError = { [weak self] message in
             self?.toast.show(message, symbolName: "exclamationmark.triangle")
@@ -178,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipboardStore.onHistoryChanged = { [weak self] in
             guard let self else { return }
             self.menuBarController?.handleHistoryChanged()
-            self.settingsController?.updateHasClearableHistory(!self.clipboardStore.history.isEmpty || self.clipboardStore.hasPasteboardContent)
+            self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
             self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
         }
 
@@ -188,6 +186,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingCoordinator.onNotice = { [weak self] message, symbol in
             self?.toast.show(message, symbolName: symbol)
         }
+        recordingCoordinator.onRequestSavePanel = { [weak self] result, onComplete in
+            self?.presentSavePanel(for: result, onComplete: onComplete)
+        }
 
         didBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -195,7 +196,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.retrySnipHotKeySilentlyIfNeeded()
+                guard let self else { return }
+                self.retrySnipHotKeySilentlyIfNeeded()
+                self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
             }
         }
 
@@ -215,6 +218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     let liveGranted = await PermissionManager.verifyScreenRecordingLive()
+                    self.permissionStatusModel.refresh()
                     if liveGranted {
                         self.menuBarController?.refresh()
                         if !UserDefaults.standard.bool(forKey: Self.hasCompletedOnboardingKey) {
@@ -254,15 +258,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if recordingCoordinator.phase == .finalizing {
+        func cancelTermination(showBlockedToast: Bool = false) -> NSApplication.TerminateReply {
             isRelaunching = false
             updateManager.notifyTerminationCancelled()
-            toast.show(
-                CCXL10n.text("Finishing Recording… Try Again Soon", zh: "正在生成录屏，请稍后再试"),
-                symbolName: "hourglass"
-            )
+            if showBlockedToast {
+                showTerminationBlockedToast()
+            }
             return .terminateCancel
         }
+
+        if activityArbiter.isActive(.savePanel)
+            || isPresentingSavePanel
+            || !pendingRecordingSaves.isEmpty
+            || activityArbiter.isActive(.backgroundExport)
+            || activityArbiter.isActive(.scrollCapture)
+            || recordingCoordinator.phase == .finalizing
+        {
+            return cancelTermination(showBlockedToast: true)
+        }
+
         if recordingCoordinator.isRecordingOrPaused {
             NSApp.activate()
             let alert = NSAlert()
@@ -273,13 +287,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 zh: "现在退出 CCX 将丢弃当前正在录制的内容。"
             )
             alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "继续录制"))
-            alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
+            let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
+            discardButton.hasDestructiveAction = true
             if alert.runModal() != .alertSecondButtonReturn {
-                isRelaunching = false
-                updateManager.notifyTerminationCancelled()
-                return .terminateCancel
+                return cancelTermination()
+            }
+        } else if case .completed = recordingCoordinator.phase {
+            NSApp.activate()
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = CCXL10n.text("Unsaved Recording", zh: "未保存的录屏")
+            alert.informativeText = CCXL10n.text(
+                "Quitting CCX now will discard the unsaved recording.",
+                zh: "现在退出 CCX 将丢弃尚未保存的录屏。"
+            )
+            alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "保留录屏"))
+            let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
+            discardButton.hasDestructiveAction = true
+            if alert.runModal() != .alertSecondButtonReturn {
+                return cancelTermination()
             }
         }
+
+        if !activityArbiter.canTerminateNow {
+            let hasNonRecordingBlocker = activityArbiter.activeKinds.contains {
+                $0.blocksTermination && $0 != .recordingSession
+            }
+            if hasNonRecordingBlocker || isPresentingSavePanel || !pendingRecordingSaves.isEmpty {
+                return cancelTermination(showBlockedToast: true)
+            }
+        }
+
         return .terminateNow
     }
 
@@ -295,11 +333,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.didBecomeActiveObserver = nil
         }
         if let activeRecordingSave {
-            try? FileManager.default.removeItem(at: activeRecordingSave.fileURL)
+            Self.removeOwnedRegularFileIfPresent(at: activeRecordingSave.fileURL)
             self.activeRecordingSave = nil
         }
         for pending in pendingRecordingSaves {
-            try? FileManager.default.removeItem(at: pending.fileURL)
+            Self.removeOwnedRegularFileIfPresent(at: pending.result.fileURL)
         }
         pendingRecordingSaves.removeAll()
         syncPendingRecordingSaveCondition()
@@ -522,13 +560,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var hasClearableCCXHistory: Bool {
+        !clipboardStore.history.isEmpty
+            || clipboardStore.ownsCurrentPasteboardContent
+            || pinManager.canReopenClosedPin
+    }
+
+    private func showTerminationBlockedToast() {
+        if activityArbiter.isActive(.savePanel) || isPresentingSavePanel {
+            if let activeSavePanel {
+                NSApp.activate()
+                activeSavePanel.makeKeyAndOrderFront(nil)
+                toast.show(
+                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
+                    symbolName: "square.and.arrow.down"
+                )
+            } else {
+                toast.show(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    symbolName: "square.and.arrow.down"
+                )
+            }
+        } else if activityArbiter.isActive(.backgroundExport) {
+            toast.show(
+                CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                symbolName: "square.and.arrow.down"
+            )
+        } else if activityArbiter.isActive(.scrollCapture) {
+            toast.show(
+                CCXL10n.text("Finish Scroll Capture First", zh: "请先完成当前长截屏"),
+                symbolName: "scroll"
+            )
+        } else if recordingCoordinator.phase == .finalizing {
+            toast.show(
+                CCXL10n.text("Finishing Recording… Try Again Soon", zh: "正在生成录屏，请稍后再试"),
+                symbolName: "hourglass"
+            )
+        } else if activityArbiter.isActive(.recordingSession) {
+            toast.show(
+                CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
+                symbolName: "record.circle.fill"
+            )
+        } else {
+            toast.show(
+                CCXL10n.text("Finish Active Task First", zh: "请先完成当前操作"),
+                symbolName: "hourglass"
+            )
+        }
+    }
+
     private func prepareForCaptureSession() -> Bool {
         pendingLaunchTask?.cancel()
         pendingLaunchTask = nil
 
         if isPresentingSavePanel {
-            NSApp.activate()
-            activeSavePanel?.makeKeyAndOrderFront(nil)
+            if let activeSavePanel {
+                NSApp.activate()
+                activeSavePanel.makeKeyAndOrderFront(nil)
+            } else {
+                toast.show(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    symbolName: "square.and.arrow.down"
+                )
+            }
             return false
         }
         if snipCoordinator.isSessionActive {
@@ -595,7 +689,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func unlockClickThroughPins() {
-        guard pinManager.hasClickThroughPins else { return }
+        guard pinManager.hasClickThroughPins else {
+            toast.show(
+                CCXL10n.text("No Click-Through Pins", zh: "没有穿透贴图"),
+                symbolName: "cursorarrow.click"
+            )
+            return
+        }
         pinManager.disableClickThroughForAllPins()
         toast.show(CCXL10n.text("Click-Through Disabled", zh: "已解除鼠标穿透"), symbolName: "cursorarrow.click")
     }
@@ -634,6 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .copiedColor(let sample, let format):
             let text = sample.formatted(as: format)
             clipboardStore.copyText(text)
+            settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
             toast.show(CCXL10n.text("Copied \(text)", zh: "已拷贝 \(text)"), symbolName: "eyedropper")
         case .permissionDenied:
             menuBarController?.refresh()
@@ -684,6 +785,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.toast.show(CCXL10n.text("No Text Found", zh: "未识别到文字"), symbolName: "exclamationmark.circle")
                 } else {
                     self.clipboardStore.copyText(result.text)
+                    self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
                     switch result.kind {
                     case .qrCode:
                         self.toast.show(CCXL10n.text("QR Copied", zh: "已拷贝二维码内容"), symbolName: "qrcode.viewfinder")
@@ -708,7 +810,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isPresentingSavePanel {
             NSApp.activate()
             activeSavePanel?.makeKeyAndOrderFront(nil)
-            toast.show(CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"), symbolName: "exclamationmark.circle")
+            toast.show(
+                activeSavePanel != nil
+                    ? CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口")
+                    : CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                symbolName: "exclamationmark.circle"
+            )
             return
         }
 
@@ -863,12 +970,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func copyRecordingsFolderPath() {
         let path = displayPathForDirectory(preferredRecordingsDirectoryURL(createIfNeeded: false))
         clipboardStore.copyText(path)
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         toast.show(CCXL10n.text("Copied Folder Path", zh: "已拷贝目录路径"), symbolName: "doc.on.doc")
         menuBarController?.refresh()
     }
 
     private func copyVersionInfo(_ version: String) {
         clipboardStore.copyText(version)
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         toast.show(CCXL10n.text("Copied \(version)", zh: "已拷贝 \(version)"), symbolName: "doc.on.doc")
         menuBarController?.refresh()
     }
@@ -877,7 +986,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isPresentingSavePanel {
             NSApp.activate()
             activeSavePanel?.makeKeyAndOrderFront(nil)
-            toast.show(CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"), symbolName: "exclamationmark.circle")
+            toast.show(
+                activeSavePanel != nil
+                    ? CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口")
+                    : CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                symbolName: "exclamationmark.circle"
+            )
             return
         }
 
@@ -1035,8 +1149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let label = result.format.label
         let exportToken = activityArbiter.begin(.backgroundExport)
 
-        Task.detached(priority: .userInitiated) {
-            defer { exportToken.end() }
+        Self.pasteboardCleanupQueue.async { [weak self] in
             do {
                 let pasteDir = Self.pasteboardRecordingsDirectoryURL()
                 guard AtomicFileWriter.ensurePrivateDirectory(at: pasteDir) else {
@@ -1053,16 +1166,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 _ = Darwin.chmod(destURL.path, 0o600)
                 AtomicFileWriter.prunePrivateEntries(in: pasteDir, keepingLatest: Self.maxRetainedPasteboardRecordings)
 
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
+                    defer { exportToken.end() }
                     guard let self else { return }
                     self.clipboardStore.copyFileURL(destURL)
                     self.menuBarController?.refresh()
-                    self.settingsController?.updateHasClearableHistory(true)
+                    self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
                     self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
                     self.toast.show(CCXL10n.text("Copied \(label)", zh: "已拷贝 \(label)"), symbolName: "doc.on.doc")
                 }
             } catch {
-                await MainActor.run { [weak self] in
+                Task { @MainActor [weak self] in
+                    defer { exportToken.end() }
                     guard let self else { return }
                     self.toast.show(
                         CCXL10n.text("Copy Failed — Choose Save Location", zh: "拷贝失败，请选择保存位置"),
@@ -1083,18 +1198,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !pendingRecordingSaves.isEmpty {
             let next = pendingRecordingSaves.removeFirst()
             syncPendingRecordingSaveCondition()
-            presentSavePanel(for: next)
+            presentSavePanel(for: next.result, onComplete: next.onComplete)
         } else {
             syncPendingRecordingSaveCondition()
         }
     }
 
-    private func presentSavePanel(for result: RecordingResult) {
+    private func presentSavePanel(
+        for result: RecordingResult,
+        onComplete: (@MainActor (Bool) -> Void)? = nil
+    ) {
         if isPresentingSavePanel {
-            pendingRecordingSaves.append(result)
+            pendingRecordingSaves.append(PendingRecordingSave(result: result, onComplete: onComplete))
             syncPendingRecordingSaveCondition()
             NSApp.activate()
             activeSavePanel?.makeKeyAndOrderFront(nil)
+            toast.show(
+                activeSavePanel != nil
+                    ? CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口")
+                    : CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                symbolName: "exclamationmark.circle"
+            )
             return
         }
 
@@ -1119,36 +1243,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.begin { [weak self] response in
             Task { @MainActor [weak self] in
                 guard let self else {
+                    onComplete?(false)
                     panelToken.end()
                     return
                 }
-                self.isPresentingSavePanel = false
                 self.activeSavePanel = nil
 
                 guard response == .OK, let url = panel.url else {
+                    self.isPresentingSavePanel = false
                     if self.activeRecordingSave?.fileURL == result.fileURL {
                         self.activeRecordingSave = nil
                     }
-                    try? FileManager.default.removeItem(at: result.fileURL)
+                    if let onComplete {
+                        // Preserve result.fileURL so RecordingCoordinator restores the Completed HUD.
+                        onComplete(false)
+                    } else {
+                        Self.removeOwnedRegularFileIfPresent(at: result.fileURL)
+                    }
                     self.drainPendingRecordingSavesIfIdle()
                     panelToken.end()
                     return
                 }
 
+                // Keep isPresentingSavePanel = true and activeRecordingSave set until the file move
+                // (and any failure retry/discard alert) finishes so queued saves never collide.
                 let label = result.format.label
                 let exportToken = self.activityArbiter.begin(.backgroundExport)
                 panelToken.end()
+                onComplete?(true)
 
                 Task.detached(priority: .userInitiated) {
                     defer { exportToken.end() }
                     do {
                         try AtomicFileWriter.moveFileAtomically(from: result.fileURL, to: url)
                         await MainActor.run { [weak self] in
-                            if self?.activeRecordingSave?.fileURL == result.fileURL {
-                                self?.activeRecordingSave = nil
+                            guard let self else { return }
+                            if self.activeRecordingSave?.fileURL == result.fileURL {
+                                self.activeRecordingSave = nil
                             }
-                            self?.toast.show(CCXL10n.text("Saved \(label)", zh: "已保存 \(label)"), symbolName: "square.and.arrow.down")
-                            self?.drainPendingRecordingSavesIfIdle()
+                            self.isPresentingSavePanel = false
+                            self.toast.show(CCXL10n.text("Saved \(label)", zh: "已保存 \(label)"), symbolName: "square.and.arrow.down")
+                            self.drainPendingRecordingSavesIfIdle()
                         }
                     } catch {
                         let description = Self.userFriendlySaveError(error)
@@ -1165,12 +1300,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             alert.addButton(withTitle: CCXL10n.text("Choose Another Location…", zh: "选择其他位置…"))
                             alert.addButton(withTitle: CCXL10n.text("Discard Recording", zh: "丢弃录屏"))
                             if alert.runModal() == .alertFirstButtonReturn {
+                                self.isPresentingSavePanel = false
+                                if self.activeRecordingSave?.fileURL == result.fileURL {
+                                    self.activeRecordingSave = nil
+                                }
                                 self.presentSavePanel(for: result)
                             } else {
                                 if self.activeRecordingSave?.fileURL == result.fileURL {
                                     self.activeRecordingSave = nil
                                 }
-                                try? FileManager.default.removeItem(at: result.fileURL)
+                                self.isPresentingSavePanel = false
+                                Self.removeOwnedRegularFileIfPresent(at: result.fileURL)
                                 self.drainPendingRecordingSavesIfIdle()
                             }
                         }
@@ -1221,6 +1361,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+
+    /// Removes `url` only when it is an existing user-owned regular file (never follows leaf symlinks
+    /// or recursively removes directories).
+    private nonisolated static func removeOwnedRegularFileIfPresent(at url: URL) {
+        guard url.isFileURL, !url.path.isEmpty, !url.pathComponents.contains("..") else { return }
+        let cleanPath = AtomicFileWriter.normalizedPath(url.path)
+        guard cleanPath != "/" else { return }
+        let cleanURL = URL(fileURLWithPath: cleanPath)
+        let fileName = cleanURL.lastPathComponent
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", fileName != "/" else { return }
+
+        let parentPath = AtomicFileWriter.normalizedPath(cleanURL.deletingLastPathComponent().path)
+        let parentFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parentFD >= 0 else { return }
+        defer { Darwin.close(parentFD) }
+
+        var st = stat()
+        guard fstatat(parentFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid()
+        else {
+            return
+        }
+        _ = unlinkat(parentFD, fileName, 0)
     }
 
     private nonisolated static func pasteboardRecordingsDirectoryURL() -> URL {
@@ -1295,6 +1460,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSSound.beep()
             return
         }
+        guard activityArbiter.canTerminateNow,
+              !isPresentingSavePanel,
+              pendingRecordingSaves.isEmpty
+        else {
+            showTerminationBlockedToast()
+            return
+        }
         if forPermissionRetry {
             PermissionStatusModel.markPendingScreenRecordingRelaunch()
         }
@@ -1330,6 +1502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingCoordinator.cancelIfInReadyPhase()
         if onboardingController == nil {
             let controller = OnboardingWindowController(
+                permissions: permissionStatusModel,
                 snipCombo: currentSnipCombo,
                 onComplete: {
                     UserDefaults.standard.set(true, forKey: Self.hasCompletedOnboardingKey)
@@ -1363,11 +1536,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showSettings(anchoredTo anchorRect: NSRect? = nil) {
         recordingCoordinator.cancelIfInReadyPhase()
-        let hasClearable = !clipboardStore.history.isEmpty || clipboardStore.hasPasteboardContent
+        let hasClearable = hasClearableCCXHistory
         let recordingsFolderPath = displayPathForDirectory(preferredRecordingsDirectoryURL(createIfNeeded: false))
         let isCustomRecordingsFolder = self.isUsingCustomRecordingsFolder
         if settingsController == nil {
             let controller = SettingsWindowController(
+                permissions: permissionStatusModel,
                 updateManager: updateManager,
                 snipCombo: currentSnipCombo,
                 isSnipHotKeyRegistered: hotKeyManager.isRegistered(.snip),
@@ -1380,14 +1554,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 concealClipboard: clipboardStore.concealFromClipboardManagers,
                 resourceMetricsProvider: { [weak self] in
                     guard let self else { return .empty }
+                    let historyDir = ClipboardStore.defaultHistoryDirectoryURL()
+                    let pasteboardDir = Self.pasteboardRecordingsDirectoryURL()
                     return SettingsResourceMetricsInput(
                         historyCount: self.clipboardStore.history.count,
                         maxHistoryCount: self.clipboardStore.maxHistoryCount,
                         activePinCount: self.pinManager.pinCount,
-                        cacheDirectories: [
-                            ClipboardStore.defaultHistoryDirectoryURL(),
-                            Self.pasteboardRecordingsDirectoryURL(),
-                        ]
+                        cacheDirectories: [historyDir, pasteboardDir],
+                        measureDiskCacheBytes: {
+                            let historyBytes = AppResourceMonitor.totalRegularFilesByteSize(in: [historyDir])
+                            let pasteboardBytes = Self.pasteboardCleanupQueue.sync {
+                                AppResourceMonitor.totalRegularFilesByteSize(in: [pasteboardDir])
+                            }
+                            let (total, overflow) = historyBytes.addingReportingOverflow(pasteboardBytes)
+                            return overflow ? UInt64.max : total
+                        }
                     )
                 },
                 onBeginShortcutRecording: { [weak self] in
@@ -1432,18 +1613,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 },
                 onClearHistory: { [weak self] in
-                    self?.menuBarRequestedClearHistory()
-                    self?.toast.show(
-                        CCXL10n.text("History & Clipboard Cleared", zh: "已清空记录与剪贴板"),
+                    guard let self else { return }
+                    let clearedClipboard = self.clipboardStore.ownsCurrentPasteboardContent
+                    self.menuBarRequestedClearHistory()
+                    self.toast.show(
+                        clearedClipboard
+                            ? CCXL10n.text("History & Clipboard Cleared", zh: "已清空记录与剪贴板")
+                            : CCXL10n.text("Snip History Cleared", zh: "已清空截屏记录"),
                         symbolName: "trash"
                     )
                 },
                 onChangeHistoryRetention: { [weak self] policy in
                     guard let self else { return }
                     self.clipboardStore.retentionPolicy = policy
-                    self.settingsController?.updateHasClearableHistory(
-                        !self.clipboardStore.history.isEmpty || self.clipboardStore.hasPasteboardContent
-                    )
+                    self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
                     self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
                 },
                 onToggleConcealClipboard: { [weak self] concealed in
@@ -1506,7 +1689,7 @@ extension AppDelegate: MenuBarControllerDelegate {
     }
 
     func menuBarRequestedDiscardRecording() {
-        recordingCoordinator.cancelActiveSession()
+        recordingCoordinator.requestDiscardActiveSession()
     }
 
     func menuBarRequestedPinFromClipboard() {
@@ -1515,11 +1698,11 @@ extension AppDelegate: MenuBarControllerDelegate {
 
     func menuBarRequestedClearClipboard() {
         clipboardStore.clearClipboard()
-        DispatchQueue.global(qos: .utility).async {
+        Self.pasteboardCleanupQueue.async {
             Self.clearPasteboardRecordings()
         }
         menuBarController?.refresh()
-        settingsController?.updateHasClearableHistory(!clipboardStore.history.isEmpty || clipboardStore.hasPasteboardContent)
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         settingsController?.refreshResourceUsage(scheduleFollowUp: true)
     }
 
@@ -1532,8 +1715,9 @@ extension AppDelegate: MenuBarControllerDelegate {
 
     func menuBarRequestedCopyHistoryEntry(_ entry: SnipHistoryEntry) {
         guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
-        clipboardStore.copyImage(entry.image, scale: entry.scale, historyEntryID: entry.id)
+        clipboardStore.copyHistoryEntry(entry)
         menuBarController?.refresh()
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         toast.show(CCXL10n.text("Copied to Clipboard", zh: "已拷贝到剪贴板"))
     }
 
@@ -1548,7 +1732,7 @@ extension AppDelegate: MenuBarControllerDelegate {
     }
 
     func menuBarRequestedClearHistory() {
-        clipboardStore.clearHistoryAndClipboard()
+        clipboardStore.clearHistoryAndOwnedClipboard()
         pinManager.clearClosedPinHistory()
         snipCoordinator.clearLastSelections()
         let hasActiveRecordingOrExport = activityArbiter.isActive(.recordingSession)
@@ -1557,11 +1741,11 @@ extension AppDelegate: MenuBarControllerDelegate {
         if !recordingCoordinator.isSessionActive && !hasActiveRecordingOrExport {
             RecordingCoordinator.cleanupTemporaryRecordings(olderThan: 0)
         }
-        DispatchQueue.global(qos: .utility).async {
+        Self.pasteboardCleanupQueue.async {
             Self.clearPasteboardRecordings()
         }
         menuBarController?.refresh()
-        settingsController?.updateHasClearableHistory(false)
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         settingsController?.refreshResourceUsage(scheduleFollowUp: true)
     }
 

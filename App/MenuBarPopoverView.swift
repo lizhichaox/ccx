@@ -23,11 +23,7 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var pinnedHistoryIDs: Set<UUID> = []
 
     func updateRecordingStatusOnly(_ recordingStatus: RecordingMenuBarStatus?) {
-        let currentStatusKey = self.recordingStatus.map { ($0.isPaused, $0.formattedElapsed, $0.format) }
-        let nextStatusKey = recordingStatus.map { ($0.isPaused, $0.formattedElapsed, $0.format) }
-        if currentStatusKey?.0 != nextStatusKey?.0
-            || currentStatusKey?.1 != nextStatusKey?.1
-            || currentStatusKey?.2 != nextStatusKey?.2 {
+        if self.recordingStatus != recordingStatus {
             self.recordingStatus = recordingStatus
         }
     }
@@ -252,51 +248,65 @@ private struct ActiveRecordingBanner: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let palette: CCXBadgePalette = status.isPaused ? .orange : .red
+        let palette: CCXBadgePalette = (status.isCountingDown || status.isPaused) ? .orange : .red
         let tint = palette.accentColor
         let labelTint = palette.labelColor(for: colorScheme)
+        let titleText: String = if status.isCountingDown {
+            CCXL10n.text("Starting · \(status.format.label)", zh: "即将录制 · \(status.format.label)")
+        } else if status.isPaused {
+            CCXL10n.text("Paused · \(status.format.label)", zh: "已暂停 · \(status.format.label)")
+        } else {
+            CCXL10n.text("Recording · \(status.format.label)", zh: "录制中 · \(status.format.label)")
+        }
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Circle()
                     .fill(labelTint)
                     .frame(width: 8, height: 8)
-                Text(
-                    status.isPaused
-                        ? CCXL10n.text("Paused · \(status.format.label)", zh: "已暂停 · \(status.format.label)")
-                        : CCXL10n.text("Recording · \(status.format.label)", zh: "录制中 · \(status.format.label)")
-                )
+                Text(titleText)
                     .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
                 Spacer()
                 Text(status.formattedElapsed)
                     .font(.system(size: 12.5, weight: .bold).monospacedDigit())
                     .foregroundStyle(labelTint)
             }
 
-            HStack(spacing: 6) {
+            if status.isCountingDown {
                 PinControlPill(
-                    title: status.isPaused ? CCXL10n.text("Resume", zh: "继续") : CCXL10n.text("Pause", zh: "暂停"),
-                    symbol: status.isPaused ? "play.fill" : "pause.fill",
-                    tint: (status.isPaused ? CCXBadgePalette.teal : CCXBadgePalette.orange).labelColor(for: colorScheme),
-                    isActive: status.isPaused,
-                    action: onTogglePause
-                )
-                PinControlPill(
-                    title: CCXL10n.text("Stop", zh: "停止"),
-                    symbol: "stop.fill",
+                    title: CCXL10n.text("Cancel Countdown", zh: "取消倒计时"),
+                    symbol: "xmark",
                     tint: CCXBadgePalette.red.labelColor(for: colorScheme),
-                    isActive: true,
-                    action: onStop
+                    isDestructive: true,
+                    action: onDiscard
                 )
-                Button(action: onDiscard) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 30, height: 30)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else {
+                HStack(spacing: 6) {
+                    PinControlPill(
+                        title: status.isPaused ? CCXL10n.text("Resume", zh: "继续") : CCXL10n.text("Pause", zh: "暂停"),
+                        symbol: status.isPaused ? "play.fill" : "pause.fill",
+                        tint: (status.isPaused ? CCXBadgePalette.teal : CCXBadgePalette.orange).labelColor(for: colorScheme),
+                        isActive: status.isPaused,
+                        action: onTogglePause
+                    )
+                    PinControlPill(
+                        title: CCXL10n.text("Stop", zh: "停止"),
+                        symbol: "stop.fill",
+                        tint: CCXBadgePalette.red.labelColor(for: colorScheme),
+                        isActive: true,
+                        action: onStop
+                    )
+                    Button(action: onDiscard) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 30, height: 30)
+                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .help(CCXL10n.text("Cancel Recording", zh: "取消录制"))
+                    .accessibilityLabel(CCXL10n.text("Cancel Recording", zh: "取消录制"))
                 }
-                .buttonStyle(.plain)
-                .help(CCXL10n.text("Cancel Recording", zh: "取消录制"))
-                .accessibilityLabel(CCXL10n.text("Cancel Recording", zh: "取消录制"))
             }
         }
         .padding(10)
@@ -782,7 +792,7 @@ private struct RecentClearButton: View {
                 )
         }
         .buttonStyle(.plain)
-        .help(CCXL10n.text("Clear recent snips and clipboard", zh: "清空最近截屏与剪贴板"))
+        .help(CCXL10n.text("Clear recent snips", zh: "清空最近截屏"))
         .onHover { isHovering = $0 }
     }
 }
@@ -971,6 +981,7 @@ private struct FloatingPinsSection: View {
                         tint: CCXBadgePalette.teal.labelColor(for: colorScheme),
                         action: onReopenClosedPin
                     )
+                    .help(CCXL10n.text("Reopen closed pin (⇧⌘T)", zh: "恢复刚关闭的贴图 (⇧⌘T)"))
                 }
             }
         }

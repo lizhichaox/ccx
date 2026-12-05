@@ -49,7 +49,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         case vertical
     }
 
-    private let model = PermissionStatusModel()
+    private let model: PermissionStatusModel
     private let flow = OnboardingFlowState()
     private let onComplete: () -> Void
     private let onTrySnip: () -> Void
@@ -68,12 +68,14 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     private var lastDiscreteSwipeTime: TimeInterval = 0
 
     init(
+        permissions: PermissionStatusModel = PermissionStatusModel(),
         snipCombo: HotKeyCombo = .defaultSnip,
         onComplete: @escaping () -> Void,
         onTrySnip: @escaping () -> Void,
         onRelaunch: @escaping () -> Void = { _ = AppRelauncher.relaunch() },
         onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
+        self.model = permissions
         self.onComplete = onComplete
         self.onTrySnip = onTrySnip
         self.onRelaunch = onRelaunch
@@ -89,6 +91,11 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        let model = self.model
+        let consumerID = ObjectIdentifier(self)
+        Task { @MainActor in
+            model.stopPolling(consumerID: consumerID)
+        }
         if let eventMonitor {
             let box = SendableEventMonitorBox(monitor: eventMonitor)
             if Thread.isMainThread {
@@ -116,7 +123,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
             flow.requestedScreenRecording = true
             model.markSuspectedStaleScreenRecordingGrant()
         }
-        model.startPolling()
+        model.startPolling(for: self)
 
         let targetScreen = Self.targetScreen(for: anchor)
         let currentScreen = window.screen ?? WindowScreenLocator.screen(for: window.frame)
@@ -145,7 +152,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
                 guard let self else { return }
                 self.onComplete()
                 self.window?.orderOut(nil)
-                self.model.stopPolling()
+                self.model.stopPolling(for: self)
                 self.removeEventMonitor()
                 if self.isWindowVisible {
                     self.isWindowVisible = false
@@ -223,7 +230,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         if flow.step == .ready || model.status.screenRecording {
             onComplete()
         }
-        model.stopPolling()
+        model.stopPolling(for: self)
         removeEventMonitor()
         if isWindowVisible {
             isWindowVisible = false
@@ -517,6 +524,8 @@ private struct OnboardingView: View {
                             .padding(.top, 28)
                             .padding(.bottom, 12)
                             .frame(width: pageWidth, height: proxy.size.height)
+                            .disabled(flow.step != .welcome)
+                            .accessibilityHidden(flow.step != .welcome)
 
                         PermissionsStepView(
                             model: model,
@@ -528,12 +537,16 @@ private struct OnboardingView: View {
                             .padding(.top, 28)
                             .padding(.bottom, 12)
                             .frame(width: pageWidth, height: proxy.size.height)
+                            .disabled(flow.step != .permissions)
+                            .accessibilityHidden(flow.step != .permissions)
 
                         ReadyStepView(flow: flow)
                             .padding(.horizontal, 20)
                             .padding(.top, 28)
                             .padding(.bottom, 12)
                             .frame(width: pageWidth, height: proxy.size.height)
+                            .disabled(flow.step != .ready)
+                            .accessibilityHidden(flow.step != .ready)
                     }
                     .offset(x: -CGFloat(flow.step.rawValue) * pageWidth + flow.swipeOffset)
                 }

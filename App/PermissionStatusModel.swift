@@ -13,7 +13,8 @@ final class PermissionStatusModel: ObservableObject {
     @Published private(set) var isResettingScreenRecording = false
     @Published private(set) var mayHaveStaleScreenRecordingGrant = false
 
-    private var isPollingEnabled = false
+    private var pollingConsumers: Set<ObjectIdentifier> = []
+    private var isPollingEnabled: Bool { !pollingConsumers.isEmpty }
     nonisolated(unsafe) private var pollTask: Task<Void, Never>?
     nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
 
@@ -69,7 +70,16 @@ final class PermissionStatusModel: ObservableObject {
     /// Polls every 1.5s only while required permissions are still missing, pausing
     /// once granted and refreshing immediately whenever the user switches back to CCX.
     func startPolling() {
-        isPollingEnabled = true
+        startPolling(consumerID: ObjectIdentifier(self))
+    }
+
+    /// Starts shared polling for `consumer` (reference-counted across open windows).
+    func startPolling(for consumer: AnyObject) {
+        startPolling(consumerID: ObjectIdentifier(consumer))
+    }
+
+    private func startPolling(consumerID: ObjectIdentifier) {
+        pollingConsumers.insert(consumerID)
         refresh()
 
         if activeObserver == nil {
@@ -101,7 +111,17 @@ final class PermissionStatusModel: ObservableObject {
     }
 
     func stopPolling() {
-        isPollingEnabled = false
+        stopPolling(consumerID: ObjectIdentifier(self))
+    }
+
+    /// Stops shared polling for `consumer`, cancelling the timer only once no consumers remain.
+    func stopPolling(for consumer: AnyObject) {
+        stopPolling(consumerID: ObjectIdentifier(consumer))
+    }
+
+    func stopPolling(consumerID: ObjectIdentifier) {
+        pollingConsumers.remove(consumerID)
+        guard pollingConsumers.isEmpty else { return }
         pollTask?.cancel()
         pollTask = nil
         if let activeObserver {

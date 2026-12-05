@@ -68,27 +68,45 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     }
 
     private struct StatusButtonRenderKey: Equatable {
+        let isCountingDown: Bool
         let isPaused: Bool
         let formattedElapsed: String
         let format: RecordingFormat
     }
 
+    private enum RecordingButtonMode: Equatable {
+        case countdown
+        case recording
+        case paused
+    }
+
     private static let statusTimerFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+    private static let countdownStatusIcon: NSImage? = makeRecordingStatusIcon(
+        symbolName: "timer",
+        tintColor: .systemOrange,
+        accessibilityDescription: CCXL10n.text("Starting Recording", zh: "录制倒计时")
+    )
     private static let recordingStatusIcon: NSImage? = makeRecordingStatusIcon(
         symbolName: "record.circle.fill",
-        tintColor: .systemRed
+        tintColor: .systemRed,
+        accessibilityDescription: CCXL10n.text("Recording", zh: "录制中")
     )
     private static let pausedStatusIcon: NSImage? = makeRecordingStatusIcon(
         symbolName: "pause.circle.fill",
-        tintColor: .systemOrange
+        tintColor: .systemOrange,
+        accessibilityDescription: CCXL10n.text("Paused", zh: "已暂停")
     )
 
-    private static func makeRecordingStatusIcon(symbolName: String, tintColor: NSColor) -> NSImage? {
+    private static func makeRecordingStatusIcon(
+        symbolName: String,
+        tintColor: NSColor,
+        accessibilityDescription: String
+    ) -> NSImage? {
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
             .applying(NSImage.SymbolConfiguration(paletteColors: [tintColor]))
         let image = NSImage(
             systemSymbolName: symbolName,
-            accessibilityDescription: CCXL10n.text("Recording", zh: "录制中")
+            accessibilityDescription: accessibilityDescription
         )?
             .withSymbolConfiguration(symbolConfig)
         image?.isTemplate = false
@@ -111,7 +129,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private var recordingStatus: RecordingMenuBarStatus?
     private var lastStatusButtonKey: StatusButtonRenderKey?
     private var isShowingRecordingButton = false
-    private var lastRecordingPaused: Bool?
+    private var lastRecordingMode: RecordingButtonMode?
     private var brandButtonImage: NSImage?
     private var snipHotKeyCombo: HotKeyCombo = .defaultSnip
     private var isSnipHotKeyRegistered = true
@@ -210,7 +228,12 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let previous = recordingStatus
         recordingStatus = status
         let nextKey = status.map {
-            StatusButtonRenderKey(isPaused: $0.isPaused, formattedElapsed: $0.formattedElapsed, format: $0.format)
+            StatusButtonRenderKey(
+                isCountingDown: $0.isCountingDown,
+                isPaused: $0.isPaused,
+                formattedElapsed: $0.formattedElapsed,
+                format: $0.format
+            )
         }
         guard nextKey != lastStatusButtonKey else { return }
         lastStatusButtonKey = nextKey
@@ -220,6 +243,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
         let isElapsedTickOnly = previous != nil
             && status != nil
+            && previous?.isCountingDown == status?.isCountingDown
             && previous?.isPaused == status?.isPaused
             && previous?.format == status?.format
         if isElapsedTickOnly {
@@ -416,8 +440,8 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.statusItem.button?.highlight(true)
             if let panel = self.panel, panel.isVisible {
+                self.statusItem.button?.highlight(true)
                 self.layoutAndPosition(panel: panel)
             }
         }
@@ -587,9 +611,13 @@ final class MenuBarController: NSObject, NSWindowDelegate {
     private func updateStatusTooltip() {
         let nextTooltip: String
         if let recordingStatus {
-            let stateWord = recordingStatus.isPaused
-                ? CCXL10n.text("Paused", zh: "已暂停")
-                : CCXL10n.text("Recording", zh: "录制中")
+            let stateWord: String = if recordingStatus.isCountingDown {
+                CCXL10n.text("Starting", zh: "即将录制")
+            } else if recordingStatus.isPaused {
+                CCXL10n.text("Paused", zh: "已暂停")
+            } else {
+                CCXL10n.text("Recording", zh: "录制中")
+            }
             nextTooltip = "CCX — \(stateWord) \(recordingStatus.format.label) (\(recordingStatus.formattedElapsed))"
         } else if pinManager.hasClickThroughPins {
             nextTooltip = CCXL10n.text(
@@ -622,7 +650,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         guard let status = recordingStatus else {
             guard isShowingRecordingButton else { return }
             isShowingRecordingButton = false
-            lastRecordingPaused = nil
+            lastRecordingMode = nil
             statusItem.length = NSStatusItem.squareLength
             button.image = brandButtonImage
             button.imagePosition = .imageOnly
@@ -631,13 +659,29 @@ final class MenuBarController: NSObject, NSWindowDelegate {
             return
         }
 
-        if !isShowingRecordingButton || lastRecordingPaused != status.isPaused {
+        let nextMode: RecordingButtonMode = if status.isCountingDown {
+            .countdown
+        } else if status.isPaused {
+            .paused
+        } else {
+            .recording
+        }
+        if !isShowingRecordingButton || lastRecordingMode != nextMode {
             isShowingRecordingButton = true
-            lastRecordingPaused = status.isPaused
+            lastRecordingMode = nextMode
             statusItem.length = NSStatusItem.variableLength
-            button.image = status.isPaused ? Self.pausedStatusIcon : Self.recordingStatusIcon
+            switch nextMode {
+            case .countdown:
+                button.image = Self.countdownStatusIcon
+                button.contentTintColor = .systemOrange
+            case .paused:
+                button.image = Self.pausedStatusIcon
+                button.contentTintColor = .systemOrange
+            case .recording:
+                button.image = Self.recordingStatusIcon
+                button.contentTintColor = .systemRed
+            }
             button.imagePosition = .imageLeading
-            button.contentTintColor = status.isPaused ? .systemOrange : .systemRed
         }
         button.attributedTitle = NSAttributedString(
             string: " \(status.formattedElapsed)",
@@ -707,6 +751,12 @@ final class MenuBarController: NSObject, NSWindowDelegate {
 
                 if keyCode == 53 {
                     self.hidePanel()
+                    return true
+                }
+
+                if modifiers == [.command, .shift], chars == "t", self.pinManager.canReopenClosedPin {
+                    self.hidePanel()
+                    self.delegate?.menuBarRequestedReopenClosedPin()
                     return true
                 }
 

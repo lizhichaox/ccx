@@ -28,6 +28,8 @@ final class SettingsHotKeyState: ObservableObject {
     @Published var isCustomRecordingsFolder: Bool
     @Published var historyRetention: SnipHistoryRetention
     @Published var concealFromClipboardManagers: Bool
+    @Published var maxContentHeight: CGFloat? = nil
+    @Published var measuredContentHeight: CGFloat = 0
 
     init(
         snipCombo: HotKeyCombo = .defaultSnip,
@@ -101,6 +103,21 @@ struct SettingsResourceMetricsInput: Sendable {
     let maxHistoryCount: Int
     let activePinCount: Int
     let cacheDirectories: [URL]
+    let measureDiskCacheBytes: (@Sendable () -> UInt64)?
+
+    init(
+        historyCount: Int,
+        maxHistoryCount: Int,
+        activePinCount: Int,
+        cacheDirectories: [URL],
+        measureDiskCacheBytes: (@Sendable () -> UInt64)? = nil
+    ) {
+        self.historyCount = historyCount
+        self.maxHistoryCount = maxHistoryCount
+        self.activePinCount = activePinCount
+        self.cacheDirectories = cacheDirectories
+        self.measureDiskCacheBytes = measureDiskCacheBytes
+    }
 
     static let empty = SettingsResourceMetricsInput(
         historyCount: 0,
@@ -119,7 +136,7 @@ private struct SendableSettingsTeardown: @unchecked Sendable {
 /// customizable snip shortcut), macOS permissions, and an expandable resource usage overview.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
-    private let permissions = PermissionStatusModel()
+    private let permissions: PermissionStatusModel
     private let hotKeyState: SettingsHotKeyState
     private let launchAtLoginState = SettingsLaunchAtLoginState()
     private let resourceState = SettingsResourceState()
@@ -145,6 +162,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     nonisolated(unsafe) private var shortcutMonitor: Any?
     nonisolated(unsafe) private var didBecomeActiveObserver: NSObjectProtocol?
     nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenParametersObserver: NSObjectProtocol?
     nonisolated(unsafe) private var resourcePollTask: Task<Void, Never>?
     nonisolated(unsafe) private var resourceSampleTask: Task<Void, Never>?
     nonisolated(unsafe) private var resourceFollowUpTask: Task<Void, Never>?
@@ -152,11 +170,13 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var resourcePollGeneration: UInt64 = 0
     private var isWindowMiniaturized = false
     private var isWindowOccluded = false
+    private var isConfirmationSheetPresented = false
 
     var onWindowVisibilityChanged: ((Bool) -> Void)?
     private(set) var isWindowVisible = false
 
     init(
+        permissions: PermissionStatusModel = PermissionStatusModel(),
         updateManager: AppUpdateManager,
         snipCombo: HotKeyCombo = .defaultSnip,
         isSnipHotKeyRegistered: Bool = true,
@@ -185,6 +205,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         onRelaunch: @escaping () -> Void = { _ = AppRelauncher.relaunch() },
         onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
+        self.permissions = permissions
         self.updateManager = updateManager
         self.hotKeyState = SettingsHotKeyState(
             snipCombo: snipCombo,
@@ -218,12 +239,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     deinit {
+        let permissions = self.permissions
+        let consumerID = ObjectIdentifier(self)
+        Task { @MainActor in
+            permissions.stopPolling(consumerID: consumerID)
+        }
         resourcePollTask?.cancel()
         resourceSampleTask?.cancel()
         resourceFollowUpTask?.cancel()
         let teardown = SendableSettingsTeardown(
             monitor: shortcutMonitor,
-            observers: [didBecomeActiveObserver, occlusionObserver].compactMap { $0 }
+            observers: [didBecomeActiveObserver, occlusionObserver, screenParametersObserver].compactMap { $0 }
         )
         let cleanup: @Sendable () -> Void = {
             if let monitor = teardown.monitor {
@@ -348,8 +374,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let sampleGeneration = resourceSampleGeneration
         resourceSampleTask?.cancel()
         let directories = input.cacheDirectories
+        let measureDiskCacheBytes = input.measureDiskCacheBytes
         resourceSampleTask = Task.detached(priority: .utility) { [weak self] in
-            let diskBytes = AppResourceMonitor.totalRegularFilesByteSize(in: directories)
+            let diskBytes = measureDiskCacheBytes?() ?? AppResourceMonitor.totalRegularFilesByteSize(in: directories)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self,
@@ -486,6 +513,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 }
             }
         }
+
+        screenParametersObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isWindowVisible else { return }
+                self.updateMaxContentHeight(for: nil)
+                self.syncWindowHeightToFit(preserveTopEdge: true)
+            }
+        }
     }
 
     private func removeWindowObservers() {
@@ -496,6 +535,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         if let occlusionObserver {
             NotificationCenter.default.removeObserver(occlusionObserver)
             self.occlusionObserver = nil
+        }
+        if let screenParametersObserver {
+            NotificationCenter.default.removeObserver(screenParametersObserver)
+            self.screenParametersObserver = nil
         }
     }
 
@@ -509,7 +552,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         launchAtLoginState.syncStatus()
         permissions.refresh()
-        permissions.startPolling()
+        permissions.startPolling(for: self)
 
         if !window.isVisible {
             let initialSection: SettingsDisclosureSection? = permissions.status.screenRecording ? nil : .permissions
@@ -541,6 +584,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             shouldReposition = false
         }
 
+        updateMaxContentHeight(for: targetScreen)
         syncWindowHeightToFit(preserveTopEdge: !shouldReposition)
         if shouldReposition {
             position(window: window, anchoredTo: anchorRect, targetScreen: targetScreen)
@@ -619,12 +663,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 self?.onOpenGuide(self?.window?.frame)
             },
             onClearHistory: { [weak self] in
-                self?.stopRecordingShortcut()
-                self?.onClearHistory()
+                self?.confirmClearHistory()
             },
             onChangeHistoryRetention: { [weak self] policy in
-                self?.hotKeyState.historyRetention = policy
-                self?.onChangeHistoryRetention(policy)
+                self?.handleHistoryRetentionSelection(policy)
             },
             onToggleConcealClipboard: { [weak self] concealed in
                 self?.hotKeyState.concealFromClipboardManagers = concealed
@@ -663,6 +705,85 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         window.contentView = hostingView
         return window
+    }
+
+    // MARK: - Destructive Action Confirmations
+
+    private func confirmClearHistory() {
+        stopRecordingShortcut()
+        guard !isConfirmationSheetPresented else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = CCXL10n.text("Clear Snip History?", zh: "清空截屏记录？")
+        alert.informativeText = CCXL10n.text(
+            "This removes saved recent snips, closed pins, and any CCX clipboard item. Items copied in other apps stay untouched.",
+            zh: "将清除最近截屏、可恢复贴图以及 CCX 拷贝的剪贴板内容。其他应用的剪贴板内容不受影响。"
+        )
+        _ = alert.addButton(withTitle: CCXL10n.text("Cancel", zh: "取消"))
+        let clearButton = alert.addButton(withTitle: CCXL10n.text("Clear History", zh: "清空记录"))
+        clearButton.hasDestructiveAction = true
+
+        presentConfirmationAlert(alert) { [weak self] confirmed in
+            guard confirmed else { return }
+            self?.onClearHistory()
+        }
+    }
+
+    private func handleHistoryRetentionSelection(_ policy: SnipHistoryRetention) {
+        guard policy != hotKeyState.historyRetention else { return }
+        if policy == .disabled && resourceMetricsProvider().historyCount > 0 {
+            stopRecordingShortcut()
+            guard !isConfirmationSheetPresented else {
+                hotKeyState.objectWillChange.send()
+                return
+            }
+
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = CCXL10n.text("Stop Saving Snip History?", zh: "停止保存截屏记录？")
+            alert.informativeText = CCXL10n.text(
+                "Switching to \"Don't Save\" will immediately delete your saved recent snips.",
+                zh: "切换到“不保存记录”将立即删除当前已保存的最近截屏。"
+            )
+            _ = alert.addButton(withTitle: CCXL10n.text("Keep History", zh: "保留记录"))
+            let confirmButton = alert.addButton(withTitle: CCXL10n.text("Delete & Don't Save", zh: "删除且不保存"))
+            confirmButton.hasDestructiveAction = true
+
+            presentConfirmationAlert(alert) { [weak self] confirmed in
+                guard let self else { return }
+                if confirmed {
+                    self.hotKeyState.historyRetention = .disabled
+                    self.onChangeHistoryRetention(.disabled)
+                } else {
+                    self.hotKeyState.objectWillChange.send()
+                }
+            }
+            return
+        }
+
+        hotKeyState.historyRetention = policy
+        onChangeHistoryRetention(policy)
+    }
+
+    private func presentConfirmationAlert(
+        _ alert: NSAlert,
+        completion: @escaping @MainActor (Bool) -> Void
+    ) {
+        isConfirmationSheetPresented = true
+        if let window, window.isVisible {
+            alert.beginSheetModal(for: window) { [weak self] response in
+                Task { @MainActor [weak self] in
+                    self?.isConfirmationSheetPresented = false
+                    completion(response == .alertSecondButtonReturn)
+                }
+            }
+        } else {
+            NSApp.activate()
+            let response = alert.runModal()
+            isConfirmationSheetPresented = false
+            completion(response == .alertSecondButtonReturn)
+        }
     }
 
     // MARK: - Shortcut Recording
@@ -840,6 +961,27 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         return true
     }
 
+    private func updateMaxContentHeight(for screen: NSScreen?) {
+        let resolvedScreen = screen
+            ?? window?.screen
+            ?? window.flatMap { WindowScreenLocator.screen(for: $0.frame) }
+            ?? WindowScreenLocator.activeCursorScreen()
+        guard let visibleFrame = resolvedScreen?.visibleFrame else { return }
+        let maxFrameHeight = max(240, floor(visibleFrame.height - 14))
+        let nextMax: CGFloat
+        if let window {
+            nextMax = max(
+                240,
+                floor(window.contentRect(forFrameRect: NSRect(x: 0, y: 0, width: 368, height: maxFrameHeight)).height)
+            )
+        } else {
+            nextMax = maxFrameHeight
+        }
+        if hotKeyState.maxContentHeight != nextMax {
+            hotKeyState.maxContentHeight = nextMax
+        }
+    }
+
     private func scheduleWindowHeightSync() {
         DispatchQueue.main.async { [weak self] in
             self?.syncWindowHeightToFit(preserveTopEdge: true)
@@ -848,6 +990,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     private func syncWindowHeightToFit(preserveTopEdge: Bool) {
         guard let window, let contentView = window.contentView else { return }
+        updateMaxContentHeight(for: nil)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         NSAnimationContext.beginGrouping()
@@ -859,8 +1002,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         contentView.layoutSubtreeIfNeeded()
-        let fitting = contentView.fittingSize
+        var fitting = contentView.fittingSize
         guard fitting.width > 0, fitting.height > 0 else { return }
+        if let maxHeight = hotKeyState.maxContentHeight, fitting.height > maxHeight + 0.5 {
+            if hotKeyState.measuredContentHeight < fitting.height {
+                hotKeyState.measuredContentHeight = fitting.height
+            }
+            fitting.height = maxHeight
+            contentView.layoutSubtreeIfNeeded()
+        }
         let currentContentSize = window.contentRect(forFrameRect: window.frame).size
         guard abs(currentContentSize.width - fitting.width) > 0.5
             || abs(currentContentSize.height - fitting.height) > 0.5
@@ -912,6 +1062,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.setFrame(NSRect(origin: origin, size: size), display: window.isVisible)
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        guard isWindowVisible else { return }
+        updateMaxContentHeight(for: window?.screen)
+        syncWindowHeightToFit(preserveTopEdge: true)
+    }
+
     func windowDidResignKey(_ notification: Notification) {
         if hotKeyState.recordingAction != nil {
             stopRecordingShortcut()
@@ -936,7 +1092,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             stopRecordingShortcut()
         }
         removeWindowObservers()
-        permissions.stopPolling()
+        permissions.stopPolling(for: self)
         isWindowMiniaturized = false
         isWindowOccluded = false
         resourcePollGeneration &+= 1
@@ -982,7 +1138,7 @@ private struct SettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .center, spacing: 12) {
+        let innerContent = VStack(alignment: .center, spacing: 12) {
             SettingsIdentityHeader(onCopyVersion: onCopyVersion)
 
             VStack(spacing: 10) {
@@ -1096,6 +1252,29 @@ private struct SettingsView: View {
         .padding(.bottom, 16)
         .frame(width: 368, alignment: .top)
         .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.height
+        } action: { oldHeight, newHeight in
+            if abs(hotKeyState.measuredContentHeight - newHeight) > 0.5 {
+                hotKeyState.measuredContentHeight = newHeight
+                onContentHeightChange()
+            } else if abs(oldHeight - newHeight) > 0.5 {
+                onContentHeightChange()
+            }
+        }
+
+        Group {
+            if let maxHeight = hotKeyState.maxContentHeight,
+               hotKeyState.measuredContentHeight > maxHeight + 0.5
+            {
+                ScrollView(.vertical, showsIndicators: true) {
+                    innerContent
+                }
+                .frame(width: 368, height: maxHeight, alignment: .top)
+            } else {
+                innerContent
+            }
+        }
         .background {
             LinearGradient(
                 colors: [
@@ -1108,13 +1287,6 @@ private struct SettingsView: View {
             )
             .ignoresSafeArea()
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.height
-        } action: { oldHeight, newHeight in
-            if abs(oldHeight - newHeight) > 0.5 {
-                onContentHeightChange()
-            }
-        }
         .onChange(of: hotKeyState.recordingAction) { _, _ in
             onContentHeightChange()
         }
@@ -1122,6 +1294,9 @@ private struct SettingsView: View {
             onContentHeightChange()
         }
         .onChange(of: hotKeyState.optionalFeedbackMessage) { _, _ in
+            onContentHeightChange()
+        }
+        .onChange(of: hotKeyState.maxContentHeight) { _, _ in
             onContentHeightChange()
         }
     }
@@ -1236,7 +1411,7 @@ private struct StorageAndPrivacyDisclosureSection: View {
     private var subtitle: String {
         let retention = hotKeyState.historyRetention.localizedTitle
         if hotKeyState.concealFromClipboardManagers {
-            return CCXL10n.text("\(retention) · Private", zh: "\(retention) · 隐私剪贴板")
+            return CCXL10n.text("Recordings · \(retention) · Private", zh: "录屏目录 · \(retention) · 隐私剪贴板")
         }
         return CCXL10n.text("Recordings · \(retention)", zh: "录屏目录 · \(retention)")
     }
@@ -1456,6 +1631,9 @@ private struct SettingsIdentityHeader: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .help(CCXL10n.text("Right-click to copy version", zh: "右键拷贝版本号"))
+                    .accessibilityAction(named: Text(CCXL10n.text("Copy Version", zh: "拷贝版本号"))) {
+                        onCopyVersion(versionString)
+                    }
                     .contextMenu {
                         Button(CCXL10n.text("Copy Version", zh: "拷贝版本号")) {
                             onCopyVersion(versionString)
@@ -1813,6 +1991,10 @@ private struct OptionalShortcutRow: View {
                                     .strokeBorder(Color.accentColor.opacity(0.55), lineWidth: 1.2)
                             )
                             .fixedSize()
+                            .accessibilityLabel(CCXL10n.text(
+                                "Recording shortcut for \(action.displayName): \(liveRecordingLabel). Press keys, Escape to cancel, or Delete to clear.",
+                                zh: "正在录制「\(action.displayName)」快捷键：\(liveRecordingLabel)，按下按键、按 Esc 取消或按 Delete 清除"
+                            ))
 
                         Button(action: onCancelRecording) {
                             Image(systemName: "xmark")
@@ -1828,6 +2010,10 @@ private struct OptionalShortcutRow: View {
                         .buttonStyle(.plain)
                         .onHover { isHoveringCancel = $0 }
                         .help(CCXL10n.text("Cancel recording (Esc)", zh: "取消录制 (Esc)"))
+                        .accessibilityLabel(CCXL10n.text(
+                            "Cancel shortcut recording for \(action.displayName)",
+                            zh: "取消录制「\(action.displayName)」快捷键"
+                        ))
                     }
                 } else if let combo {
                     HStack(spacing: 4) {
@@ -1868,6 +2054,10 @@ private struct OptionalShortcutRow: View {
                         .buttonStyle(.plain)
                         .onHover { isHoveringPill = $0 }
                         .help(CCXL10n.text("Click to customize shortcut", zh: "点击自定义快捷键"))
+                        .accessibilityLabel(CCXL10n.text(
+                            "\(action.displayName) shortcut \(combo.displayString). Click to customize.",
+                            zh: "「\(action.displayName)」快捷键 \(combo.displayString)，点击自定义"
+                        ))
                     }
                 } else {
                     Button(action: onStartRecording) {
@@ -1889,6 +2079,10 @@ private struct OptionalShortcutRow: View {
                     .buttonStyle(.plain)
                     .onHover { isHoveringPill = $0 }
                     .help(CCXL10n.text("Click to assign shortcut", zh: "点击设置快捷键"))
+                    .accessibilityLabel(CCXL10n.text(
+                        "\(action.displayName) shortcut not set. Click to assign.",
+                        zh: "「\(action.displayName)」未设置快捷键，点击设置"
+                    ))
                 }
             }
             .padding(.leading, 43)
@@ -1899,6 +2093,18 @@ private struct OptionalShortcutRow: View {
                 Text(feedback)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.leading, 43)
+                    .padding(.trailing, 10)
+                    .padding(.bottom, 5)
+            } else if isRecording {
+                Text(CCXL10n.text(
+                    "Press keys · Esc cancel · Delete clear",
+                    zh: "按下按键 · Esc 取消 · Delete 清除"
+                ))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 43)
@@ -2085,6 +2291,8 @@ private struct RecordingsFolderRow: View {
                     .truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            .accessibilityAction(named: Text(CCXL10n.text("Copy Folder Path", zh: "拷贝目录路径")), onCopyPath)
 
             HStack(spacing: 5) {
                 if isCustom {
