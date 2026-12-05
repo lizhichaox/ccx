@@ -51,7 +51,6 @@ targets:
       - path: App
     dependencies:
       - package: CCXCore
-      - package: CCXAnnotate
       - package: CCXCapture
       - package: CCXPin
       - package: CCXRecord
@@ -78,6 +77,7 @@ targets:
       configs:
         Debug:
           ONLY_ACTIVE_ARCH: YES
+          ENABLE_TESTABILITY: YES
         Release:
           ENABLE_HARDENED_RUNTIME: YES
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
@@ -85,4 +85,41 @@ targets:
           ONLY_ACTIVE_ARCH: NO
           OTHER_CODE_SIGN_FLAGS: "--timestamp"
     scheme:
-      gatherCoverageData: false
+      gatherCoverageData: true
+      testTargets:
+        - CCXTests
+
+  CCXTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "15.0"
+    configFiles:
+      Debug: Config/CCX.xcconfig
+      Release: Config/CCX.xcconfig
+    sources:
+      - path: AppTests
+    dependencies:
+      - target: CCX
+      - package: CCXCore
+      - package: CCXCapture
+      - package: CCXPin
+      - package: CCXRecord
+    settings:
+      base:
+        PRODUCT_NAME: CCXTests
+        PRODUCT_BUNDLE_IDENTIFIER: com.lizhichaox.ccx.tests
+        MACOSX_DEPLOYMENT_TARGET: "15.0"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Apple Development"
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/CCX.app/Contents/MacOS/CCX"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+      configs:
+        Debug:
+          ONLY_ACTIVE_ARCH: YES
+        Release:
+          ARCHS: "$(ARCHS_STANDARD)"
+          ONLY_ACTIVE_ARCH: NO

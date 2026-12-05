@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Runs local verification checks: secret audit, shell lint, git diff whitespace
-# check, all 5 SwiftPM package unit test suites, and an optional Release build.
+# check, all 5 SwiftPM package unit test suites, and an optional Release build
+# plus CCXTests host app unit test run.
 #
 # Usage: scripts/verify-all.sh [--build]
-#   --build     Also run ./scripts/build-and-run.sh --build-only --no-bump --release.
+#   --build     Also run ./scripts/build-and-run.sh --build-only --no-bump --release,
+#               generate CCX.xcodeproj, and run the CCXTests host test target.
 #   -h, --help  Show this help message.
 #
 # Environment:
@@ -60,7 +62,7 @@ SECONDS=0
 PACKAGES=(CCXCore CCXAnnotate CCXCapture CCXPin CCXRecord)
 TOTAL_STEPS=4
 if [[ "$RUN_BUILD" -eq 1 ]]; then
-  TOTAL_STEPS=5
+  TOTAL_STEPS=6
 fi
 
 EXTRA_SWIFT_TEST_ARGS=()
@@ -89,6 +91,27 @@ done
 if [[ "$RUN_BUILD" -eq 1 ]]; then
   echo "==> [5/$TOTAL_STEPS] Release build check"
   ./scripts/build-and-run.sh --build-only --no-bump --release
+
+  echo "==> [6/$TOTAL_STEPS] Host unit tests (CCXTests)"
+  if ! command -v xcodegen >/dev/null 2>&1; then
+    echo "error: xcodegen not found. Install it with: brew install xcodegen" >&2
+    exit 1
+  fi
+  xcodegen generate --spec project.yml --quiet
+  ARCH="$(uname -m)"
+  xcodebuild \
+    -project CCX.xcodeproj \
+    -scheme CCX \
+    -configuration Debug \
+    -destination "platform=macOS,arch=$ARCH" \
+    -derivedDataPath .build/xcode \
+    -only-testing:CCXTests \
+    CODE_SIGN_IDENTITY=- \
+    CODE_SIGN_STYLE=Manual \
+    DEVELOPMENT_TEAM= \
+    ENABLE_HARDENED_RUNTIME=NO \
+    OTHER_CODE_SIGN_FLAGS= \
+    test
 fi
 
 echo ""
@@ -99,6 +122,7 @@ echo "  ${C_GREEN}PASS${C_RESET}  Git diff check (git diff --check)"
 echo "  ${C_GREEN}PASS${C_RESET}  SwiftPM tests (${#PACKAGES[@]}/${#PACKAGES[@]} packages: ${PACKAGES[*]})"
 if [[ "$RUN_BUILD" -eq 1 ]]; then
   echo "  ${C_GREEN}PASS${C_RESET}  Release build (./scripts/build-and-run.sh --build-only --no-bump --release)"
+  echo "  ${C_GREEN}PASS${C_RESET}  Host unit tests (xcodebuild test -only-testing:CCXTests)"
 else
-  echo "  ${C_DIM}SKIP${C_RESET}  Release build (pass --build to include)"
+  echo "  ${C_DIM}SKIP${C_RESET}  Release build & CCXTests (pass --build to include)"
 fi
