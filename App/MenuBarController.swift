@@ -3,6 +3,7 @@ import CCXCore
 import CCXPin
 import CCXRecord
 import Combine
+import os
 import SwiftUI
 
 /// Commands issued from the status bar popover.
@@ -29,13 +30,8 @@ protocol MenuBarControllerDelegate: AnyObject {
     func menuBarRequestedSettings()
 }
 
-private struct SendableMenuBarTeardown: @unchecked Sendable {
-    let monitors: [Any]
-    let observers: [NSObjectProtocol]
-}
-
 /// Non-activating borderless floating panel hosting the menu bar popover.
-private final class MenuBarPanel: NSPanel {
+final class MenuBarPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -59,7 +55,15 @@ private final class MenuBarPanel: NSPanel {
 /// Owns the `NSStatusItem` and presents a Liquid Glass popover panel anchored
 /// directly beneath the menu bar icon.
 @MainActor
-final class MenuBarController: NSObject, NSWindowDelegate {
+final class MenuBarController: NSObject {
+    struct EventMonitorState: Sendable {
+        var globalMouseMonitor: UncheckedSendableBox<Any>?
+        var localMouseMonitor: UncheckedSendableBox<Any>?
+        var localKeyMonitor: UncheckedSendableBox<Any>?
+        var menuBeginObserver: UncheckedSendableBox<NSObjectProtocol>?
+        var menuEndObserver: UncheckedSendableBox<NSObjectProtocol>?
+    }
+
     weak var delegate: MenuBarControllerDelegate?
     var onPanelVisibilityChanged: ((Bool) -> Void)?
 
@@ -119,32 +123,29 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         let phaseTag: Int
     }
 
-    private let statusItem: NSStatusItem
-    private let pinManager: PinManager
+    let statusItem: NSStatusItem
+    let pinManager: PinManager
     private let clipboardStore: ClipboardStore
     private let updateManager: AppUpdateManager
     private let model = MenuBarPanelModel()
     private var updateCancellables = Set<AnyCancellable>()
     private var lastUpdateLayoutKey: UpdatePopoverLayoutKey?
-    private var recordingStatus: RecordingMenuBarStatus?
+    var recordingStatus: RecordingMenuBarStatus?
     private var lastStatusButtonKey: StatusButtonRenderKey?
     private var isShowingRecordingButton = false
     private var lastRecordingMode: RecordingButtonMode?
     private var brandButtonImage: NSImage?
     private var snipHotKeyCombo: HotKeyCombo = .defaultSnip
     private var isSnipHotKeyRegistered = true
-    private var isTrackingContextMenu = false
+    var isTrackingContextMenu = false
     private var pendingLayoutPass = false
 
-    private var panel: MenuBarPanel?
+    var panel: MenuBarPanel?
     private var hostingView: NSHostingView<MenuBarPopoverView>?
     private var pendingPopoverActionAnchor: NSRect?
 
-    nonisolated(unsafe) private var globalMouseMonitor: Any?
-    nonisolated(unsafe) private var localMouseMonitor: Any?
-    nonisolated(unsafe) private var localKeyMonitor: Any?
-    nonisolated(unsafe) private var menuBeginObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var menuEndObserver: NSObjectProtocol?
+    let eventMonitorState = OSAllocatedUnfairLock(initialState: EventMonitorState())
+    private let teardownBag = TeardownBag()
 
     init(
         pinManager: PinManager,
@@ -156,6 +157,11 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         self.updateManager = updateManager
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
+
+        let monitorState = self.eventMonitorState
+        teardownBag.registerMainActor {
+            Self.drainEventMonitors(from: monitorState)
+        }
 
         if let button = statusItem.button {
             if let brandImage = NSImage(named: "MenuBarIcon") ?? NSImage(named: "BrandIcon") {
@@ -272,26 +278,6 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         }
     }
 
-    deinit {
-        let teardown = SendableMenuBarTeardown(
-            monitors: [globalMouseMonitor, localMouseMonitor, localKeyMonitor].compactMap { $0 },
-            observers: [menuBeginObserver, menuEndObserver].compactMap { $0 }
-        )
-        let cleanup: @Sendable () -> Void = {
-            for monitor in teardown.monitors {
-                NSEvent.removeMonitor(monitor)
-            }
-            for observer in teardown.observers {
-                NotificationCenter.default.removeObserver(observer)
-            }
-        }
-        if Thread.isMainThread {
-            cleanup()
-        } else {
-            DispatchQueue.main.async(execute: cleanup)
-        }
-    }
-
     /// Screen-coordinate frame of the menu bar status item button.
     var statusButtonScreenFrame: NSRect? {
         statusItem.button?.window?.frame
@@ -358,7 +344,7 @@ final class MenuBarController: NSObject, NSWindowDelegate {
         return NSRect(x: panelFrame.origin.x, y: clampedY, width: panelFrame.width, height: 1)
     }
 
-    private func invokePopoverAction(_ action: () -> Void) {
+    func invokePopoverAction(_ action: () -> Void) {
         pendingPopoverActionAnchor = resolvePopoverAnchorScreenFrame()
         defer { pendingPopoverActionAnchor = nil }
         hidePanel()
@@ -690,142 +676,5 @@ final class MenuBarController: NSObject, NSWindowDelegate {
                 .foregroundColor: NSColor.labelColor,
             ]
         )
-    }
-
-    // MARK: - Event monitors & NSWindowDelegate
-
-    private func installEventMonitors() {
-        removeEventMonitors()
-
-        menuBeginObserver = NotificationCenter.default.addObserver(
-            forName: NSMenu.didBeginTrackingNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.isTrackingContextMenu = true
-            }
-        }
-
-        menuEndObserver = NotificationCenter.default.addObserver(
-            forName: NSMenu.didEndTrackingNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.isTrackingContextMenu = false
-            }
-        }
-
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isTrackingContextMenu, let panel = self.panel, panel.isVisible else { return }
-                let mouse = NSEvent.mouseLocation
-                if let buttonFrame = self.statusItem.button?.window?.frame, buttonFrame.contains(mouse) {
-                    return
-                }
-                self.hidePanel()
-            }
-        }
-
-        localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
-            let eventWindowNumber = event.windowNumber
-            MainActor.assumeIsolated {
-                guard let self, !self.isTrackingContextMenu, let panel = self.panel, panel.isVisible else { return }
-                if eventWindowNumber != panel.windowNumber,
-                   eventWindowNumber != self.statusItem.button?.window?.windowNumber {
-                    self.hidePanel()
-                }
-            }
-            return event
-        }
-
-        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let keyCode = event.keyCode
-            let modifiers = event.modifierFlags
-                .intersection(.deviceIndependentFlagsMask)
-                .subtracting([.capsLock, .numericPad, .function])
-            let chars = event.charactersIgnoringModifiers?.lowercased()
-            let consumed = MainActor.assumeIsolated {
-                guard let self, !self.isTrackingContextMenu, let panel = self.panel, panel.isVisible else { return false }
-
-                if keyCode == 53 {
-                    self.hidePanel()
-                    return true
-                }
-
-                if modifiers == [.command, .shift], chars == "t", self.pinManager.canReopenClosedPin {
-                    self.hidePanel()
-                    self.delegate?.menuBarRequestedReopenClosedPin()
-                    return true
-                }
-
-                if modifiers == .command, let chars {
-                    if chars == "w" {
-                        self.hidePanel()
-                        return true
-                    }
-                    if chars == "," {
-                        self.invokePopoverAction {
-                            self.delegate?.menuBarRequestedSettings()
-                        }
-                        return true
-                    }
-                    if chars == "v", self.recordingStatus == nil {
-                        self.delegate?.menuBarRequestedPinFromClipboard()
-                        return true
-                    }
-                    if chars == "q" {
-                        self.hidePanel()
-                        NSApp.terminate(nil)
-                        return true
-                    }
-                }
-                return false
-            }
-            return consumed ? nil : event
-        }
-    }
-
-    private func removeEventMonitors() {
-        isTrackingContextMenu = false
-        if let menuBeginObserver {
-            NotificationCenter.default.removeObserver(menuBeginObserver)
-            self.menuBeginObserver = nil
-        }
-        if let menuEndObserver {
-            NotificationCenter.default.removeObserver(menuEndObserver)
-            self.menuEndObserver = nil
-        }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
-        if let localMouseMonitor {
-            NSEvent.removeMonitor(localMouseMonitor)
-            self.localMouseMonitor = nil
-        }
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
-        }
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        if isTrackingContextMenu {
-            return
-        }
-        if let type = NSApp.currentEvent?.type,
-           type == .leftMouseDown || type == .rightMouseDown,
-           statusButtonScreenFrame?.contains(NSEvent.mouseLocation) == true {
-            return
-        }
-        hidePanel()
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        removeEventMonitors()
-        statusItem.button?.highlight(false)
-        onPanelVisibilityChanged?(false)
     }
 }

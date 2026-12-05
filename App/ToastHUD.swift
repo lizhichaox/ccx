@@ -1,4 +1,6 @@
 import AppKit
+import CCXCore
+import os
 
 /// Lightweight, non-activating floating pill that briefly confirms an action
 /// (for example "Copied #FF3B30" or "Saved PNG") and fades out smoothly.
@@ -12,9 +14,11 @@ final class ToastHUD {
 
     private let panel: NSPanel
     private let surfaceView: NSView
+    private let contentContainer: NSView
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
-    nonisolated(unsafe) private var hideTask: Task<Void, Never>?
+    private let hideTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    private let teardownBag = TeardownBag()
 
     init() {
         panel = NSPanel(
@@ -34,42 +38,22 @@ final class ToastHUD {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.appearance = NSAppearance(named: .vibrantDark)
 
-        let hostSurface: NSView
-        let contentContainer: NSView
+        let container = NSView()
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
+        container.autoresizingMask = [.width, .height]
 
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.style = .regular
-            glass.cornerRadius = 18
-            glass.wantsLayer = true
-            glass.layer?.cornerRadius = 18
-            glass.layer?.cornerCurve = .continuous
-            glass.layer?.masksToBounds = true
-
-            let content = NSView()
-            content.wantsLayer = true
-            content.layer?.backgroundColor = NSColor.clear.cgColor
-            glass.contentView = content
-
-            hostSurface = glass
-            contentContainer = content
-        } else {
-            let effect = NSVisualEffectView()
-            effect.material = .hudWindow
-            effect.blendingMode = .behindWindow
-            effect.state = .active
-            effect.wantsLayer = true
-            effect.layer?.cornerRadius = 18
-            effect.layer?.cornerCurve = .continuous
-            effect.layer?.masksToBounds = true
-            effect.layer?.borderWidth = 1
-            effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-
-            hostSurface = effect
-            contentContainer = effect
-        }
+        let hostSurface = CCXLiquidGlassSurface.makeBackgroundView(
+            cornerRadius: 18,
+            fallbackMaterial: .hudWindow,
+            blendingMode: .behindWindow,
+            fallbackBorderColor: NSColor.white.withAlphaComponent(0.16),
+            fallbackBorderWidth: 1,
+            contentView: container
+        )
 
         self.surfaceView = hostSurface
+        self.contentContainer = container
 
         iconView.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)
         iconView.imageScaling = .scaleProportionallyDown
@@ -79,24 +63,37 @@ final class ToastHUD {
         label.textColor = .white
         label.lineBreakMode = .byTruncatingMiddle
 
-        contentContainer.addSubview(iconView)
-        contentContainer.addSubview(label)
+        container.addSubview(iconView)
+        container.addSubview(label)
         panel.contentView = hostSurface
+
+        let hideTaskLock = self.hideTaskLock
+        teardownBag.register {
+            hideTaskLock.withLock { task -> Task<Void, Never>? in
+                let current = task
+                task = nil
+                return current
+            }?.cancel()
+        }
     }
 
-    deinit {
-        hideTask?.cancel()
+    private func replaceHideTask(_ nextTask: Task<Void, Never>?) {
+        let previous = hideTaskLock.withLock { task -> Task<Void, Never>? in
+            let current = task
+            task = nextTask
+            return current
+        }
+        previous?.cancel()
     }
 
     func hide() {
-        hideTask?.cancel()
-        hideTask = nil
+        replaceHideTask(nil)
         panel.orderOut(nil)
         panel.alphaValue = 0
     }
 
     func show(_ message: String, symbolName: String = "checkmark.circle.fill") {
-        hideTask?.cancel()
+        replaceHideTask(nil)
 
         label.stringValue = message
         label.sizeToFit()
@@ -123,12 +120,10 @@ final class ToastHUD {
         )
 
         let radius = height / 2
-        if #available(macOS 26.0, *), let glass = surfaceView as? NSGlassEffectView {
-            glass.cornerRadius = radius
-            glass.contentView?.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        CCXLiquidGlassSurface.updateCornerRadius(radius, on: surfaceView)
+        if contentContainer.translatesAutoresizingMaskIntoConstraints {
+            contentContainer.frame = NSRect(x: 0, y: 0, width: width, height: height)
         }
-        surfaceView.layer?.cornerRadius = radius
-        surfaceView.layer?.cornerCurve = .continuous
 
         let minX = visible.minX + 16
         let maxX = max(minX, visible.maxX - width - 16)
@@ -169,7 +164,7 @@ final class ToastHUD {
         )
 
         let holdDuration = Self.holdDuration(for: message, isWarning: isWarning)
-        hideTask = Task { [weak self] in
+        let task = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.fadeInDuration + holdDuration))
             guard !Task.isCancelled, let self else { return }
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -183,6 +178,7 @@ final class ToastHUD {
             guard !Task.isCancelled else { return }
             self.panel.orderOut(nil)
         }
+        replaceHideTask(task)
     }
 
     private static func holdDuration(for message: String, isWarning: Bool) -> TimeInterval {

@@ -1,0 +1,371 @@
+import AppKit
+import CCXCore
+import CCXPin
+import CCXRecord
+
+// MARK: - Pin Actions, Auxiliary Windows & Relaunch
+
+extension AppDelegate {
+    func pinFromClipboard() {
+        switch pinManager.pinNextAvailable() {
+        case .pinned:
+            break
+        case .allAlreadyPinned:
+            toast.show(CCXL10n.text("All Images Already Pinned", zh: "所有图片均已贴图"), symbolName: "checkmark.circle")
+        case .nothingAvailable:
+            toast.show(CCXL10n.text("Nothing to Pin", zh: "剪贴板无可贴图内容"), symbolName: "exclamationmark.circle")
+        }
+        menuBarController?.refresh()
+    }
+
+    func toggleAllPins() {
+        guard pinManager.pinCount > 0 else {
+            toast.show(CCXL10n.text("No Active Pins", zh: "当前无悬浮贴图"), symbolName: "pin.slash")
+            return
+        }
+        pinManager.toggleVisibilityOfAllPins()
+    }
+
+    func unlockClickThroughPins() {
+        guard pinManager.hasClickThroughPins else {
+            toast.show(
+                CCXL10n.text("No Click-Through Pins", zh: "没有穿透贴图"),
+                symbolName: "cursorarrow.click"
+            )
+            return
+        }
+        pinManager.disableClickThroughForAllPins()
+        toast.show(CCXL10n.text("Click-Through Disabled", zh: "已解除鼠标穿透"), symbolName: "cursorarrow.click")
+    }
+
+    private func copyVersionInfo(_ version: String) {
+        clipboardStore.copyText(version)
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        toast.show(CCXL10n.text("Copied \(version)", zh: "已拷贝 \(version)"), symbolName: "doc.on.doc")
+        menuBarController?.refresh()
+    }
+
+    func relaunchApplication(forPermissionRetry: Bool = false) {
+        switch Self.evaluateRelaunchGuard(
+            validatedBundlePath: AppRelauncher.validatedBundlePath(),
+            activityArbiter: activityArbiter,
+            isPresentingSavePanel: fileSaveCoordinator.isPresentingSavePanel,
+            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingRecordingSaves
+        ) {
+        case .missingValidBundle:
+            NSSound.beep()
+            return
+        case .blockedByActiveWork:
+            showTerminationBlockedToast()
+            return
+        case .allowed:
+            break
+        }
+        if forPermissionRetry {
+            PermissionStatusModel.markPendingScreenRecordingRelaunch()
+        }
+        isRelaunching = true
+        NSApp.terminate(nil)
+    }
+
+    private func handlePermissionResetResult(_ succeeded: Bool) {
+        if succeeded {
+            toast.show(
+                CCXL10n.text(
+                    "Old Permission Cleared — Enable CCX & Relaunch",
+                    zh: "已重置旧权限，请重新勾选 CCX 并重启"
+                ),
+                symbolName: "arrow.counterclockwise.circle.fill"
+            )
+        } else {
+            toast.show(
+                CCXL10n.text(
+                    "Remove CCX (−) in Settings, Then Re-add",
+                    zh: "请在系统设置点 − 移除 CCX 后重新添加"
+                ),
+                symbolName: "exclamationmark.triangle"
+            )
+        }
+    }
+
+    func showOnboarding(
+        startingAt step: OnboardingStep = .welcome,
+        anchor: OnboardingAnchor = .centeredOnActiveScreen,
+        detectedStaleScreenRecording: Bool = false
+    ) {
+        recordingCoordinator.cancelIfInReadyPhase()
+        let combo = hotKeyCoordinator.currentSnipCombo
+        if onboardingController == nil {
+            let controller = OnboardingWindowController(
+                permissions: permissionStatusModel,
+                snipCombo: combo,
+                onComplete: {
+                    UserDefaults.standard.set(true, forKey: Self.hasCompletedOnboardingKey)
+                },
+                onTrySnip: { [weak self] in
+                    UserDefaults.standard.set(true, forKey: Self.hasCompletedOnboardingKey)
+                    self?.scheduleDelayedLaunch(milliseconds: 220) {
+                        self?.startSnip()
+                    }
+                },
+                onRelaunch: { [weak self] in
+                    self?.relaunchApplication(forPermissionRetry: true)
+                },
+                onPermissionReset: { [weak self] succeeded in
+                    self?.handlePermissionResetResult(succeeded)
+                }
+            )
+            controller.onWindowVisibilityChanged = { [weak self] visible in
+                self?.activityArbiter.setCondition(.onboardingWindow, active: visible)
+            }
+            onboardingController = controller
+        } else {
+            onboardingController?.updateSnipCombo(combo)
+        }
+        onboardingController?.show(
+            startingAt: step,
+            anchor: anchor,
+            detectedStaleScreenRecording: detectedStaleScreenRecording
+        )
+    }
+
+    func showSettings(anchoredTo anchorRect: NSRect? = nil) {
+        recordingCoordinator.cancelIfInReadyPhase()
+        let hasClearable = hasClearableCCXHistory
+        let recordingsFolderPath = fileSaveCoordinator.currentRecordingsFolderDisplayPath()
+        let isCustomRecordingsFolder = fileSaveCoordinator.isUsingCustomRecordingsFolder
+        if settingsController == nil {
+            let controller = SettingsWindowController(
+                permissions: permissionStatusModel,
+                updateManager: updateManager,
+                snipCombo: hotKeyCoordinator.currentSnipCombo,
+                isSnipHotKeyRegistered: hotKeyCoordinator.isSnipRegistered,
+                optionalBindings: hotKeyCoordinator.currentOptionalBindings(),
+                unregisteredOptionalActions: hotKeyCoordinator.currentUnregisteredOptionalActions(),
+                hasClearableHistory: hasClearable,
+                recordingsFolderPath: recordingsFolderPath,
+                isCustomRecordingsFolder: isCustomRecordingsFolder,
+                historyRetention: clipboardStore.retentionPolicy,
+                concealClipboard: clipboardStore.concealFromClipboardManagers,
+                resourceMetricsProvider: { [weak self] in
+                    guard let self else { return .empty }
+                    let historyDir = ClipboardStore.defaultHistoryDirectoryURL()
+                    let pasteboardDir = self.fileSaveCoordinator.pasteboardRecordingsDirectoryURL
+                    return SettingsResourceMetricsInput(
+                        historyCount: self.clipboardStore.history.count,
+                        maxHistoryCount: self.clipboardStore.maxHistoryCount,
+                        activePinCount: self.pinManager.pinCount,
+                        cacheDirectories: [historyDir, pasteboardDir],
+                        measureDiskCacheBytes: {
+                            let historyBytes = AppResourceMonitor.totalRegularFilesByteSize(in: [historyDir])
+                            let pasteboardBytes = AppFileSaveCoordinator.measurePasteboardCacheBytes(in: pasteboardDir)
+                            let (total, overflow) = historyBytes.addingReportingOverflow(pasteboardBytes)
+                            return overflow ? UInt64.max : total
+                        }
+                    )
+                },
+                onBeginShortcutRecording: { [weak self] in
+                    self?.hotKeyCoordinator.beginShortcutRecording()
+                },
+                onEndShortcutRecording: { [weak self] in
+                    self?.hotKeyCoordinator.endShortcutRecording()
+                },
+                onChangeHotKey: { [weak self] action, candidate in
+                    self?.hotKeyCoordinator.changeHotKey(to: candidate, for: action)
+                },
+                onResetSnipHotKey: { [weak self] in
+                    self?.hotKeyCoordinator.resetSnipHotKey()
+                },
+                onRetryHotKey: { [weak self] action in
+                    self?.hotKeyCoordinator.retryRegistration(for: action) ?? false
+                },
+                onOpenRecordingsFolder: { [weak self] in
+                    self?.fileSaveCoordinator.openRecordingsFolder()
+                },
+                onChooseRecordingsFolder: { [weak self] in
+                    self?.fileSaveCoordinator.chooseRecordingsFolder()
+                },
+                onResetRecordingsFolder: { [weak self] in
+                    self?.fileSaveCoordinator.resetRecordingsFolder()
+                },
+                onCopyRecordingsFolderPath: { [weak self] in
+                    self?.fileSaveCoordinator.copyRecordingsFolderPath()
+                },
+                onCopyVersion: { [weak self] version in
+                    self?.copyVersionInfo(version)
+                },
+                onOpenGuide: { [weak self] settingsFrame in
+                    guard let self else { return }
+                    let status = PermissionManager.currentStatus()
+                    let allGranted = status.screenRecording && status.accessibility
+                    let anchor: OnboardingAnchor = settingsFrame.map { .centeredOnWindow($0) }
+                        ?? .centeredOnActiveScreen
+                    self.showOnboarding(
+                        startingAt: allGranted ? .welcome : .permissions,
+                        anchor: anchor
+                    )
+                },
+                onClearHistory: { [weak self] in
+                    guard let self else { return }
+                    let clearedClipboard = self.clipboardStore.ownsCurrentPasteboardContent
+                    self.menuBarRequestedClearHistory()
+                    self.toast.show(
+                        clearedClipboard
+                            ? CCXL10n.text("History & Clipboard Cleared", zh: "已清空记录与剪贴板")
+                            : CCXL10n.text("Snip History Cleared", zh: "已清空截屏记录"),
+                        symbolName: "trash"
+                    )
+                },
+                onChangeHistoryRetention: { [weak self] policy in
+                    guard let self else { return }
+                    self.clipboardStore.retentionPolicy = policy
+                    self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
+                    self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+                },
+                onToggleConcealClipboard: { [weak self] concealed in
+                    self?.clipboardStore.concealFromClipboardManagers = concealed
+                },
+                onRelaunch: { [weak self] in
+                    self?.relaunchApplication(forPermissionRetry: true)
+                },
+                onPermissionReset: { [weak self] succeeded in
+                    self?.handlePermissionResetResult(succeeded)
+                }
+            )
+            controller.onWindowVisibilityChanged = { [weak self] visible in
+                self?.activityArbiter.setCondition(.settingsWindow, active: visible)
+            }
+            settingsController = controller
+        } else {
+            settingsController?.updateAllHotKeys(
+                snipCombo: hotKeyCoordinator.currentSnipCombo,
+                isSnipRegistered: hotKeyCoordinator.isSnipRegistered,
+                optionalBindings: hotKeyCoordinator.currentOptionalBindings(),
+                unregisteredOptionalActions: hotKeyCoordinator.currentUnregisteredOptionalActions()
+            )
+            settingsController?.updateHasClearableHistory(hasClearable)
+            settingsController?.updateRecordingsFolder(recordingsFolderPath, isCustom: isCustomRecordingsFolder)
+            settingsController?.updateHistoryPrivacy(
+                retention: clipboardStore.retentionPolicy,
+                concealClipboard: clipboardStore.concealFromClipboardManagers
+            )
+        }
+        settingsController?.show(anchoredTo: anchorRect)
+    }
+}
+
+// MARK: - MenuBarControllerDelegate
+
+extension AppDelegate: MenuBarControllerDelegate {
+    func menuBarRequestedSnip() {
+        scheduleDelayedLaunch(milliseconds: 120) { [weak self] in
+            self?.startSnip()
+        }
+    }
+
+    func menuBarRequestedRecord() {
+        scheduleDelayedLaunch(milliseconds: 120) { [weak self] in
+            self?.startRecordSelection()
+        }
+    }
+
+    func menuBarRequestedOpenRecordingsFolder() {
+        fileSaveCoordinator.openRecordingsFolder()
+    }
+
+    func menuBarRequestedStopRecording() {
+        recordingCoordinator.stopActiveRecording()
+    }
+
+    func menuBarRequestedTogglePauseRecording() {
+        recordingCoordinator.togglePause()
+    }
+
+    func menuBarRequestedDiscardRecording() {
+        recordingCoordinator.requestDiscardActiveSession()
+    }
+
+    func menuBarRequestedPinFromClipboard() {
+        pinFromClipboard()
+    }
+
+    func menuBarRequestedClearClipboard() {
+        clipboardStore.clearClipboard()
+        fileSaveCoordinator.scheduleClearPasteboardRecordings()
+        menuBarController?.refresh()
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+    }
+
+    func menuBarRequestedPinHistoryEntry(_ entry: SnipHistoryEntry) {
+        guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
+        if !pinManager.pin(content: .image(entry.image, scale: entry.scale), at: nil, contentIdentity: entry.pinIdentity) {
+            toast.show(CCXL10n.text("Already Pinned", zh: "已贴图"), symbolName: "pin.fill")
+        }
+    }
+
+    func menuBarRequestedCopyHistoryEntry(_ entry: SnipHistoryEntry) {
+        guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
+        clipboardStore.copyHistoryEntry(entry)
+        menuBarController?.refresh()
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        toast.show(CCXL10n.text("Copied to Clipboard", zh: "已拷贝到剪贴板"))
+    }
+
+    func menuBarRequestedSaveHistoryEntry(_ entry: SnipHistoryEntry) {
+        guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
+        fileSaveCoordinator.presentSavePanel(for: entry.image)
+    }
+
+    func menuBarRequestedOCRHistoryEntry(_ entry: SnipHistoryEntry) {
+        guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
+        recognizeAndCopyText(from: entry.image)
+    }
+
+    func menuBarRequestedClearHistory() {
+        clipboardStore.clearHistoryAndOwnedClipboard()
+        pinManager.clearClosedPinHistory()
+        snipCoordinator.clearLastSelections()
+        let hasActiveRecordingOrExport = activityArbiter.isActive(.recordingSession)
+            || activityArbiter.isActive(.savePanel)
+            || activityArbiter.isActive(.backgroundExport)
+        if !recordingCoordinator.isSessionActive && !hasActiveRecordingOrExport {
+            RecordingCoordinator.cleanupTemporaryRecordings(olderThan: 0)
+        }
+        fileSaveCoordinator.scheduleClearPasteboardRecordings()
+        menuBarController?.refresh()
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+    }
+
+    func menuBarRequestedToggleAllPins() {
+        toggleAllPins()
+    }
+
+    func menuBarRequestedUnlockClickThrough() {
+        unlockClickThroughPins()
+    }
+
+    func menuBarRequestedCloseAllPins() {
+        pinManager.closeAllPins()
+    }
+
+    func menuBarRequestedReopenClosedPin() {
+        _ = pinManager.reopenLastClosedPin()
+    }
+
+    func menuBarRequestedPermissionsGuide() {
+        let status = PermissionManager.currentStatus()
+        let allGranted = status.screenRecording && status.accessibility
+        let anchor: OnboardingAnchor = menuBarController?.popoverAnchorScreenFrame.map { .belowMenuBar($0) }
+            ?? .centeredOnActiveScreen
+        showOnboarding(
+            startingAt: allGranted ? .welcome : .permissions,
+            anchor: anchor
+        )
+    }
+
+    func menuBarRequestedSettings() {
+        showSettings(anchoredTo: menuBarController?.popoverAnchorScreenFrame)
+    }
+}

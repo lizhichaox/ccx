@@ -1,0 +1,749 @@
+import AppKit
+import CCXCore
+import CCXRecord
+import Darwin
+import UniformTypeIdentifiers
+
+/// Serializes PNG/recording save panels, quick-save exports, recordings folder preferences,
+/// and private temporary pasteboard recording storage.
+@MainActor
+final class AppFileSaveCoordinator {
+    typealias RecordingSavePanelPresenter = @MainActor (
+        _ result: RecordingResult,
+        _ directory: URL,
+        _ suggestedFileName: String,
+        _ completion: @escaping @MainActor (URL?) -> Void
+    ) -> NSWindow?
+
+    typealias RecordingSaveFailurePrompt = @MainActor (
+        _ label: String,
+        _ description: String
+    ) -> Bool
+
+    private static let lastSaveDirectoryKey = "CCXLastSaveDirectory"
+    private static let recordingsDirectoryKey = "CCXRecordingsDirectory"
+    private nonisolated static let maxQuickSaveSuffixAttempts = 9_999
+    private nonisolated static let maxRetainedPasteboardRecordings = 3
+    private nonisolated static let pasteboardCleanupQueue = DispatchQueue(
+        label: "com.lizhichaox.ccx.pasteboard-cleanup",
+        qos: .utility
+    )
+    private static let fileTimestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+
+    private struct PendingRecordingSave {
+        let result: RecordingResult
+        let onComplete: (@MainActor (Bool) -> Void)?
+    }
+
+    private let clipboardStore: ClipboardStore
+    private let activityArbiter: ActivityArbiter
+    private let userDefaults: UserDefaults
+    private let pasteboardDirectoryProvider: @Sendable () -> URL
+    private let recordingSavePanelPresenter: RecordingSavePanelPresenter?
+    private let recordingSaveFailurePrompt: RecordingSaveFailurePrompt?
+
+    var onNotice: (@MainActor (String, String) -> Void)?
+    var onClipboardOrHistoryUpdated: (@MainActor () -> Void)?
+    var onRecordingsFolderUpdated: (@MainActor (String, Bool) -> Void)?
+
+    private(set) var isPresentingSavePanel = false
+    private weak var activeSavePanel: NSWindow?
+    private(set) var activeRecordingSave: RecordingResult?
+    private var pendingRecordingSaves: [PendingRecordingSave] = []
+
+    var hasPendingRecordingSaves: Bool { !pendingRecordingSaves.isEmpty }
+    var pendingRecordingSaveCount: Int { pendingRecordingSaves.count }
+    var hasActiveSaveDialogWindow: Bool { activeSavePanel != nil }
+
+    init(
+        clipboardStore: ClipboardStore,
+        activityArbiter: ActivityArbiter,
+        userDefaults: UserDefaults = .standard,
+        pasteboardDirectoryProvider: @escaping @Sendable () -> URL = { AppFileSaveCoordinator.defaultPasteboardRecordingsDirectoryURL() },
+        recordingSavePanelPresenter: RecordingSavePanelPresenter? = nil,
+        recordingSaveFailurePrompt: RecordingSaveFailurePrompt? = nil
+    ) {
+        self.clipboardStore = clipboardStore
+        self.activityArbiter = activityArbiter
+        self.userDefaults = userDefaults
+        self.pasteboardDirectoryProvider = pasteboardDirectoryProvider
+        self.recordingSavePanelPresenter = recordingSavePanelPresenter
+        self.recordingSaveFailurePrompt = recordingSaveFailurePrompt
+    }
+
+    // MARK: - Active Panel Focus & Termination Cleanup
+
+    @discardableResult
+    func focusActiveSavePanelIfPresent() -> Bool {
+        guard let activeSavePanel else { return false }
+        NSApp.activate()
+        activeSavePanel.makeKeyAndOrderFront(nil)
+        return true
+    }
+
+    func cleanupPendingRecordingSavesOnTerminate() {
+        if let activeRecordingSave {
+            PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: activeRecordingSave.fileURL)
+            self.activeRecordingSave = nil
+        }
+        for pending in pendingRecordingSaves {
+            PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: pending.result.fileURL)
+        }
+        pendingRecordingSaves.removeAll()
+        syncPendingRecordingSaveCondition()
+    }
+
+    // MARK: - PNG Saving
+
+    func presentSavePanel(for image: CGImage) {
+        if isPresentingSavePanel {
+            if focusActiveSavePanelIfPresent() {
+                onNotice?(
+                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
+                    "exclamationmark.circle"
+                )
+            } else {
+                onNotice?(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    "exclamationmark.circle"
+                )
+            }
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = CCXL10n.text("Save Snip", zh: "保存截屏")
+        panel.directoryURL = preferredSaveDirectoryURL()
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = Self.defaultPNGFileName(for: Date())
+        panel.level = .modalPanel
+
+        isPresentingSavePanel = true
+        activeSavePanel = panel
+        let panelToken = activityArbiter.begin(.savePanel)
+        NSApp.activate()
+
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    panelToken.end()
+                    return
+                }
+                self.isPresentingSavePanel = false
+                self.activeSavePanel = nil
+
+                guard response == .OK, let url = panel.url else {
+                    panelToken.end()
+                    self.drainPendingRecordingSavesIfIdle()
+                    return
+                }
+                self.userDefaults.set(url.deletingLastPathComponent().path, forKey: Self.lastSaveDirectoryKey)
+
+                let exportToken = self.activityArbiter.begin(.backgroundExport)
+                panelToken.end()
+                self.drainPendingRecordingSavesIfIdle()
+
+                Task.detached(priority: .userInitiated) {
+                    defer { exportToken.end() }
+                    do {
+                        try autoreleasepool {
+                            guard let pngData = ClipboardStore.encodePNG(image, scale: 1) else {
+                                throw ClipboardStoreError.encodingFailed
+                            }
+                            try ClipboardStore.writePNGDataAtomically(pngData, to: url)
+                        }
+                        await MainActor.run { [weak self] in
+                            self?.onNotice?(
+                                CCXL10n.text("Saved PNG", zh: "已保存 PNG"),
+                                "square.and.arrow.down"
+                            )
+                        }
+                    } catch {
+                        let description = Self.userFriendlySaveError(error)
+                        await MainActor.run {
+                            NSApp.activate()
+                            let alert = NSAlert()
+                            alert.alertStyle = .warning
+                            alert.messageText = CCXL10n.text("Could Not Save PNG", zh: "无法保存 PNG")
+                            alert.informativeText = description
+                            alert.runModal()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func quickSavePNG(_ image: CGImage) {
+        let directory = preferredSaveDirectoryURL()
+        let stem = Self.defaultFileStem(for: Date())
+        let exportToken = activityArbiter.begin(.backgroundExport)
+
+        Task.detached(priority: .userInitiated) {
+            defer { exportToken.end() }
+            do {
+                try autoreleasepool {
+                    guard AtomicFileWriter.isWritableRealDirectory(atPath: directory.path) else {
+                        throw ClipboardStoreError.writeFailed
+                    }
+                    guard let pngData = ClipboardStore.encodePNG(image, scale: 1) else {
+                        throw ClipboardStoreError.encodingFailed
+                    }
+                    _ = try ClipboardStore.writePNGDataExclusively(
+                        pngData,
+                        in: directory,
+                        stem: stem,
+                        maxSuffixAttempts: Self.maxQuickSaveSuffixAttempts
+                    )
+                }
+                let folderName = directory.lastPathComponent
+                await MainActor.run { [weak self] in
+                    self?.onNotice?(
+                        CCXL10n.text("Saved to \(folderName)", zh: "已保存到 \(folderName)"),
+                        "square.and.arrow.down"
+                    )
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.onNotice?(
+                        CCXL10n.text("Quick Save Failed — Choose Folder", zh: "快速保存失败，请选择文件夹"),
+                        "exclamationmark.triangle"
+                    )
+                    self.presentSavePanel(for: image)
+                }
+            }
+        }
+    }
+
+    // MARK: - Directories & Recordings Folder Preferences
+
+    func preferredSaveDirectoryURL() -> URL {
+        if let savedPath = userDefaults.string(forKey: Self.lastSaveDirectoryKey),
+           AtomicFileWriter.isWritableRealDirectory(atPath: savedPath) {
+            return URL(fileURLWithPath: AtomicFileWriter.normalizedPath(savedPath), isDirectory: true)
+        }
+        return FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Desktop", isDirectory: true)
+    }
+
+    func defaultRecordingsDirectoryURL() -> URL {
+        FileManager.default.urls(for: .moviesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("CCX", isDirectory: true)
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Movies/CCX", isDirectory: true)
+    }
+
+    func preferredRecordingsDirectoryURL(createIfNeeded: Bool = false) -> URL {
+        if let savedPath = userDefaults.string(forKey: Self.recordingsDirectoryKey) {
+            let normalized = AtomicFileWriter.normalizedPath(savedPath)
+            if AtomicFileWriter.isWritableRealDirectory(atPath: normalized) {
+                return URL(fileURLWithPath: normalized, isDirectory: true)
+            }
+        }
+
+        let defaultURL = defaultRecordingsDirectoryURL()
+        if createIfNeeded {
+            let normalized = AtomicFileWriter.normalizedPath(defaultURL.path)
+            var st = stat()
+            if Darwin.lstat(normalized, &st) != 0, errno == ENOENT {
+                try? FileManager.default.createDirectory(at: defaultURL, withIntermediateDirectories: true)
+            }
+        }
+        return defaultURL
+    }
+
+    func displayPathForDirectory(_ url: URL) -> String {
+        let path = AtomicFileWriter.normalizedPath(url.path)
+        let home = AtomicFileWriter.normalizedPath(NSHomeDirectory())
+        if path == home {
+            return "~"
+        }
+        let homePrefix = home + "/"
+        if path.hasPrefix(homePrefix) {
+            return "~/" + path.dropFirst(homePrefix.count)
+        }
+        return path
+    }
+
+    var isUsingCustomRecordingsFolder: Bool {
+        guard let savedPath = userDefaults.string(forKey: Self.recordingsDirectoryKey) else {
+            return false
+        }
+        let normalizedSaved = AtomicFileWriter.normalizedPath(savedPath)
+        guard AtomicFileWriter.isWritableRealDirectory(atPath: normalizedSaved) else {
+            return false
+        }
+        let defaultPath = AtomicFileWriter.normalizedPath(defaultRecordingsDirectoryURL().path)
+        return normalizedSaved != defaultPath
+    }
+
+    func currentRecordingsFolderDisplayPath() -> String {
+        displayPathForDirectory(preferredRecordingsDirectoryURL(createIfNeeded: false))
+    }
+
+    func openRecordingsFolder() {
+        let directory = preferredRecordingsDirectoryURL(createIfNeeded: true)
+        onRecordingsFolderUpdated?(
+            displayPathForDirectory(directory),
+            isUsingCustomRecordingsFolder
+        )
+        guard AtomicFileWriter.isRealDirectory(atPath: directory.path),
+              NSWorkspace.shared.open(directory)
+        else {
+            onNotice?(
+                CCXL10n.text("Couldn't Open Recordings Folder", zh: "无法打开录屏目录"),
+                "exclamationmark.triangle"
+            )
+            return
+        }
+    }
+
+    func resetRecordingsFolder() {
+        userDefaults.removeObject(forKey: Self.recordingsDirectoryKey)
+        let defaultDirectory = defaultRecordingsDirectoryURL()
+        onRecordingsFolderUpdated?(displayPathForDirectory(defaultDirectory), false)
+        onNotice?(
+            CCXL10n.text("Recordings Folder Reset", zh: "已恢复默认录屏目录"),
+            "arrow.counterclockwise"
+        )
+    }
+
+    func copyRecordingsFolderPath() {
+        let path = currentRecordingsFolderDisplayPath()
+        clipboardStore.copyText(path)
+        onClipboardOrHistoryUpdated?()
+        onNotice?(CCXL10n.text("Copied Folder Path", zh: "已拷贝目录路径"), "doc.on.doc")
+    }
+
+    func chooseRecordingsFolder() {
+        if isPresentingSavePanel {
+            if focusActiveSavePanelIfPresent() {
+                onNotice?(
+                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
+                    "exclamationmark.circle"
+                )
+            } else {
+                onNotice?(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    "exclamationmark.circle"
+                )
+            }
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.title = CCXL10n.text("Choose Recordings Folder", zh: "选择录屏目录")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = CCXL10n.text("Choose", zh: "选择")
+        let currentDirectory = preferredRecordingsDirectoryURL(createIfNeeded: true)
+        if AtomicFileWriter.isRealDirectory(atPath: currentDirectory.path) {
+            panel.directoryURL = currentDirectory
+        }
+        panel.level = .modalPanel
+
+        isPresentingSavePanel = true
+        activeSavePanel = panel
+        let panelToken = activityArbiter.begin(.savePanel)
+        NSApp.activate()
+
+        panel.begin { [weak self] response in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    panelToken.end()
+                    return
+                }
+                self.isPresentingSavePanel = false
+                self.activeSavePanel = nil
+                defer {
+                    self.drainPendingRecordingSavesIfIdle()
+                    panelToken.end()
+                }
+
+                guard response == .OK, let url = panel.url else { return }
+                let normalizedPath = AtomicFileWriter.normalizedPath(url.path)
+                guard AtomicFileWriter.isWritableRealDirectory(atPath: normalizedPath) else {
+                    self.onNotice?(
+                        CCXL10n.text("Selected Folder Cannot Be Used", zh: "无法使用所选文件夹"),
+                        "exclamationmark.triangle"
+                    )
+                    return
+                }
+
+                let validatedURL = URL(fileURLWithPath: normalizedPath, isDirectory: true)
+                let defaultPath = AtomicFileWriter.normalizedPath(self.defaultRecordingsDirectoryURL().path)
+                if normalizedPath == defaultPath {
+                    self.userDefaults.removeObject(forKey: Self.recordingsDirectoryKey)
+                } else {
+                    self.userDefaults.set(normalizedPath, forKey: Self.recordingsDirectoryKey)
+                }
+                self.onRecordingsFolderUpdated?(
+                    self.displayPathForDirectory(validatedURL),
+                    normalizedPath != defaultPath
+                )
+                self.onNotice?(CCXL10n.text("Recordings Folder Updated", zh: "已更新录屏目录"), "folder.fill")
+            }
+        }
+    }
+
+    // MARK: - Recording Save Queue & Pasteboard Staging
+
+    func copyRecordingToPasteboard(_ result: RecordingResult) {
+        let stem = Self.defaultFileStem(for: Date())
+        let ext = result.format.fileExtension
+        let label = result.format.label
+        let exportToken = activityArbiter.begin(.backgroundExport)
+        let pasteDirProvider = pasteboardDirectoryProvider
+
+        Self.pasteboardCleanupQueue.async { [weak self] in
+            do {
+                let pasteDir = pasteDirProvider()
+                guard AtomicFileWriter.ensurePrivateDirectory(at: pasteDir) else {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+
+                let destURL = try AtomicFileWriter.moveFileExclusively(
+                    from: result.fileURL,
+                    in: pasteDir,
+                    stem: stem,
+                    fileExtension: ext,
+                    maxSuffixAttempts: Self.maxQuickSaveSuffixAttempts
+                )
+                PrivateFileSecurity.restrictRegularFilePermissions(at: destURL, mode: 0o600)
+                AtomicFileWriter.prunePrivateEntries(in: pasteDir, keepingLatest: Self.maxRetainedPasteboardRecordings)
+
+                Task { @MainActor [weak self] in
+                    defer { exportToken.end() }
+                    guard let self else { return }
+                    self.clipboardStore.copyFileURL(destURL)
+                    self.onClipboardOrHistoryUpdated?()
+                    self.onNotice?(CCXL10n.text("Copied \(label)", zh: "已拷贝 \(label)"), "doc.on.doc")
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    defer { exportToken.end() }
+                    guard let self else { return }
+                    self.onNotice?(
+                        CCXL10n.text("Copy Failed — Choose Save Location", zh: "拷贝失败，请选择保存位置"),
+                        "exclamationmark.triangle"
+                    )
+                    self.presentSavePanel(for: result)
+                }
+            }
+        }
+    }
+
+    private func syncPendingRecordingSaveCondition() {
+        activityArbiter.setCondition(.savePanel, active: !pendingRecordingSaves.isEmpty)
+    }
+
+    private func drainPendingRecordingSavesIfIdle() {
+        guard !isPresentingSavePanel else { return }
+        if !pendingRecordingSaves.isEmpty {
+            let next = pendingRecordingSaves.removeFirst()
+            syncPendingRecordingSaveCondition()
+            presentSavePanel(for: next.result, onComplete: next.onComplete)
+        } else {
+            syncPendingRecordingSaveCondition()
+        }
+    }
+
+    func presentSavePanel(
+        for result: RecordingResult,
+        onComplete: (@MainActor (Bool) -> Void)? = nil
+    ) {
+        if isPresentingSavePanel {
+            pendingRecordingSaves.append(PendingRecordingSave(result: result, onComplete: onComplete))
+            syncPendingRecordingSaveCondition()
+            if focusActiveSavePanelIfPresent() {
+                onNotice?(
+                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
+                    "exclamationmark.circle"
+                )
+            } else {
+                onNotice?(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    "exclamationmark.circle"
+                )
+            }
+            return
+        }
+
+        let recordingsDirectory = preferredRecordingsDirectoryURL(createIfNeeded: true)
+        let suggestedFileName = Self.defaultRecordingFileName(for: Date(), format: result.format)
+
+        isPresentingSavePanel = true
+        activeRecordingSave = result
+        let panelToken = activityArbiter.begin(.savePanel)
+
+        let handlePanelSelection: @MainActor (URL?) -> Void = { [weak self] selectedURL in
+            guard let self else {
+                onComplete?(false)
+                panelToken.end()
+                return
+            }
+            self.activeSavePanel = nil
+
+            guard let url = selectedURL else {
+                self.isPresentingSavePanel = false
+                if self.activeRecordingSave?.fileURL == result.fileURL {
+                    self.activeRecordingSave = nil
+                }
+                if let onComplete {
+                    // Preserve result.fileURL so RecordingCoordinator restores the Completed HUD.
+                    onComplete(false)
+                } else {
+                    PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: result.fileURL)
+                }
+                self.drainPendingRecordingSavesIfIdle()
+                panelToken.end()
+                return
+            }
+
+            // Keep isPresentingSavePanel = true and activeRecordingSave set until the file move
+            // (and any failure retry/discard alert) finishes so queued saves never collide.
+            let label = result.format.label
+            let exportToken = self.activityArbiter.begin(.backgroundExport)
+            panelToken.end()
+            onComplete?(true)
+
+            Task.detached(priority: .userInitiated) {
+                defer { exportToken.end() }
+                do {
+                    try AtomicFileWriter.moveFileAtomically(from: result.fileURL, to: url)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        if self.activeRecordingSave?.fileURL == result.fileURL {
+                            self.activeRecordingSave = nil
+                        }
+                        self.isPresentingSavePanel = false
+                        self.onNotice?(
+                            CCXL10n.text("Saved \(label)", zh: "已保存 \(label)"),
+                            "square.and.arrow.down"
+                        )
+                        self.drainPendingRecordingSavesIfIdle()
+                    }
+                } catch {
+                    let description = Self.userFriendlySaveError(error)
+                    await MainActor.run { [weak self] in
+                        guard let self else { return }
+                        let shouldChooseAnother = self.promptRecordingSaveFailure(
+                            label: label,
+                            description: description
+                        )
+                        if shouldChooseAnother {
+                            self.isPresentingSavePanel = false
+                            if self.activeRecordingSave?.fileURL == result.fileURL {
+                                self.activeRecordingSave = nil
+                            }
+                            self.presentSavePanel(for: result)
+                        } else {
+                            if self.activeRecordingSave?.fileURL == result.fileURL {
+                                self.activeRecordingSave = nil
+                            }
+                            self.isPresentingSavePanel = false
+                            PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: result.fileURL)
+                            self.drainPendingRecordingSavesIfIdle()
+                        }
+                    }
+                }
+            }
+        }
+
+        if let recordingSavePanelPresenter {
+            activeSavePanel = recordingSavePanelPresenter(
+                result,
+                recordingsDirectory,
+                suggestedFileName,
+                handlePanelSelection
+            )
+            return
+        }
+
+        let panel = NSSavePanel()
+        panel.title = CCXL10n.text("Save \(result.format.label)", zh: "保存 \(result.format.label)")
+        if AtomicFileWriter.isRealDirectory(atPath: recordingsDirectory.path) {
+            panel.directoryURL = recordingsDirectory
+        }
+        panel.allowedContentTypes = [result.format.utType]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = suggestedFileName
+        panel.level = .modalPanel
+
+        activeSavePanel = panel
+        NSApp.activate()
+        panel.begin { response in
+            let url = response == .OK ? panel.url : nil
+            Task { @MainActor in
+                handlePanelSelection(url)
+            }
+        }
+    }
+
+    private func promptRecordingSaveFailure(label: String, description: String) -> Bool {
+        if let recordingSaveFailurePrompt {
+            return recordingSaveFailurePrompt(label, description)
+        }
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = CCXL10n.text("Could Not Save \(label)", zh: "无法保存 \(label)")
+        alert.informativeText = CCXL10n.text(
+            "\(description)\n\nYour recording has been preserved so you can choose another location.",
+            zh: "\(description)\n\n已保留录屏文件，你可以选择其他保存位置。"
+        )
+        alert.addButton(withTitle: CCXL10n.text("Choose Another Location…", zh: "选择其他位置…"))
+        alert.addButton(withTitle: CCXL10n.text("Discard Recording", zh: "丢弃录屏"))
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    func quickSaveRecording(_ result: RecordingResult, revealInFinder: Bool) {
+        let directory = preferredRecordingsDirectoryURL(createIfNeeded: true)
+        let ext = result.format.fileExtension
+        let stem = Self.defaultFileStem(for: Date())
+        let label = result.format.label
+        let folderName = directory.lastPathComponent
+        let exportToken = activityArbiter.begin(.backgroundExport)
+
+        Task.detached(priority: .userInitiated) {
+            defer { exportToken.end() }
+            do {
+                guard AtomicFileWriter.isWritableRealDirectory(atPath: directory.path) else {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                let targetURL = try AtomicFileWriter.moveFileExclusively(
+                    from: result.fileURL,
+                    in: directory,
+                    stem: stem,
+                    fileExtension: ext,
+                    maxSuffixAttempts: Self.maxQuickSaveSuffixAttempts
+                )
+                await MainActor.run { [weak self] in
+                    self?.onNotice?(
+                        CCXL10n.text("Saved \(label) to \(folderName)", zh: "已保存 \(label) 到 \(folderName)"),
+                        "square.and.arrow.down"
+                    )
+                    if revealInFinder {
+                        NSWorkspace.shared.activateFileViewerSelecting([targetURL])
+                    }
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.onNotice?(
+                        CCXL10n.text("Quick Save Failed — Choose Folder", zh: "快速保存失败，请选择文件夹"),
+                        "exclamationmark.triangle"
+                    )
+                    self.presentSavePanel(for: result)
+                }
+            }
+        }
+    }
+
+    // MARK: - Pasteboard Cache Helpers
+
+    var pasteboardRecordingsDirectoryURL: URL {
+        pasteboardDirectoryProvider()
+    }
+
+    func scheduleStartupPasteboardCleanup(olderThan maxAge: TimeInterval = 86_400) {
+        let dir = pasteboardDirectoryProvider()
+        Self.pasteboardCleanupQueue.async {
+            AtomicFileWriter.cleanupPrivateEntries(in: dir, olderThan: maxAge)
+            AtomicFileWriter.prunePrivateEntries(in: dir, keepingLatest: Self.maxRetainedPasteboardRecordings)
+        }
+    }
+
+    func scheduleClearPasteboardRecordings() {
+        let dir = pasteboardDirectoryProvider()
+        Self.pasteboardCleanupQueue.async {
+            AtomicFileWriter.clearPrivateEntries(in: dir)
+        }
+    }
+
+    nonisolated static func measurePasteboardCacheBytes(in directory: URL) -> UInt64 {
+        pasteboardCleanupQueue.sync {
+            AppResourceMonitor.totalRegularFilesByteSize(in: [directory])
+        }
+    }
+
+    nonisolated static func defaultPasteboardRecordingsDirectoryURL() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("CCXPasteboard", isDirectory: true)
+    }
+
+    // MARK: - File Naming & Error Formatting
+
+    /// Returns `CCX-yyyyMMdd-HHmmss.png` for the given date.
+    static func defaultPNGFileName(for date: Date) -> String {
+        "\(defaultFileStem(for: date)).png"
+    }
+
+    static func defaultRecordingFileName(for date: Date, format: RecordingFormat) -> String {
+        "\(defaultFileStem(for: date)).\(format.fileExtension)"
+    }
+
+    private static func defaultFileStem(for date: Date) -> String {
+        "CCX-\(fileTimestampFormatter.string(from: date))"
+    }
+
+    nonisolated static func userFriendlySaveError(_ error: Error) -> String {
+        if let storeError = error as? ClipboardStoreError, let message = storeError.errorDescription {
+            return message
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case CocoaError.fileWriteNoPermission.rawValue:
+                return CCXL10n.text(
+                    "CCX does not have permission to write to the selected folder.",
+                    zh: "CCX 没有权限写入所选文件夹。"
+                )
+            case CocoaError.fileWriteOutOfSpace.rawValue:
+                return CCXL10n.text(
+                    "There is not enough free disk space in the selected folder.",
+                    zh: "所选文件夹可用磁盘空间不足。"
+                )
+            case CocoaError.fileWriteVolumeReadOnly.rawValue:
+                return CCXL10n.text(
+                    "The selected disk or folder is read-only.",
+                    zh: "所选磁盘或文件夹为只读状态。"
+                )
+            case CocoaError.fileNoSuchFile.rawValue, CocoaError.fileReadNoSuchFile.rawValue:
+                return CCXL10n.text(
+                    "The temporary file could not be found.",
+                    zh: "找不到临时文件。"
+                )
+            default:
+                break
+            }
+        }
+        return userFriendlyNotice(error.localizedDescription)
+    }
+
+    nonisolated static func userFriendlyNotice(_ message: String) -> String {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return CCXL10n.text("An unexpected error occurred.", zh: "发生意外错误。")
+        }
+        if trimmed.contains("Error Domain=")
+            || trimmed.contains("NSCocoaErrorDomain")
+            || trimmed.contains("NSPOSIXErrorDomain")
+            || trimmed.contains("NSOSStatusErrorDomain")
+            || trimmed.contains("NSURLErrorDomain")
+            || trimmed.contains("SCStreamErrorDomain")
+        {
+            return CCXL10n.text("The operation could not be completed. Please try again.", zh: "操作未能完成，请重试。")
+        }
+        return trimmed
+    }
+}
