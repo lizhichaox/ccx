@@ -92,13 +92,19 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
     private var sliderUndoRecorded = false
     private var sliderUndoItemID: UUID?
 
+    internal var confirmDiscardAnnotationsHandler: (() -> Bool)?
+    private var isDiscardConfirmationInFlight = false
     internal private(set) var bakeCountForTesting = 0
 
     var isEditingText: Bool { inlineEditor != nil }
     var hasSelectedAnnotation: Bool { document.selectedItem != nil }
+    var hasUncommittedSessionEdits: Bool {
+        sessionEntrySnapshot.map { $0.items != document.items } ?? !document.items.isEmpty
+    }
     var toolbarPanelForTesting: NSPanel? { toolbarPanel }
     var toolbarViewForTesting: AnnotationActionToolbar? { toolbarView }
     var inlineEditorForTesting: NSTextField? { inlineEditor }
+    var mosaicCacheForTesting: MosaicImageCache? { mosaicCache }
 
     init(baseImage: CGImage, initialStyle: AnnotationStyle) {
         self.baseImage = baseImage
@@ -127,6 +133,7 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         currentStyle = initialStyle
         activeTool = initialTool
         activeDrag = .none
+        isDiscardConfirmationInFlight = false
         customToolbarOffsetFromTopLeft = nil
         resetScrollUndoCoalescing()
         resetSliderUndoCoalescing()
@@ -206,6 +213,7 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         }
         sessionEntrySnapshot = nil
         isToolbarVisible = false
+        isDiscardConfirmationInFlight = false
         activeTool = .select
         activeDrag = .none
         document.draft = nil
@@ -235,6 +243,8 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         }
         sessionEntrySnapshot = nil
         isToolbarVisible = false
+        isDiscardConfirmationInFlight = false
+        confirmDiscardAnnotationsHandler = nil
         activeTool = .select
         activeDrag = .none
         document.draft = nil
@@ -374,18 +384,24 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         context.saveGState()
         context.clip(to: canvasBounds)
 
+        let scale = backingScale(for: baseSize)
+        let mosaicProvider: ((MosaicMode, StrokeSize) -> MosaicFilteredSurface?)? =
+            activeMosaicRegion(within: canvasBounds).map { region in
+                let cache = ensureMosaicCache()
+                cache.setActiveRegion(localRect: region, screenSize: baseSize)
+                return { mode, size in
+                    cache.filteredSurface(mode: mode, size: size, backingScale: scale)
+                }
+            }
+
         for item in document.items where item.id != editingOriginalItem?.id {
             if let dirtyRect, !item.boundingBox.insetBy(dx: -cullPadding, dy: -cullPadding).intersects(dirtyRect) {
                 continue
             }
-            AnnotationRenderer.draw(item, in: context, screenBounds: canvasBounds) { [self] mode, size in
-                ensureMosaicCache().filteredImage(mode: mode, size: size, backingScale: backingScale(for: baseSize))
-            }
+            AnnotationRenderer.draw(item, in: context, screenBounds: canvasBounds, mosaicSurface: mosaicProvider)
         }
         if let draft = document.draft {
-            AnnotationRenderer.draw(draft, in: context, screenBounds: canvasBounds) { [self] mode, size in
-                ensureMosaicCache().filteredImage(mode: mode, size: size, backingScale: backingScale(for: baseSize))
-            }
+            AnnotationRenderer.draw(draft, in: context, screenBounds: canvasBounds, mosaicSurface: mosaicProvider)
         }
         for item in document.items where item.id != editingOriginalItem?.id && item.id != document.selectedID {
             if case let .mosaic(raw, _) = item.kind {
@@ -416,18 +432,36 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         }
         guard !document.items.isEmpty else { return baseImage }
         bakeCountForTesting += 1
-        let hasMosaic = document.items.contains {
-            if case .mosaic = $0.kind { return true }
-            return false
-        }
+        let canvasBounds = CGRect(origin: .zero, size: baseSize)
+        let mosaicRegion = activeMosaicRegion(within: canvasBounds)
         return AnnotationRenderer.bake(
             baseImage: baseImage,
-            localSelectionRect: CGRect(origin: .zero, size: baseSize),
+            localSelectionRect: mosaicRegion ?? canvasBounds,
             pixelCropRect: CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height),
             screenSize: baseSize,
             document: document,
-            mosaicCache: hasMosaic ? ensureMosaicCache() : nil
+            mosaicCache: mosaicRegion != nil ? ensureMosaicCache() : nil
         ) ?? baseImage
+    }
+
+    private func activeMosaicRegion(within canvasBounds: CGRect) -> CGRect? {
+        guard PinLayout.isFiniteRect(canvasBounds), !canvasBounds.isEmpty else { return nil }
+        var union: CGRect = .null
+        for item in document.items where item.id != editingOriginalItem?.id {
+            if case let .mosaic(raw, _) = item.kind, PinLayout.isFiniteRect(raw) {
+                let rect = raw.standardized.intersection(canvasBounds)
+                if !rect.isNull, !rect.isEmpty {
+                    union = union.isNull ? rect : union.union(rect)
+                }
+            }
+        }
+        if let draft = document.draft, case let .mosaic(raw, _) = draft.kind, PinLayout.isFiniteRect(raw) {
+            let rect = raw.standardized.intersection(canvasBounds)
+            if !rect.isNull, !rect.isEmpty {
+                union = union.isNull ? rect : union.union(rect)
+            }
+        }
+        return union.isNull || union.isEmpty ? nil : union
     }
 
     // MARK: - Mouse Interactions
@@ -717,6 +751,106 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         return true
     }
 
+    func handleEscape(on panel: PinPanel) {
+        if isEditingText {
+            cancelInlineTextEditor(in: hostContentView)
+            onNeedRedraw?(nil)
+            repositionToolbar(for: panel)
+            return
+        }
+        if toolbarView?.isDragging == true {
+            toolbarView?.cancelDragging()
+            repositionToolbar(for: panel)
+            return
+        }
+        switch activeDrag {
+        case .drawing:
+            let oldBox = document.draft?.boundingBox
+            document.draft = nil
+            activeDrag = .none
+            onNeedRedraw?(oldBox)
+            repositionToolbar(for: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+            return
+        case let .movingAnnotation(initial, _, didPushUndo),
+             let .resizingAnnotation(initial, _, didPushUndo):
+            let oldBox = document.selectedItem?.boundingBox
+            if didPushUndo {
+                _ = document.undo()
+            } else {
+                document.replaceItem(initial, recordUndo: false)
+            }
+            activeDrag = .none
+            let dirty = oldBox.map { $0.union(initial.boundingBox) } ?? initial.boundingBox
+            onNeedRedraw?(dirty)
+            repositionToolbar(for: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+            return
+        case .none:
+            break
+        }
+        if activeTool.isDrawingTool {
+            setSelectedAnnotationID(nil, on: panel)
+            setActiveTool(.select, on: panel)
+            return
+        }
+        requestCancelSession(on: panel)
+    }
+
+    func commitInlineTextIfEditing(on panel: PinPanel) {
+        guard isEditingText, let hostContentView else { return }
+        commitInlineTextEditor(in: hostContentView, baseSize: panel.baseSize, on: panel)
+        repositionToolbar(for: panel)
+    }
+
+    func cancelInlineTextIfEditing(on panel: PinPanel) {
+        guard isEditingText else { return }
+        cancelInlineTextEditor(in: hostContentView)
+        onNeedRedraw?(nil)
+        repositionToolbar(for: panel)
+    }
+
+    private var hasUnsavedInlineTextDraft: Bool {
+        guard let field = inlineEditor else { return false }
+        let liveText = AnnotationItem.boundedText(Self.liveEditorText(for: field))
+        let hasVisibleText = liveText.contains { !$0.isWhitespace && !$0.isNewline }
+        if let existing = editingOriginalItem, case let .text(_, original) = existing.kind {
+            return liveText != original || currentStyle != existing.style
+        }
+        return hasVisibleText
+    }
+
+    private func requestCancelSession(on panel: PinPanel?) {
+        guard isToolbarVisible, !isDiscardConfirmationInFlight else { return }
+        if hasUncommittedSessionEdits || hasUnsavedInlineTextDraft {
+            isDiscardConfirmationInFlight = true
+            let confirmed = confirmDiscardAnnotationsHandler?() ?? Self.presentDiscardConfirmationAlert()
+            isDiscardConfirmationInFlight = false
+            guard isToolbarVisible else { return }
+            guard confirmed else {
+                panel?.makeKey()
+                return
+            }
+        }
+        onToolbarAction?(.cancel)
+    }
+
+    private static func presentDiscardConfirmationAlert() -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = CCXL10n.text("Discard Annotations?", zh: "丢弃标注？")
+        alert.informativeText = CCXL10n.text(
+            "Your unsaved annotations in this editing session will be discarded.",
+            zh: "本次编辑中尚未提交的标注将被丢弃。"
+        )
+        _ = alert.addButton(withTitle: CCXL10n.text("Keep Editing", zh: "继续编辑"))
+        let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard", zh: "丢弃"))
+        discardButton.hasDestructiveAction = true
+        alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
     func handleKeyDown(_ event: NSEvent, on panel: PinPanel) -> Bool {
         let flags = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
@@ -725,16 +859,14 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
 
         if isEditingText {
             if event.keyCode == 53 {
-                cancelInlineTextEditor(in: hostContentView)
-                onNeedRedraw?(nil)
-                repositionToolbar(for: panel)
+                handleEscape(on: panel)
                 return true
             }
             return false
         }
 
-        if event.keyCode == 53 { // Escape: cancel session edits, keep pin open
-            onToolbarAction?(.cancel)
+        if event.keyCode == 53 { // Escape: step back progressively before confirming discard
+            handleEscape(on: panel)
             return true
         }
         if event.keyCode == 36 || event.keyCode == 76 { // Return / Enter: commit & hide toolbar
@@ -844,8 +976,9 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         guard let field = inlineEditor, let hostContentView, let hostPanel else { return }
-        let bounded = AnnotationItem.boundedText(field.stringValue)
-        if bounded.utf8.count != field.stringValue.utf8.count {
+        let rawText = Self.liveEditorText(for: field)
+        let bounded = AnnotationItem.boundedText(rawText)
+        if bounded.utf8.count != rawText.utf8.count {
             field.stringValue = bounded
             if let editor = field.currentEditor() as? NSTextView {
                 editor.string = bounded
@@ -938,6 +1071,15 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         repositionToolbar(for: panel)
     }
 
+    private static func liveEditorText(for field: NSTextField) -> String {
+        (field.currentEditor() as? NSTextView)?.string ?? field.stringValue
+    }
+
+    private static func inlineTextMeasureWidth(origin: CGPoint, baseSize: CGSize) -> CGFloat {
+        let availableWidth = max(24, baseSize.width - origin.x)
+        return max(24, availableWidth - 12)
+    }
+
     private func syncInlineEditorAppearance(_ field: NSTextField, in contentView: NSView, baseSize: CGSize) {
         guard let origin = editingTextOrigin,
               baseSize.width.isFinite, baseSize.height.isFinite,
@@ -947,12 +1089,15 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         else { return }
         let zoomX = contentView.bounds.width / baseSize.width
         let zoomY = contentView.bounds.height / baseSize.height
+        let availableWidth = max(24, baseSize.width - origin.x)
+        let measureWidth = Self.inlineTextMeasureWidth(origin: origin, baseSize: baseSize)
+        let liveText = AnnotationItem.boundedText(Self.liveEditorText(for: field))
         let box = AnnotationItem.textBoundingBox(
             origin: origin,
-            content: field.stringValue,
-            fontSize: currentStyle.size.fontSize
+            content: liveText,
+            fontSize: currentStyle.size.fontSize,
+            maxWidth: measureWidth
         )
-        let availableWidth = max(24, baseSize.width - origin.x)
         let minWidth = min(88, availableWidth)
         let canvasWidth = min(max(box.width + 12, minWidth), availableWidth)
 
@@ -1002,10 +1147,18 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         isEndingInlineEdit = true
         defer { isEndingInlineEdit = false }
 
-        let boundedValue = AnnotationItem.boundedText(field.stringValue)
+        let boundedValue = AnnotationItem.boundedText(Self.liveEditorText(for: field))
         let hasVisibleText = boundedValue.contains { !$0.isWhitespace && !$0.isNewline }
         let origin = editingTextOrigin
         let existing = editingOriginalItem
+        let resolvedBaseSize = (baseSize.width.isFinite && baseSize.width > 0)
+            ? baseSize
+            : (panel?.baseSize ?? hostPanel?.baseSize ?? .zero)
+        let savedMaxWidth: CGFloat? = if let origin, resolvedBaseSize.width.isFinite, resolvedBaseSize.width > 0 {
+            Self.inlineTextMeasureWidth(origin: origin, baseSize: resolvedBaseSize)
+        } else {
+            existing?.textMaxWidth
+        }
 
         field.delegate = nil
         field.removeFromSuperview()
@@ -1024,13 +1177,18 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
                 var updated = existing
                 updated.kind = .text(origin: origin, content: boundedValue)
                 updated.style = currentStyle
+                updated.textMaxWidth = savedMaxWidth
                 if updated != existing {
                     document.replaceItem(updated, recordUndo: true)
                 }
                 document.selectedID = updated.id
             }
         } else if hasVisibleText, let origin {
-            let item = AnnotationItem(kind: .text(origin: origin, content: boundedValue), style: currentStyle)
+            let item = AnnotationItem(
+                kind: .text(origin: origin, content: boundedValue),
+                style: currentStyle,
+                textMaxWidth: savedMaxWidth
+            )
             document.commit(item)
         }
 
@@ -1068,7 +1226,14 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
 
     private func ensureMosaicCache() -> MosaicImageCache {
         if let mosaicCache { return mosaicCache }
-        let created = MosaicImageCache(baseImage: baseImage)
+        let knownOpaque: Bool
+        switch baseImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            knownOpaque = true
+        default:
+            knownOpaque = false
+        }
+        let created = MosaicImageCache(baseImage: baseImage, knownOpaque: knownOpaque)
         mosaicCache = created
         return created
     }
@@ -1086,7 +1251,9 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
             performRedo(on: panel)
         case .scroll, .record, .pin:
             break
-        case .ocr, .done, .copy, .save, .cancel:
+        case .cancel:
+            requestCancelSession(on: panel)
+        case .ocr, .done, .copy, .save:
             onToolbarAction?(action)
         }
     }
@@ -1108,7 +1275,11 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
 
     private func selectOrToggleTool(_ tool: AnnotationTool, on panel: PinPanel?) {
         if let hostContentView, isEditingText {
-            commitInlineTextEditor(in: hostContentView, baseSize: panel?.baseSize ?? .zero, on: panel)
+            commitInlineTextEditor(
+                in: hostContentView,
+                baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero,
+                on: panel ?? hostPanel
+            )
         }
         let target: AnnotationTool = (tool != .select && activeTool == tool) ? .select : tool
         setActiveTool(target, on: panel)
@@ -1331,7 +1502,7 @@ final class PinAnnotationController: NSObject, NSTextFieldDelegate {
         if case let .counter(center, _) = shifted.kind {
             return AnnotationItem(kind: .counter(center: center, number: document.nextCounterNumber), style: shifted.style)
         }
-        return AnnotationItem(kind: shifted.kind, style: shifted.style)
+        return AnnotationItem(kind: shifted.kind, style: shifted.style, textMaxWidth: shifted.textMaxWidth)
     }
 
     private static func clampedTranslation(for box: CGRect, desired: CGSize, within boundsRect: CGRect) -> CGSize {

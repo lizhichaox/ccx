@@ -59,6 +59,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     internal var hasAnnotationControllerForTesting: Bool { annotationController != nil }
     internal var activeAnnotationToolForTesting: AnnotationTool? { annotationController?.activeTool }
     internal var currentAnnotationCursorForTesting: NSCursor? { annotationController?.lastCursorForTesting }
+    internal var mosaicCacheForTesting: MosaicImageCache? { annotationController?.mosaicCacheForTesting }
+    internal var confirmDiscardAnnotationsHandler: (() -> Bool)? {
+        didSet {
+            annotationController?.confirmDiscardAnnotationsHandler = confirmDiscardAnnotationsHandler
+        }
+    }
     internal var isCheatSheetVisibleForTesting: Bool { cheatSheetPanel != nil }
     internal var textSelectionViewForTesting: NSTextView? { pinView.textSelectionViewForTesting }
     internal var hoverToolbarButtonForTesting: NSButton? { pinView.hoverToolbarButton }
@@ -364,6 +370,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             annotationController = created
             controller = created
         }
+        controller.confirmDiscardAnnotationsHandler = confirmDiscardAnnotationsHandler
 
         controller.onStyleUpdated = { [weak self] style in
             guard let self else { return }
@@ -508,7 +515,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             isTextSelectionActive = true
             isMovableByWindowBackground = false
             pinView.cancelPendingDragAndClicks()
-            pinView.mountTextSelectionView(text: PinLayout.displayText(for: text))
+            pinView.mountTextSelectionView(text: text)
             pinView.syncVisualState()
             pinView.needsDisplay = true
             makeKey()
@@ -587,7 +594,8 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         let delta = event.scrollingDeltaY
         let deltaX = event.scrollingDeltaX
         guard delta.isFinite, deltaX.isFinite, abs(delta) >= abs(deltaX), delta != 0 else { return }
-        let clampedDelta = min(max(delta, -120), 120)
+        let upDelta = event.isDirectionInvertedFromDevice ? -delta : delta
+        let clampedDelta = min(max(upDelta, -120), 120)
         if isOpacityModifier {
             let step = event.hasPreciseScrollingDeltas ? clampedDelta * 0.005 : (clampedDelta > 0 ? 0.05 : -0.05)
             adjustInteractiveOpacity(by: step)
@@ -706,11 +714,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             return
         }
         if let controller = annotationController, controller.isToolbarVisible {
-            if controller.isEditingText {
-                _ = controller.handleRightMouseDown(on: self)
-                return
-            }
-            closeToolbar(commit: false)
+            controller.handleEscape(on: self)
             return
         }
         if isTextSelectionActive {
@@ -727,25 +731,34 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
 
         if let controller = annotationController, controller.isToolbarVisible, controller.isEditingText {
             // Accessory app has no main Edit menu, so forward standard editing shortcuts explicitly.
-            if flags == .command, let key {
-                switch key {
-                case "a":
-                    NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self)
+            if flags == .command {
+                if event.keyCode == 36 || event.keyCode == 76 {
+                    controller.commitInlineTextIfEditing(on: self)
                     return true
-                case "c":
-                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self)
-                    return true
-                case "v":
-                    NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self)
-                    return true
-                case "x":
-                    NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self)
-                    return true
-                case "z":
-                    NSApp.sendAction(Selector(("undo:")), to: nil, from: self)
-                    return true
-                default:
-                    break
+                }
+                if let key {
+                    switch key {
+                    case "w":
+                        controller.cancelInlineTextIfEditing(on: self)
+                        return true
+                    case "a":
+                        NSApp.sendAction(#selector(NSResponder.selectAll(_:)), to: nil, from: self)
+                        return true
+                    case "c":
+                        NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: self)
+                        return true
+                    case "v":
+                        NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: self)
+                        return true
+                    case "x":
+                        NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: self)
+                        return true
+                    case "z":
+                        NSApp.sendAction(Selector(("undo:")), to: nil, from: self)
+                        return true
+                    default:
+                        break
+                    }
                 }
             }
             if flags == [.command, .shift], key == "z" {
@@ -801,7 +814,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             case "c": copyPin(nil); return true
             case "d": duplicatePin(nil); return true
             case "s": savePin(nil); return true
-            case "w": close(); return true
+            case "w":
+                if isToolbarVisible {
+                    closeToolbar(commit: true)
+                }
+                close()
+                return true
             case "0":
                 if !state.isThumbnail { setZoom(1) }
                 return true
@@ -1167,7 +1185,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     @objc func toggleThumbnailFromMenu(_ sender: Any?) { toggleThumbnail() }
     @objc func toggleBorderFromMenu(_ sender: Any?) { setShowsBorder(!state.showsBorder) }
     @objc func toggleShadowFromMenu(_ sender: Any?) { setShowsShadow(!state.showsShadow) }
-    @objc func closePin(_ sender: Any?) { close() }
+    @objc func closePin(_ sender: Any?) {
+        if isToolbarVisible {
+            closeToolbar(commit: true)
+        }
+        close()
+    }
     @objc func unlockAllClickThroughPins(_ sender: Any?) { onUnlockAllClickThrough?() }
     @objc func hideAllPins(_ sender: Any?) { onHideAll?() }
     @objc func closeAllPins(_ sender: Any?) { onCloseAll?() }
@@ -1258,6 +1281,8 @@ final class PinContentView: NSView {
 
     weak var panel: PinPanel?
     var mouseLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
+    var visibleScreensProvider: () -> [CGRect] = { NSScreen.screens.map(\.visibleFrame) }
+    var contextMenuEnabledForTesting = true
     var hoverToolbarButton: NSButton { hoverToolbarControl }
     var textSelectionViewForTesting: NSTextView? { textSelectionTextView }
     var borderLayerForTesting: CALayer { borderLayer }
@@ -1798,6 +1823,7 @@ final class PinContentView: NSView {
         textView.autoresizingMask = [.width]
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
+        textView.layoutManager?.allowsNonContiguousLayout = true
         textView.string = text
         textView.textColor = .textColor
 
@@ -1814,6 +1840,8 @@ final class PinContentView: NSView {
         textSelectionScrollView?.removeFromSuperview()
         textSelectionScrollView = nil
     }
+
+    private static let eagerTextSelectionLayoutUTF16Limit = 32_768
 
     private func layoutTextSelectionView() {
         guard let panel,
@@ -1839,8 +1867,16 @@ final class PinContentView: NSView {
         let contentWidth = max(1, bounds.width)
         textView.minSize = NSSize(width: contentWidth, height: max(1, bounds.height))
         textView.maxSize = NSSize(width: contentWidth, height: .greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(
+            width: max(1, contentWidth - inset * 2),
+            height: .greatestFiniteMagnitude
+        )
         textView.frame = CGRect(x: 0, y: 0, width: contentWidth, height: max(1, bounds.height))
-        textView.sizeToFit()
+        if (textView.string as NSString).length <= Self.eagerTextSelectionLayoutUTF16Limit {
+            textView.sizeToFit()
+        } else if let container = textView.textContainer {
+            textView.layoutManager?.ensureLayout(forBoundingRect: scrollView.contentView.bounds, in: container)
+        }
         if textView.frame.height < bounds.height {
             textView.frame = CGRect(x: 0, y: 0, width: contentWidth, height: bounds.height)
         }
@@ -1974,6 +2010,7 @@ final class PinContentView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         guard let panel else { return }
+        panel.dismissCheatSheet()
         pendingWindowDrag = nil
         panel.makeKey()
 
@@ -2059,9 +2096,13 @@ final class PinContentView: NSView {
         if let drag = pendingWindowDrag {
             pendingWindowDrag = nil
             if drag.didStartMoving {
-                let screens = NSScreen.screens.map(\.visibleFrame)
+                let screens = visibleScreensProvider()
                 if !screens.isEmpty {
-                    let clamped = PinLayout.clampedOriginToScreens(panel.frame, screens: screens)
+                    let clamped = PinLayout.clampedOriginToScreens(
+                        panel.frame,
+                        screens: screens,
+                        keepFullyVisible: panel.state.isThumbnail
+                    )
                     if clamped.origin != panel.frame.origin {
                         panel.setFrameOrigin(clamped.origin)
                     }
@@ -2105,6 +2146,7 @@ final class PinContentView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        panel?.dismissCheatSheet()
         cancelPendingDragAndClicks()
         if let panel, let controller = panel.activeAnnotationController, controller.handleRightMouseDown(on: panel) {
             return
@@ -2117,7 +2159,8 @@ final class PinContentView: NSView {
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        panel?.makeContextMenu()
+        guard contextMenuEnabledForTesting else { return nil }
+        return panel?.makeContextMenu()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -2516,6 +2559,16 @@ private final class PinHUDView: NSView {
 /// Read-only selectable text view mounted over `.text` pins during text selection mode.
 private final class PinSelectableTextView: NSTextView {
     weak var hostPanel: PinPanel?
+
+    override func mouseDown(with event: NSEvent) {
+        hostPanel?.dismissCheatSheet()
+        super.mouseDown(with: event)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        hostPanel?.dismissCheatSheet()
+        super.rightMouseDown(with: event)
+    }
 
     override func cancelOperation(_ sender: Any?) {
         if let hostPanel {

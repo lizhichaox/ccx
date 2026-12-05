@@ -856,7 +856,14 @@ final class PinPanelAndManagerTests: XCTestCase {
         panelA.contentView?.mouseUp(with: up2)
         XCTAssertEqual(panelA.annotationDocumentForTesting?.items.count, 2)
 
-        panelA.cancelOperation(nil) // Esc cancels session edits, keeps panel open & rolls back to 1 item
+        panelA.confirmDiscardAnnotationsHandler = { true }
+        // Progressive Esc: first Esc exits drawing tool (.rectangle -> .select), second confirms & cancels session edits.
+        panelA.cancelOperation(nil)
+        XCTAssertTrue(panelA.isToolbarVisible)
+        XCTAssertEqual(panelA.activeAnnotationToolForTesting, .select)
+        XCTAssertEqual(panelA.annotationDocumentForTesting?.items.count, 2)
+
+        panelA.cancelOperation(nil)
         XCTAssertFalse(panelA.isToolbarVisible)
         XCTAssertEqual(panelA.annotationDocumentForTesting?.items.count, 1)
         XCTAssertEqual(manager.pinCount, 1)
@@ -955,7 +962,20 @@ final class PinPanelAndManagerTests: XCTestCase {
         panel.contentView?.mouseUp(with: up)
         XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
 
+        // Progressive Esc on contentView: exits drawing tool -> confirms & cancels session -> closes pin.
+        var confirmCalls = 0
+        panel.confirmDiscardAnnotationsHandler = {
+            confirmCalls += 1
+            return true
+        }
         panel.contentView?.keyDown(with: esc)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .select)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
+        XCTAssertEqual(confirmCalls, 0)
+
+        panel.contentView?.keyDown(with: esc)
+        XCTAssertEqual(confirmCalls, 1)
         XCTAssertFalse(panel.isToolbarVisible)
         XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 0)
         XCTAssertEqual(manager.pinCount, 1)
@@ -2631,7 +2651,11 @@ final class PinPanelAndManagerTests: XCTestCase {
         let scaledDiameter = panel.currentAnnotationStyle.size.lineWidth * (panel.frame.width / max(1, panel.baseSize.width))
         XCTAssertTrue(panel.currentAnnotationCursorForTesting === BrushCursorCache.shared.cursor(diameter: scaledDiameter, kind: .freehand))
 
-        // Second Esc dismisses toolbar; third Esc closes pin.
+        // Progressive Esc: second Esc exits .pen back to .select, third closes unmodified toolbar, fourth closes pin.
+        panel.keyDown(with: escKey)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .select)
+        XCTAssertEqual(manager.pinCount, 1)
         panel.keyDown(with: escKey)
         XCTAssertFalse(panel.isToolbarVisible)
         XCTAssertEqual(manager.pinCount, 1)
@@ -2841,5 +2865,630 @@ final class PinPanelAndManagerTests: XCTestCase {
         XCTAssertEqual(manager.pinCount, PinManager.maxActivePins)
         XCTAssertFalse(manager.reopenLastClosedPin())
         XCTAssertEqual(manager.pinCount, PinManager.maxActivePins)
+    }
+
+    func testClosedPinCompressedStorageCapsAndBudgetFIFOEviction() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        XCTAssertEqual(PinManager.maxClosedPinSnapshotBytes, 16 * 1024 * 1024)
+        XCTAssertEqual(PinManager.maxClosedPinHistoryBytes, 48 * 1024 * 1024)
+        XCTAssertEqual(manager.closedPinCompressedBytes, 0)
+
+        // 1. Closing an image pin stores compressed PNG bytes (far smaller than uncompressed RGBA) and decodes lazily on reopen.
+        let solidImg = makePinTestImage(width: 400, height: 300) { x, y in
+            (UInt8((x / 20) * 12), UInt8((y / 20) * 15), 180, 255)
+        }
+        let rawBitmapBytes = solidImg.width * solidImg.height * 4 // 480 KB uncompressed
+        XCTAssertTrue(manager.pin(content: .image(solidImg, scale: 2), at: CGRect(x: 100, y: 100, width: 200, height: 150)))
+        manager.panels.first?.close()
+
+        XCTAssertEqual(manager.closedPinCount, 1)
+        XCTAssertGreaterThan(manager.closedPinCompressedBytes, 0)
+        XCTAssertLessThan(manager.closedPinCompressedBytes, rawBitmapBytes / 4)
+
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        XCTAssertEqual(manager.closedPinCount, 0)
+        XCTAssertEqual(manager.closedPinCompressedBytes, 0)
+        let reopened = try XCTUnwrap(manager.panels.first)
+        if case let .image(decoded, scale) = reopened.content {
+            XCTAssertEqual(decoded.width, 400)
+            XCTAssertEqual(decoded.height, 300)
+            XCTAssertEqual(scale, 2, accuracy: 0.001)
+            let sample = try XCTUnwrap(CCXColorSample.samplePixel(from: decoded, pixelX: 200, pixelY: 160))
+            XCTAssertEqual(sample.red, 120)
+            XCTAssertEqual(sample.green, 120)
+            XCTAssertEqual(sample.blue, 180)
+        } else {
+            XCTFail("Expected decoded image pin")
+        }
+        reopened.close()
+        manager.clearClosedPinHistory()
+
+        // 2. Text and color snapshots remain lightweight (0 compressed image bytes).
+        XCTAssertTrue(manager.pin(content: .text("Lightweight note"), at: CGRect(x: 100, y: 100, width: 140, height: 48)))
+        XCTAssertTrue(manager.pin(content: .color(CCXColorSample(red: 12, green: 34, blue: 56)), at: CGRect(x: 260, y: 100, width: 236, height: 88)))
+        manager.closeAllPins()
+        XCTAssertEqual(manager.closedPinCount, 2)
+        XCTAssertEqual(manager.closedPinCompressedBytes, 0)
+        manager.clearClosedPinHistory()
+
+        // 3. Per-snapshot compressed cap rejects oversized PNGs without disturbing existing snapshots.
+        func makeNoisyImage(seed: UInt32, width: Int = 128, height: Int = 128) -> CGImage {
+            makePinTestImage(width: width, height: height) { x, y in
+                var h = seed &+ (UInt32(truncatingIfNeeded: x) &* 374_761_393) &+ (UInt32(truncatingIfNeeded: y) &* 668_265_263)
+                h = (h ^ (h >> 13)) &* 1_274_126_177
+                h = h ^ (h >> 16)
+                return (UInt8(h & 0xFF), UInt8((h >> 8) & 0xFF), UInt8((h >> 16) & 0xFF), 255)
+            }
+        }
+        let img1 = makeNoisyImage(seed: 1)
+        let img2 = makeNoisyImage(seed: 2)
+        let img3 = makeNoisyImage(seed: 3)
+        let png1Size = try XCTUnwrap(ClipboardStore.encodePNG(img1, scale: 1)).count
+        let png2Size = try XCTUnwrap(ClipboardStore.encodePNG(img2, scale: 1)).count
+        let png3Size = try XCTUnwrap(ClipboardStore.encodePNG(img3, scale: 1)).count
+
+        XCTAssertTrue(manager.pin(content: .image(img1, scale: 1), at: CGRect(x: 80, y: 80, width: 128, height: 128)))
+        manager.panels.first?.close()
+        XCTAssertEqual(manager.closedPinCount, 1)
+
+        let hugeNoisy = makeNoisyImage(seed: 99, width: 256, height: 256)
+        let hugePNGSize = try XCTUnwrap(ClipboardStore.encodePNG(hugeNoisy, scale: 1)).count
+        XCTAssertGreaterThan(hugePNGSize, png1Size)
+        manager.maxClosedPinSnapshotBytesLimit = png1Size + 1024
+        XCTAssertTrue(manager.pin(content: .image(hugeNoisy, scale: 1), at: CGRect(x: 100, y: 100, width: 256, height: 256)))
+        manager.panels.first?.close()
+        XCTAssertEqual(manager.closedPinCount, 1, "Oversized snapshot exceeding per-snapshot cap must be skipped without evicting prior entries")
+        XCTAssertEqual(manager.closedPinCompressedBytes, png1Size)
+        manager.clearClosedPinHistory()
+
+        // 4. Total compressed memory budget evicts oldest compressed image entries FIFO while preserving newest entries and lightweight text pins.
+        let twoImageBudget = max(png1Size, png2Size, png3Size) * 2 + 2048
+        manager.maxClosedPinSnapshotBytesLimit = twoImageBudget
+        manager.maxClosedPinHistoryBytesLimit = twoImageBudget
+
+        XCTAssertTrue(manager.pin(content: .text("Keep Text"), at: CGRect(x: 50, y: 50, width: 100, height: 40)))
+        manager.panels.last?.close()
+        XCTAssertTrue(manager.pin(content: .image(img1, scale: 1), at: CGRect(x: 80, y: 80, width: 128, height: 128)))
+        manager.panels.last?.close()
+        XCTAssertTrue(manager.pin(content: .image(img2, scale: 1), at: CGRect(x: 100, y: 80, width: 128, height: 128)))
+        manager.panels.last?.close()
+        XCTAssertTrue(manager.pin(content: .image(img3, scale: 1), at: CGRect(x: 120, y: 80, width: 128, height: 128)))
+        manager.panels.last?.close()
+
+        XCTAssertLessThanOrEqual(manager.closedPinCompressedBytes, twoImageBudget)
+        XCTAssertEqual(manager.closedPinCompressedBytes, png2Size + png3Size)
+        XCTAssertEqual(manager.closedPinCount, 3) // Keep Text + img2 + img3 (img1 evicted FIFO)
+
+        // LIFO reopen yields img3 -> img2 -> Keep Text (img1 was evicted).
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        XCTAssertTrue(manager.panels.last?.contentIdentity.matches(.image(ImageFingerprint(image: img3))) == true)
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        XCTAssertTrue(manager.panels.last?.contentIdentity.matches(.image(ImageFingerprint(image: img2))) == true)
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        if case let .text(text)? = manager.panels.last?.content {
+            XCTAssertEqual(text, "Keep Text")
+        } else {
+            XCTFail("Expected lightweight text snapshot to survive image budget eviction")
+        }
+        XCTAssertFalse(manager.reopenLastClosedPin())
+    }
+
+    func testReopenLastClosedPinDeduplicatesExistingOpenPinAndRevealsHiddenPins() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let imgA = makePinTestImage(width: 120, height: 80) { _, _ in (220, 60, 40, 255) }
+        let imgB = makePinTestImage(width: 120, height: 80) { _, _ in (40, 120, 220, 255) }
+        let idA = PinContentIdentity.image(ImageFingerprint(image: imgA))
+        let idB = PinContentIdentity.image(ImageFingerprint(image: imgB))
+
+        // Close Pin A, then close Pin B -> closedPins = [A, B].
+        XCTAssertTrue(manager.pin(content: .image(imgA, scale: 2), at: CGRect(x: 100, y: 100, width: 60, height: 40), contentIdentity: idA))
+        manager.panels.first?.close()
+        XCTAssertTrue(manager.pin(content: .image(imgB, scale: 2), at: CGRect(x: 200, y: 100, width: 60, height: 40), contentIdentity: idB))
+        manager.panels.first?.close()
+        XCTAssertEqual(manager.closedPinCount, 2)
+
+        // Re-pin B directly so an identical pin B is already open, then hide all pins.
+        XCTAssertTrue(manager.pin(content: .image(imgB, scale: 2), at: CGRect(x: 220, y: 140, width: 60, height: 40), contentIdentity: idB))
+        let openB = try XCTUnwrap(manager.panels.first)
+        manager.toggleVisibilityOfAllPins()
+        XCTAssertTrue(manager.arePinsHidden)
+
+        // Reopening B must reveal & flash existing B without spawning a duplicate, and pop B from closed history.
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        XCTAssertEqual(manager.pinCount, 1)
+        XCTAssertFalse(manager.arePinsHidden)
+        XCTAssertEqual(openB.lastHUDTextForTesting, "Pinned")
+        XCTAssertEqual(manager.closedPinCount, 1)
+
+        // Next reopen restores A cleanly.
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        XCTAssertEqual(manager.pinCount, 2)
+        XCTAssertEqual(manager.closedPinCount, 0)
+        XCTAssertTrue(manager.isPinned(idA))
+    }
+
+    func testThumbnailRescueAndMouseUpDragKeepThumbnailFullyVisibleBelowNotch() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let visibleScreen = CGRect(x: 0, y: 0, width: 1440, height: 862)
+        let img = makePinTestImage(width: 240, height: 140) { _, _ in (120, 160, 200, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img, scale: 2), at: CGRect(x: 600, y: 500, width: 120, height: 70)))
+        let panel = try XCTUnwrap(manager.panels.first)
+        let contentView = try XCTUnwrap(panel.contentView as? PinContentView)
+        contentView.visibleScreensProvider = { [visibleScreen] }
+
+        panel.toggleThumbnail()
+        XCTAssertTrue(panel.state.isThumbnail)
+        XCTAssertEqual(panel.frame.size, PinLayout.thumbnailSize)
+
+        // 1. Place 72x72 thumbnail partially behind top menu bar / notch (y = 830 -> maxY = 902 > 862),
+        //    then call rescueOffScreenPanels: must keep entire thumbnail inside visibleScreen.
+        panel.setFrameOrigin(CGPoint(x: 600, y: 830))
+        manager.rescueOffScreenPanels(visibleScreens: [visibleScreen])
+        XCTAssertLessThanOrEqual(panel.frame.maxY, visibleScreen.maxY)
+        XCTAssertGreaterThanOrEqual(panel.frame.minY, visibleScreen.minY)
+        XCTAssertGreaterThanOrEqual(panel.frame.minX, visibleScreen.minX)
+        XCTAssertLessThanOrEqual(panel.frame.maxX, visibleScreen.maxX)
+
+        // 2. Drag thumbnail into menu bar / notch area and release mouseUp: must clamp fully visible.
+        var simulatedMouse = CGPoint(x: 636, y: 780)
+        contentView.mouseLocationProvider = { simulatedMouse }
+        panel.setFrameOrigin(CGPoint(x: 600, y: 750))
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 36, y: 36), modifierFlags: [], timestamp: 50.0,
+            windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        contentView.mouseDown(with: down)
+        simulatedMouse = CGPoint(x: 636, y: 870) // +90pt upward -> proposed y = 840, maxY = 912 > 862
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: CGPoint(x: 36, y: 36), modifierFlags: [], timestamp: 50.05,
+            windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        ))
+        contentView.mouseDragged(with: drag)
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: CGPoint(x: 36, y: 36), modifierFlags: [], timestamp: 50.10,
+            windowNumber: 0, context: nil, eventNumber: 3, clickCount: 1, pressure: 0
+        ))
+        contentView.mouseUp(with: up)
+        XCTAssertLessThanOrEqual(panel.frame.maxY, visibleScreen.maxY)
+        XCTAssertGreaterThanOrEqual(panel.frame.minY, visibleScreen.minY)
+    }
+
+    func testCloseAllPinsAndCmdWCommitActiveAnnotationsBeforeSnapshotting() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        func drawRedRectangle(on panel: PinPanel) throws {
+            let key1 = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, characters: "1", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18
+            ))
+            panel.keyDown(with: key1)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: CGPoint(x: 20, y: 15), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            let drag = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: CGPoint(x: 100, y: 55), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+            ))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: CGPoint(x: 100, y: 55), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 3, clickCount: 1, pressure: 1
+            ))
+            panel.contentView?.mouseDown(with: down)
+            panel.contentView?.mouseDragged(with: drag)
+            panel.contentView?.mouseUp(with: up)
+        }
+
+        // 1. Cmd+W commits active annotations before closing and preserves them in closed history.
+        let img1 = makePinTestImage(width: 240, height: 140) { _, _ in (240, 240, 240, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img1, scale: 2), at: CGRect(x: 100, y: 100, width: 120, height: 70)))
+        let panel1 = try XCTUnwrap(manager.panels.first)
+        panel1.showAnnotationToolbar()
+        try drawRedRectangle(on: panel1)
+        XCTAssertTrue(panel1.isToolbarVisible)
+
+        let cmdW = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13
+        ))
+        XCTAssertTrue(panel1.performKeyEquivalent(with: cmdW))
+        XCTAssertEqual(manager.pinCount, 0)
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        let reopened1 = try XCTUnwrap(manager.panels.first)
+        let exported1 = try XCTUnwrap(reopened1.exportImage())
+        let edge1 = try XCTUnwrap(CCXColorSample.samplePixel(from: exported1, pixelX: 40, pixelY: 30))
+        XCTAssertGreaterThan(edge1.red, 180)
+        XCTAssertLessThan(edge1.blue, 100)
+        manager.closeAllPins()
+        manager.clearClosedPinHistory()
+
+        // 2. closeAllPins() commits active annotations before closing and snapshotting.
+        let img2 = makePinTestImage(width: 240, height: 140) { _, _ in (240, 240, 240, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img2, scale: 2), at: CGRect(x: 120, y: 120, width: 120, height: 70)))
+        let panel2 = try XCTUnwrap(manager.panels.first)
+        panel2.showAnnotationToolbar()
+        try drawRedRectangle(on: panel2)
+        XCTAssertTrue(panel2.isToolbarVisible)
+
+        manager.closeAllPins()
+        XCTAssertEqual(manager.pinCount, 0)
+        XCTAssertTrue(manager.reopenLastClosedPin())
+        let reopened2 = try XCTUnwrap(manager.panels.first)
+        let exported2 = try XCTUnwrap(reopened2.exportImage())
+        let edge2 = try XCTUnwrap(CCXColorSample.samplePixel(from: exported2, pixelX: 40, pixelY: 30))
+        XCTAssertGreaterThan(edge2.red, 180)
+        XCTAssertLessThan(edge2.blue, 100)
+    }
+
+    func testPinAnnotationControllerUsesROIFilteredSurfaceForLiveDrawAndBake() throws {
+        // Large 600x400 opaque pin with a high-contrast checkerboard in the center.
+        let width = 600
+        let height = 400
+        let img = makePinTestImage(width: width, height: height) { x, y in
+            let isBright = ((x / 4) + (y / 4)).isMultiple(of: 2)
+            return isBright ? (240, 30, 30, 255) : (30, 30, 240, 255)
+        }
+        let panel = PinPanel(content: .image(img, scale: 1), frame: CGRect(x: 100, y: 100, width: 600, height: 400))
+        defer { panel.close() }
+        let contentView = try XCTUnwrap(panel.contentView)
+        let controller = PinAnnotationController(baseImage: img, initialStyle: AnnotationStyle())
+        controller.openToolbar(on: panel, in: contentView, initialStyle: AnnotationStyle(), initialTool: .mosaic)
+        defer { controller.teardownForClose(on: panel) }
+
+        let mosaicRect = CGRect(x: 260, y: 170, width: 80, height: 60)
+        controller.document.commit(AnnotationItem(
+            kind: .mosaic(mosaicRect, .pixelate),
+            style: AnnotationStyle(color: .red, size: .large, mosaicMode: .pixelate)
+        ))
+
+        let ctx = try XCTUnwrap(PinLayout.makeRGBContext(
+            width: width,
+            height: height,
+            preferredColorSpace: CGColorSpace(name: CGColorSpace.sRGB)
+        ))
+        controller.drawLiveAnnotations(in: ctx, dirtyRect: nil, baseSize: CGSize(width: width, height: height))
+        let drawn = try XCTUnwrap(ctx.makeImage())
+
+        // Cache must be restricted to the small ROI crop instead of full 600x400 image.
+        let cache = try XCTUnwrap(controller.mosaicCacheForTesting)
+        let surface = try XCTUnwrap(cache.filteredSurface(mode: .pixelate, size: .large, backingScale: 1))
+        XCTAssertLessThan(surface.image.width, width)
+        XCTAssertLessThan(surface.image.height, height)
+        XCTAssertGreaterThan(surface.pixelOrigin.x, 0)
+        XCTAssertGreaterThan(surface.pixelOrigin.y, 0)
+        XCTAssertEqual(surface.fullImageSize, CGSize(width: width, height: height))
+
+        // Drawn mosaic pixels must be opaque and blended (not the 0.18 gray fallback or empty transparent).
+        let centerPixel = try XCTUnwrap(CCXColorSample.samplePixel(from: drawn, pixelX: 300, pixelY: 200))
+        XCTAssertEqual(centerPixel.alpha, 255)
+        XCTAssertGreaterThan(Int(centerPixel.red) + Int(centerPixel.blue), 180)
+
+        // Baking also preserves the ROI surface and renders cleanly.
+        let baked = controller.bakedImage(baseSize: CGSize(width: width, height: height))
+        let bakedCenter = try XCTUnwrap(CCXColorSample.samplePixel(from: baked, pixelX: 300, pixelY: 200))
+        XCTAssertEqual(bakedCenter.alpha, 255)
+        XCTAssertGreaterThan(Int(bakedCenter.red) + Int(bakedCenter.blue), 180)
+    }
+
+    func testProgressiveEscapeStagesAndDiscardConfirmation() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let img = makePinTestImage(width: 300, height: 200) { _, _ in (235, 235, 235, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img, scale: 1), at: CGRect(x: 100, y: 100, width: 300, height: 200)))
+        let panel = try XCTUnwrap(manager.panels.first)
+
+        var confirmCalls = 0
+        var shouldConfirmDiscard = false
+        panel.confirmDiscardAnnotationsHandler = {
+            confirmCalls += 1
+            return shouldConfirmDiscard
+        }
+
+        let esc = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53
+        ))
+        let key1 = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "1", charactersIgnoringModifiers: "1", isARepeat: false, keyCode: 18
+        ))
+        let key7 = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "7", charactersIgnoringModifiers: "7", isARepeat: false, keyCode: 26
+        ))
+
+        // 1. Open toolbar in .select with no edits -> Esc closes immediately without confirmation.
+        panel.showAnnotationToolbar(initialTool: .select)
+        panel.keyDown(with: esc)
+        XCTAssertFalse(panel.isToolbarVisible)
+        XCTAssertEqual(confirmCalls, 0)
+        XCTAssertEqual(manager.pinCount, 1)
+
+        // 2. Inline text -> Esc exits inline text only; second Esc exits .text to .select; third closes empty session.
+        panel.showAnnotationToolbar()
+        panel.keyDown(with: key7)
+        let textClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 30, y: 100), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: textClick)
+        XCTAssertNotNil(panel.inlineEditorForTesting)
+
+        panel.keyDown(with: esc)
+        XCTAssertNil(panel.inlineEditorForTesting)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .text)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(confirmCalls, 0)
+
+        // 3. Active drag (.drawing) -> Esc cancels in-flight drag without switching tool or closing toolbar.
+        panel.keyDown(with: key1)
+        let dragDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 20, y: 20), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        ))
+        let dragMid = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: CGPoint(x: 120, y: 90), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 3, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: dragDown)
+        panel.contentView?.mouseDragged(with: dragMid)
+        XCTAssertNotNil(panel.annotationDocumentForTesting?.draft)
+
+        panel.keyDown(with: esc)
+        XCTAssertNil(panel.annotationDocumentForTesting?.draft)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .rectangle)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(confirmCalls, 0)
+
+        // 4. Commit a rectangle, start moving it -> Esc cancels active move drag and restores original box.
+        let dragUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: CGPoint(x: 120, y: 90), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 4, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: dragDown)
+        panel.contentView?.mouseDragged(with: dragMid)
+        panel.contentView?.mouseUp(with: dragUp)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
+        let originalBox = try XCTUnwrap(panel.annotationDocumentForTesting?.items.first?.boundingBox)
+
+        // Start dragging the committed rectangle edge, then press Esc mid-drag.
+        let moveDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 20, y: 55), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 5, clickCount: 1, pressure: 1
+        ))
+        let moveDrag = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: CGPoint(x: 80, y: 85), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 6, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: moveDown)
+        panel.contentView?.mouseDragged(with: moveDrag)
+        XCTAssertNotEqual(panel.annotationDocumentForTesting?.items.first?.boundingBox, originalBox)
+
+        panel.keyDown(with: esc)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.first?.boundingBox, originalBox)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .rectangle)
+        XCTAssertEqual(confirmCalls, 0)
+
+        // Next Esc exits drawing tool (.rectangle -> .select); following Esc prompts confirmation.
+        panel.keyDown(with: esc)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .select)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(confirmCalls, 0)
+
+        // Keep Editing (handler returns false) keeps toolbar open and annotations intact.
+        shouldConfirmDiscard = false
+        panel.keyDown(with: esc)
+        XCTAssertEqual(confirmCalls, 1)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
+
+        // Toolbar X (.cancel) also asks confirmation and keeps editing when declined.
+        panel.toolbarViewForTesting?.onAction?(.cancel)
+        XCTAssertEqual(confirmCalls, 2)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
+
+        // Discard (handler returns true) rolls back edits and closes toolbar while keeping pin open.
+        shouldConfirmDiscard = true
+        panel.keyDown(with: esc)
+        XCTAssertEqual(confirmCalls, 3)
+        XCTAssertFalse(panel.isToolbarVisible)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 0)
+        XCTAssertEqual(manager.pinCount, 1)
+    }
+
+    func testPinInlineTextIMELiveReadTextMaxWidthWrappingAndCmdShortcuts() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let img = makePinTestImage(width: 240, height: 140) { _, _ in (240, 240, 240, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img, scale: 1), at: CGRect(x: 100, y: 100, width: 240, height: 140)))
+        let panel = try XCTUnwrap(manager.panels.first)
+        panel.showAnnotationToolbar(initialTool: .text)
+
+        // Start inline text at x = 120 -> availableWidth = 120, measureWidth = 108 (not hardcoded 640).
+        let textClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 120, y: 100), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: textClick)
+        let field = try XCTUnwrap(panel.inlineEditorForTesting)
+
+        let longWrappedText = "This long bilingual 中文 line should wrap inside the available pin width"
+        if let fieldEditor = field.currentEditor() as? NSTextView {
+            // Simulate IME writing directly into the active field editor while field.stringValue lags behind.
+            field.stringValue = "stale"
+            fieldEditor.string = longWrappedText
+        } else {
+            field.stringValue = longWrappedText
+        }
+        field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
+        XCTAssertLessThanOrEqual(field.frame.width, 120.5)
+
+        // Cmd+Return commits the inline text editor with saved textMaxWidth == 108 while keeping toolbar open.
+        let cmdReturn = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36
+        ))
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdReturn))
+        XCTAssertNil(panel.inlineEditorForTesting)
+        XCTAssertTrue(panel.isToolbarVisible)
+
+        let committed = try XCTUnwrap(panel.annotationDocumentForTesting?.items.first)
+        if case let .text(_, saved) = committed.kind {
+            XCTAssertEqual(saved, longWrappedText)
+        } else {
+            XCTFail("Expected committed text annotation")
+        }
+        let savedMaxWidth = try XCTUnwrap(committed.textMaxWidth)
+        XCTAssertEqual(savedMaxWidth, 108, accuracy: 1.0)
+        XCTAssertLessThanOrEqual(committed.boundingBox.width, 120.5)
+
+        // Cmd+D preserves textMaxWidth on duplicated text annotations.
+        let cmdD = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "d", charactersIgnoringModifiers: "d", isARepeat: false, keyCode: 2
+        ))
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdD))
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 2)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.last?.textMaxWidth ?? 0, savedMaxWidth, accuracy: 0.01)
+
+        // Cmd+W while editing inline text cancels the inline text editor without closing toolbar or pin.
+        let secondClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 20, y: 120), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        ))
+        panel.contentView?.mouseDown(with: secondClick)
+        let secondField = try XCTUnwrap(panel.inlineEditorForTesting)
+        secondField.stringValue = "Cancel me"
+        let cmdW = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13
+        ))
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdW))
+        XCTAssertNil(panel.inlineEditorForTesting)
+        XCTAssertTrue(panel.isToolbarVisible)
+        XCTAssertEqual(manager.pinCount, 1)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 2)
+    }
+
+    func testCheatSheetDismissesOnClickAndRightClick() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let img = makePinTestImage(width: 240, height: 140) { _, _ in (220, 220, 220, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img, scale: 2), at: CGRect(x: 120, y: 120, width: 120, height: 70)))
+        let panel = try XCTUnwrap(manager.panels.first)
+
+        let qKey = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.shift], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "?", charactersIgnoringModifiers: "/", isARepeat: false, keyCode: 44
+        ))
+        let leftClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 40, y: 35), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let rightClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown, location: CGPoint(x: 40, y: 35), modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        ))
+
+        let contentView = try XCTUnwrap(panel.contentView as? PinContentView)
+        contentView.contextMenuEnabledForTesting = false
+
+        panel.keyDown(with: qKey)
+        XCTAssertTrue(panel.isCheatSheetVisibleForTesting)
+        contentView.mouseDown(with: leftClick)
+        XCTAssertFalse(panel.isCheatSheetVisibleForTesting)
+
+        panel.keyDown(with: qKey)
+        XCTAssertTrue(panel.isCheatSheetVisibleForTesting)
+        contentView.rightMouseDown(with: rightClick)
+        XCTAssertFalse(panel.isCheatSheetVisibleForTesting)
+
+        // Right-clicking while annotating with a drawing tool also dismisses cheat sheet cleanly.
+        panel.showAnnotationToolbar(initialTool: .rectangle)
+        panel.keyDown(with: qKey)
+        XCTAssertTrue(panel.isCheatSheetVisibleForTesting)
+        contentView.rightMouseDown(with: rightClick)
+        XCTAssertFalse(panel.isCheatSheetVisibleForTesting)
+        XCTAssertEqual(panel.activeAnnotationToolForTesting, .select)
+        panel.closeToolbar(commit: false)
+    }
+
+    func testTextPinSelectableCopyModePreservesFullTextOver4096Characters() throws {
+        let (store, pb) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let tailMarker = "TAIL_MARKER_BEYOND_4096"
+        let fullText = String(repeating: "Line of text content.\n", count: 250) + tailMarker
+        XCTAssertGreaterThan(fullText.count, PinLayout.maxDisplayTextLength)
+
+        XCTAssertTrue(manager.pin(content: .text(fullText), at: CGRect(x: 140, y: 140, width: 320, height: 220)))
+        let panel = try XCTUnwrap(manager.panels.first)
+
+        panel.setTextSelectionActive(true)
+        let textView = try XCTUnwrap(panel.textSelectionViewForTesting)
+        XCTAssertEqual(textView.string, fullText)
+        XCTAssertTrue(textView.string.hasSuffix(tailMarker))
+        XCTAssertEqual(textView.layoutManager?.allowsNonContiguousLayout, true)
+
+        let cmdA = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0
+        ))
+        let cmdC = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0, windowNumber: 0,
+            context: nil, characters: "c", charactersIgnoringModifiers: "c", isARepeat: false, keyCode: 8
+        ))
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdA))
+        XCTAssertTrue(panel.performKeyEquivalent(with: cmdC))
+        XCTAssertEqual(pb.string(), fullText)
+    }
+
+    func testScrollWheelRespectsNaturalScrollDirection() throws {
+        let (store, _) = makeStore()
+        let manager = PinManager(clipboardStore: store)
+        defer { manager.closeAllPins() }
+
+        let img = makePinTestImage(width: 240, height: 140) { _, _ in (220, 220, 220, 255) }
+        XCTAssertTrue(manager.pin(content: .image(img, scale: 2), at: CGRect(x: 120, y: 120, width: 120, height: 70)))
+        let panel = try XCTUnwrap(manager.panels.first)
+
+        guard let cgEvent = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: -20,
+            wheel2: 0,
+            wheel3: 0
+        ) else {
+            return
+        }
+        cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        if let directionInvertedField = CGEventField(rawValue: 137) {
+            cgEvent.setIntegerValueField(directionInvertedField, value: 1)
+        }
+        if let naturalUpEvent = NSEvent(cgEvent: cgEvent), naturalUpEvent.isDirectionInvertedFromDevice {
+            panel.scrollWheel(with: naturalUpEvent)
+            XCTAssertGreaterThan(panel.state.zoom, 1.05, "Physical upward swipe with natural scrolling should zoom in")
+        }
     }
 }
