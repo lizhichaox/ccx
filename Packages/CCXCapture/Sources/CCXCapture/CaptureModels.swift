@@ -79,9 +79,3 @@ public enum SnipOutcome: Sendable {
     case failed(String)
     case cancelled
 }
-
-/// Wraps a non-`Sendable` value so it can be handed to a child task that is the value's sole user.
-struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-    init(_ value: Value) { self.value = value }
-}

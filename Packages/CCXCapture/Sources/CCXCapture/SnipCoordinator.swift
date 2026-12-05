@@ -1,7 +1,6 @@
 import AppKit
 import CCXAnnotate
 import CCXCore
-import os
 import OSLog
 import ScreenCaptureKit
 
@@ -82,78 +81,20 @@ public final class SnipCoordinator {
         }
     }
 
-    private struct TimeoutWaitState: Sendable {
-        var continuation: CheckedContinuation<Bool, Never>?
-        var timerTask: Task<Void, Never>?
-        var waitTask: Task<Void, Never>?
-        var isResolved = false
-    }
-
     /// Races an unstructured `Task` against a wall-clock timeout and caller cancellation.
     /// Returns `true` if `task` finished before timeout; otherwise cancels `task` and returns `false` promptly.
     internal nonisolated static func awaitTask(
         _ task: Task<Void, Never>,
         timeoutNanoseconds: UInt64
     ) async -> Bool {
-        if Task.isCancelled {
+        let completed = await withTimeoutRace(timeout: .nanoseconds(Int64(clamping: timeoutNanoseconds))) {
+            await task.value
+            return true
+        } ?? false
+        if !completed {
             task.cancel()
-            return false
         }
-        let state = OSAllocatedUnfairLock(initialState: TimeoutWaitState())
-
-        @Sendable func resolve(_ completed: Bool) {
-            let pending = state.withLock { s -> (CheckedContinuation<Bool, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
-                guard !s.isResolved else { return (nil, nil, nil) }
-                s.isResolved = true
-                let cont = s.continuation
-                let timer = s.timerTask
-                let wait = s.waitTask
-                s.continuation = nil
-                s.timerTask = nil
-                s.waitTask = nil
-                return (cont, timer, wait)
-            }
-            pending.1?.cancel()
-            pending.2?.cancel()
-            if !completed {
-                task.cancel()
-            }
-            pending.0?.resume(returning: completed)
-        }
-
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                let alreadyResolved = state.withLock { s -> Bool in
-                    guard !s.isResolved else { return true }
-                    s.continuation = continuation
-                    return false
-                }
-                if alreadyResolved {
-                    continuation.resume(returning: false)
-                    return
-                }
-                let timerTask = Task {
-                    try? await Task.sleep(nanoseconds: timeoutNanoseconds)
-                    resolve(false)
-                }
-                let waitTask = Task {
-                    await task.value
-                    resolve(true)
-                }
-                let tasksToCancel = state.withLock { s -> (Task<Void, Never>?, Task<Void, Never>?) in
-                    if s.isResolved {
-                        return (timerTask, waitTask)
-                    }
-                    s.timerTask = timerTask
-                    s.waitTask = waitTask
-                    return (nil, nil)
-                }
-                tasksToCancel.0?.cancel()
-                tasksToCancel.1?.cancel()
-            }
-        } onCancel: {
-            resolve(false)
-        }
+        return completed
     }
 
     /// Cancels the active session (if any) and reports `.cancelled`.
