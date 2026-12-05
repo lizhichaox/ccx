@@ -71,11 +71,18 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         case resizingAnnotation(initial: AnnotationItem, handle: AnnotationHandle, didPushUndo: Bool)
     }
 
+    private enum DraftUpdateResult {
+        case unchanged
+        case incremental(CGRect, strokeWidth: CGFloat)
+        case full(CGRect?)
+    }
+
     private var colorFormat: ColorFormat = .hex
     private var lastMousePoint: CGPoint?
     private var lastSampledPixel: (x: Int, y: Int)?
     private var currentSample: CCXColorSample?
     private var isShiftDown = false
+    private var pendingShiftColorCycle = false
     private var isSpaceDown = false
     private var lastSizeLabelText: String?
     private var cachedHighlightSizeText = ""
@@ -98,7 +105,10 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     private var lastAppliedCursor: NSCursor?
 
     internal var isCheatSheetVisibleForTesting: Bool { cheatSheetView != nil }
+    internal var cheatSheetEntriesForTesting: [ShortcutCheatSheetEntry]? { cheatSheetView?.entries }
     internal var currentCursorForTesting: NSCursor? { lastAppliedCursor }
+    internal var colorFormatForTesting: ColorFormat { colorFormat }
+    internal private(set) var refreshCountForTesting = 0
 
     private var lastTier1LocalRect: CGRect?
     private var lastRefinedLocalRect: CGRect?
@@ -128,7 +138,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     private let handleLayer = CAShapeLayer()
     private let annotationView: AnnotationCanvasView
     private let sizeLabel = NonInteractiveLabel(labelWithString: "")
-    private let magnifier = PixelMagnifierView(frame: CGRect(origin: .zero, size: PixelMagnifierView.preferredSize))
+    private let magnifier: PixelMagnifierView
     private let sizeHUD = StrokeSizeHUDView(frame: .zero)
     let toolbar = SnipActionToolbar(frame: CGRect(origin: .zero, size: SnipActionToolbar.preferredSize))
     private(set) var customToolbarTopLeft: CGPoint?
@@ -152,6 +162,8 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     var inlineEditorFieldForTesting: NSTextField? { inlineEditor }
     var magnifierViewForTesting: PixelMagnifierView { magnifier }
     var isAnnotationCanvasHiddenForTesting: Bool { annotationView.isHidden }
+    var annotationCanvasFrameForTesting: CGRect { annotationView.frame }
+    var annotationCanvasViewForTesting: AnnotationCanvasView { annotationView }
     var isBorderLayerHiddenForTesting: Bool { borderLayer.isHidden }
     var isHandleLayerHiddenForTesting: Bool { handleLayer.isHidden }
 
@@ -171,10 +183,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         self.isShiftDown = initialShiftDown
         let localBounds = CGRect(origin: .zero, size: snapshot.screenFrame.size)
         self.machine = SelectionStateMachine(bounds: localBounds)
-        let cache = MosaicImageCache(baseImage: snapshot.image)
+        let cache = MosaicImageCache(baseImage: snapshot.image, knownOpaque: true)
         self.mosaicCache = cache
+        self.magnifier = PixelMagnifierView(
+            frame: CGRect(origin: .zero, size: PixelMagnifierView.preferredSize),
+            selectionMode: selectionMode
+        )
         self.annotationView = AnnotationCanvasView(
-            frame: localBounds,
+            frame: .zero,
+            screenBounds: localBounds,
             document: annotations,
             mosaicCache: cache,
             backingScale: snapshot.backingScaleFactor
@@ -253,7 +270,6 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func setUpSubviews() {
-        annotationView.autoresizingMask = [.width, .height]
         annotationView.layer?.zPosition = 1.5
         annotationView.isHidden = true
         addSubview(annotationView)
@@ -344,10 +360,12 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         onSelectionChanged = nil
         adaptiveCornerRadii = .zero
         lastNotifiedSelectedRect = nil
+        pendingShiftColorCycle = false
         bumpAXEpoch(cancelPending: true)
         annotations.clear()
         mosaicCache.clear()
         magnifier.clear()
+        annotationView.resetCanvasLayout()
         annotationView.isHidden = true
         annotationView.layer?.contents = nil
         CATransaction.begin()
@@ -392,12 +410,13 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         lastAXQueryPoint = nil
         lastSampledPixel = nil
         lastCursorKind = nil
+        pendingShiftColorCycle = false
         isSpaceDown = false
         lastSizeLabelText = nil
         renderedSizeLabelRect = nil
         renderedSizeLabelToolbarFrame = nil
         adaptiveCornerRadii = .zero
-        annotationView.clipCornerRadii = .zero
+        annotationView.resetCanvasLayout()
         machine.reset()
         refresh()
     }
@@ -415,6 +434,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
 
     /// Clears hover highlights, magnifier, and AX state when the cursor leaves this display.
     func clearHover() {
+        pendingShiftColorCycle = false
         bumpAXEpoch(cancelPending: hasInFlightAXQuery)
         lastMousePoint = nil
         lastTier1LocalRect = nil
@@ -718,6 +738,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseDown(with event: NSEvent) {
+        pendingShiftColorCycle = false
         if cheatSheetView != nil {
             dismissCheatSheet()
             return
@@ -879,14 +900,27 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         case .pen:
             annotations.draft = AnnotationItem(kind: .pen([point]), style: currentStyle)
             activeDrag = .drawing(.pen, origin: point)
+            refresh()
+            invalidateIncrementalAnnotations(
+                rect: CGRect(origin: point, size: .zero),
+                strokeWidth: currentStyle.size.lineWidth
+            )
+            return
         case .highlighter:
             annotations.draft = AnnotationItem(kind: .highlighter([point]), style: currentStyle)
             activeDrag = .drawing(.highlighter, origin: point)
+            refresh()
+            invalidateIncrementalAnnotations(
+                rect: CGRect(origin: point, size: .zero),
+                strokeWidth: currentStyle.size.highlighterWidth
+            )
+            return
         }
         refresh()
     }
 
     override func mouseDragged(with event: NSEvent) {
+        pendingShiftColorCycle = false
         let point = convert(event.locationInWindow, from: nil)
         guard point.x.isFinite, point.y.isFinite else { return }
         lastMousePoint = point
@@ -900,8 +934,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
             machine.mouseDragged(to: point, constrainSquare: constrain, moveOrigin: isSpaceDown)
         case let .drawing(tool, origin):
             let clamped = clampToSelection(point)
-            updateDraft(tool: tool, origin: origin, current: clamped, constrain: constrain)
-            invalidateAnnotations(rect: annotations.draft?.boundingBox)
+            switch updateDraft(tool: tool, origin: origin, current: clamped, constrain: constrain) {
+            case .unchanged:
+                return
+            case let .incremental(segmentRect, strokeWidth):
+                invalidateIncrementalAnnotations(rect: segmentRect, strokeWidth: strokeWidth)
+                return
+            case let .full(dirtyRect):
+                invalidateAnnotations(rect: dirtyRect)
+            }
         case let .movingAnnotation(initial, startPoint, didPushUndo):
             let rawDelta = CGSize(width: point.x - startPoint.x, height: point.y - startPoint.y)
             let delta = selectedRect.map {
@@ -983,6 +1024,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        pendingShiftColorCycle = false
         if cheatSheetView != nil {
             dismissCheatSheet()
             return
@@ -1046,6 +1088,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         momentumPhase: NSEvent.Phase = [],
         timestamp: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) -> Bool {
+        guard cheatSheetView == nil else { return false }
         guard selectedRect != nil else { return false }
         guard deltaY.isFinite, deltaX.isFinite, timestamp.isFinite else { return false }
         guard activeTool.showsStyleBar || annotations.selectedItem != nil || isEditingText else {
@@ -1194,8 +1237,50 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func updateDraft(tool: AnnotationTool, origin: CGPoint, current: CGPoint, constrain: Bool) {
-        guard var draft = annotations.draft else { return }
+    private func updateDraft(tool: AnnotationTool, origin: CGPoint, current: CGPoint, constrain: Bool) -> DraftUpdateResult {
+        guard var draft = annotations.draft else { return .unchanged }
+        // Handle freehand polylines before retaining any copy of `draft.kind` so releasing
+        // `annotations.draft` and swapping in `[]` preserves unique CoW array ownership (O(1) append).
+        switch tool {
+        case .pen:
+            if case var .pen(points) = draft.kind {
+                annotations.draft = nil
+                draft.kind = .pen([])
+                let prevTail = points.last
+                let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
+                let appended = AnnotationItem.appendPointInPlace(current, to: &points)
+                draft.kind = .pen(points)
+                annotations.draft = draft
+                guard appended else { return .unchanged }
+                return .incremental(
+                    Self.segmentBounds(prevPrev, prevTail, current),
+                    strokeWidth: draft.style.size.lineWidth
+                )
+            }
+            return .unchanged
+        case .highlighter:
+            if case var .highlighter(points) = draft.kind {
+                annotations.draft = nil
+                draft.kind = .highlighter([])
+                let prevTail = points.last
+                let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
+                let appended = AnnotationItem.appendPointInPlace(current, to: &points)
+                draft.kind = .highlighter(points)
+                annotations.draft = draft
+                guard appended else { return .unchanged }
+                return .incremental(
+                    Self.segmentBounds(prevPrev, prevTail, current),
+                    strokeWidth: draft.style.size.highlighterWidth
+                )
+            }
+            return .unchanged
+        case .rectangle, .ellipse, .mosaic, .arrow:
+            break
+        case .select, .text, .counter:
+            return .unchanged
+        }
+
+        let previousKind = draft.kind
         let selectionBounds = selectedRect
         switch tool {
         case .rectangle:
@@ -1210,18 +1295,32 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         case .arrow:
             let end = AnnotationItem.constrainedEnd(from: origin, to: current, snapAngle: constrain, within: selectionBounds)
             draft.kind = .arrow(start: origin, end: end)
-        case .pen:
-            if case let .pen(points) = draft.kind {
-                draft.kind = .pen(AnnotationItem.appendPoint(current, to: points))
-            }
-        case .highlighter:
-            if case let .highlighter(points) = draft.kind {
-                draft.kind = .highlighter(AnnotationItem.appendPoint(current, to: points))
-            }
-        case .select, .text, .counter:
-            break
+        case .pen, .highlighter, .select, .text, .counter:
+            return .unchanged
         }
+        guard draft.kind != previousKind else { return .unchanged }
         annotations.draft = draft
+        return .full(draft.boundingBox)
+    }
+
+    private static func segmentBounds(_ p0: CGPoint?, _ p1: CGPoint?, _ p2: CGPoint) -> CGRect {
+        var minX = p2.x
+        var maxX = p2.x
+        var minY = p2.y
+        var maxY = p2.y
+        if let p0, p0.x.isFinite, p0.y.isFinite {
+            minX = min(minX, p0.x)
+            maxX = max(maxX, p0.x)
+            minY = min(minY, p0.y)
+            maxY = max(maxY, p0.y)
+        }
+        if let p1, p1.x.isFinite, p1.y.isFinite {
+            minX = min(minX, p1.x)
+            maxX = max(maxX, p1.x)
+            minY = min(minY, p1.y)
+            maxY = max(maxY, p1.y)
+        }
+        return CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
     }
 
     private static func isMeaningfulDraft(_ item: AnnotationItem, tool: AnnotationTool) -> Bool {
@@ -1316,6 +1415,12 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         refresh()
     }
 
+    private func inlineTextMeasureWidth(for origin: CGPoint, in selectionRect: CGRect? = nil) -> CGFloat {
+        let selection = selectionRect ?? self.selectedRect ?? bounds
+        let maxAvailableWidth = max(24, selection.maxX - origin.x)
+        return max(24, maxAvailableWidth - 12)
+    }
+
     private func resizeInlineEditor(_ field: NSTextField, clampedTo selectionRect: CGRect? = nil) {
         guard let origin = editingTextOrigin, origin.x.isFinite, origin.y.isFinite else { return }
         let selection = selectionRect ?? self.selectedRect ?? bounds
@@ -1323,7 +1428,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         let liveText = AnnotationItem.boundedText(rawText)
         let usableBoundsMaxY = max(bounds.minY, bounds.maxY - topInset)
         let maxAvailableWidth = max(24, selection.maxX - origin.x)
-        let measureWidth = max(24, maxAvailableWidth - 12)
+        let measureWidth = inlineTextMeasureWidth(for: origin, in: selection)
         let box = AnnotationItem.textBoundingBox(
             origin: origin,
             content: liveText,
@@ -1370,14 +1475,21 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
                 annotations.selectedID = existing.id
                 annotations.deleteSelected()
             } else if let origin {
+                let measureWidth = inlineTextMeasureWidth(for: origin)
                 var updated = existing
                 updated.kind = .text(origin: origin, content: liveText)
                 updated.style = currentStyle
+                updated.textMaxWidth = measureWidth
                 annotations.replaceItem(updated, recordUndo: true)
                 annotations.selectedID = updated.id
             }
         } else if !trimmed.isEmpty, let origin {
-            let item = AnnotationItem(kind: .text(origin: origin, content: liveText), style: currentStyle)
+            let measureWidth = inlineTextMeasureWidth(for: origin)
+            let item = AnnotationItem(
+                kind: .text(origin: origin, content: liveText),
+                style: currentStyle,
+                textMaxWidth: measureWidth
+            )
             annotations.commit(item)
         }
 
@@ -1506,6 +1618,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown {
+            pendingShiftColorCycle = false
+            if cheatSheetView != nil {
+                if event.keyCode == 53 || Self.isQuestionMarkKeyEvent(event) {
+                    dismissCheatSheet()
+                }
+                return true
+            }
+        }
         if handleCommandKeyEquivalent(with: event) {
             return true
         }
@@ -1601,7 +1722,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
             if let rect = selectedRect {
                 finish(.copy(rect))
                 return true
-            } else if machine.isHovering, let sample = currentSample {
+            } else if selectionMode == .snip, machine.isHovering, let sample = currentSample {
                 onFinish?(.copyColor(sample, colorFormat))
                 return true
             }
@@ -1641,6 +1762,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func keyDown(with event: NSEvent) {
+        pendingShiftColorCycle = false
+
+        if cheatSheetView != nil {
+            if event.keyCode == 53 || Self.isQuestionMarkKeyEvent(event) {
+                dismissCheatSheet()
+            }
+            return
+        }
+
         let flags = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])
@@ -1758,7 +1888,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         }
 
         if (flags.isEmpty || flags == .shift) && characters == "c" {
-            if machine.isHovering, !magnifier.isHidden, let sample = currentSample {
+            if selectionMode == .snip, machine.isHovering, !magnifier.isHidden, let sample = currentSample {
                 onFinish?(.copyColor(sample, colorFormat))
             }
         } else {
@@ -1777,14 +1907,37 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func flagsChanged(with event: NSEvent) {
-        let shift = event.modifierFlags.contains(.shift)
+        let mods = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        let shift = mods.contains(.shift)
+        let otherModifiers = mods.subtracting(.shift)
         let changed = shift != isShiftDown
-        if shift && !isShiftDown && machine.isHovering {
-            colorFormat = colorFormat.next
-            isShiftDown = shift
-            refresh()
-            return
+
+        if shift && !isShiftDown {
+            pendingShiftColorCycle = selectionMode == .snip
+                && machine.isHovering
+                && cheatSheetView == nil
+                && !isEditingText
+                && otherModifiers.isEmpty
+        } else if shift && !otherModifiers.isEmpty {
+            pendingShiftColorCycle = false
+        } else if !shift && isShiftDown {
+            let shouldCycle = pendingShiftColorCycle
+                && selectionMode == .snip
+                && machine.isHovering
+                && cheatSheetView == nil
+                && !isEditingText
+                && otherModifiers.isEmpty
+            pendingShiftColorCycle = false
+            isShiftDown = false
+            if shouldCycle {
+                colorFormat = colorFormat.next
+                refresh()
+                return
+            }
         }
+
         isShiftDown = shift
         guard changed, let point = lastMousePoint else { return }
         switch activeDrag {
@@ -1798,9 +1951,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
             }
         case let .drawing(tool, origin):
             let clamped = clampToSelection(point)
-            updateDraft(tool: tool, origin: origin, current: clamped, constrain: shift)
-            invalidateAnnotations(rect: annotations.draft?.boundingBox)
-            refresh()
+            switch updateDraft(tool: tool, origin: origin, current: clamped, constrain: shift) {
+            case .unchanged:
+                break
+            case let .incremental(segmentRect, strokeWidth):
+                invalidateIncrementalAnnotations(rect: segmentRect, strokeWidth: strokeWidth)
+            case let .full(dirtyRect):
+                invalidateAnnotations(rect: dirtyRect)
+                refresh()
+            }
         case let .resizingAnnotation(initial, handle, didPushUndo):
             if didPushUndo {
                 let clamped = clampToSelection(point)
@@ -1833,7 +1992,20 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func resizeSelection(dw: CGFloat, dh: CGFloat) {
-        if machine.resizeBy(dw: dw, dh: dh) { refresh() }
+        let before = selectedRect
+        if machine.resizeBy(dw: dw, dh: dh) {
+            if let before, let after = selectedRect, let anchor = toolbarAnchorPoint {
+                let tx: CGFloat = before.width > 0 ? min(max((anchor.x - before.minX) / before.width, 0), 1) : 0
+                let ty: CGFloat = before.height > 0 ? min(max((anchor.y - before.minY) / before.height, 0), 1) : 0
+                let nextX = anchor.x + (after.minX - before.minX) * (1 - tx) + (after.maxX - before.maxX) * tx
+                let nextY = anchor.y + (after.minY - before.minY) * (1 - ty) + (after.maxY - before.maxY) * ty
+                toolbarAnchorPoint = CGPoint(
+                    x: min(max(nextX, bounds.minX), bounds.maxX),
+                    y: min(max(nextY, bounds.minY), bounds.maxY)
+                )
+            }
+            refresh()
+        }
     }
 
     private func nudgeSelectionOrAnnotation(dx: CGFloat, dy: CGFloat) {
@@ -1865,7 +2037,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         } else {
             kind = shifted.kind
         }
-        return AnnotationItem(kind: kind, style: shifted.style)
+        return AnnotationItem(kind: kind, style: shifted.style, textMaxWidth: shifted.textMaxWidth)
     }
 
     private static func clampedTranslation(for box: CGRect, desired: CGSize, within boundsRect: CGRect) -> CGSize {
@@ -1940,9 +2112,35 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private static func cheatSheetEntries(for mode: SnipSelectionMode) -> [ShortcutCheatSheetEntry] {
+        switch mode {
+        case .snip:
+            return ShortcutCheatSheetView.snipOverlayEntries
+        case .ocr:
+            return [
+                ShortcutCheatSheetEntry(keys: "Click / Drag", description: CCXL10n.text("Recognize window or region", zh: "识别窗口或框选区域")),
+                ShortcutCheatSheetEntry(keys: "⌘A", description: CCXL10n.text("Recognize full screen", zh: "识别整个屏幕")),
+                ShortcutCheatSheetEntry(keys: "R", description: CCXL10n.text("Repeat last region", zh: "复用上次选区")),
+                ShortcutCheatSheetEntry(keys: "Space + Drag", description: CCXL10n.text("Reposition selection", zh: "拖动调整选区位置")),
+                ShortcutCheatSheetEntry(keys: "Shift + Drag", description: CCXL10n.text("Lock 1:1 square", zh: "锁定 1:1 正方形")),
+                ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Cancel Quick OCR", zh: "取消快速识字")),
+            ]
+        case .record:
+            return [
+                ShortcutCheatSheetEntry(keys: "Click / Drag", description: CCXL10n.text("Record window or region", zh: "录制窗口或框选区域")),
+                ShortcutCheatSheetEntry(keys: "⌘A", description: CCXL10n.text("Record full screen", zh: "录制整个屏幕")),
+                ShortcutCheatSheetEntry(keys: "R", description: CCXL10n.text("Repeat last region", zh: "复用上次选区")),
+                ShortcutCheatSheetEntry(keys: "Space + Drag", description: CCXL10n.text("Reposition selection", zh: "拖动调整选区位置")),
+                ShortcutCheatSheetEntry(keys: "Shift + Drag", description: CCXL10n.text("Lock 1:1 square", zh: "锁定 1:1 正方形")),
+                ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Cancel recording setup", zh: "取消录屏选区")),
+            ]
+        }
+    }
+
     private func presentCheatSheet() {
         guard cheatSheetView == nil else { return }
-        let hud = ShortcutCheatSheetView(entries: ShortcutCheatSheetView.snipOverlayEntries)
+        pendingShiftColorCycle = false
+        let hud = ShortcutCheatSheetView(entries: Self.cheatSheetEntries(for: selectionMode))
         hud.wantsLayer = true
         hud.layer?.zPosition = 40
         hud.translatesAutoresizingMaskIntoConstraints = false
@@ -1974,6 +2172,10 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
 
     private func syncAnnotationCanvasVisibility() {
         let shouldShow = hasAnnotationContent
+        if shouldShow {
+            let previewRadii = (!machine.isHovering && selectedRect != nil) ? adaptiveCornerRadii : .zero
+            annotationView.updateCanvasLayout(clipRect: machine.selectionRect, cornerRadii: previewRadii)
+        }
         if annotationView.isHidden == shouldShow {
             annotationView.isHidden = !shouldShow
             if !shouldShow {
@@ -1990,6 +2192,14 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func invalidateIncrementalAnnotations(rect: CGRect, strokeWidth: CGFloat) {
+        syncAnnotationCanvasVisibility()
+        hasRenderedAnnotations = hasAnnotationContent
+        if !annotationView.isHidden {
+            annotationView.invalidateIncremental(rect: rect, strokeWidth: strokeWidth)
+        }
+    }
+
     private func invalidateAnnotationCanvas() {
         let hasContent = hasAnnotationContent
         syncAnnotationCanvasVisibility()
@@ -2002,6 +2212,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func refresh() {
+        refreshCountForTesting &+= 1
         let currentSelected = selectedRect
         let roiRect: CGRect? = machine.isHovering ? nil : machine.selectionRect
         mosaicCache.setActiveRegion(localRect: roiRect, screenSize: bounds.size)
@@ -2082,10 +2293,12 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         }
         let handlesRect: CGRect? = showsHandles ? machine.selectionRect : nil
         let handlesChanged = !rectsNearlyEqual(handlesRect, renderedHandlesRect)
-        if handlesChanged || annotationView.clipCornerRadii != previewRadii {
+        let canvasLayoutChanged = annotationView.updateCanvasLayout(
+            clipRect: machine.selectionRect,
+            cornerRadii: previewRadii
+        )
+        if handlesChanged || canvasLayoutChanged {
             renderedHandlesRect = handlesRect
-            annotationView.clipRect = machine.selectionRect
-            annotationView.clipCornerRadii = previewRadii
             if handlesChanged {
                 if let rect = handlesRect {
                     let handles = CGMutablePath()
@@ -2164,7 +2377,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func updateSizeLabel(for rect: CGRect?, sizeText: String) {
-        guard let rect, !machine.isHovering || rect != bounds else {
+        guard let rect, selectionMode != .snip || !machine.isHovering || rect != bounds else {
             if !sizeLabel.isHidden { sizeLabel.isHidden = true }
             renderedSizeLabelRect = nil
             renderedSizeLabelToolbarFrame = nil
@@ -2198,7 +2411,8 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
             )
         }
 
-        var origin = CGPoint(x: rect.minX, y: rect.maxY + 4)
+        let initialX = (rect == bounds) ? (bounds.minX + 8) : rect.minX
+        var origin = CGPoint(x: initialX, y: rect.maxY + 4)
         if origin.y + labelSize.height > usableMaxY {
             let insideTopY = min(rect.maxY, usableMaxY) - labelSize.height - 4
             if insideTopY >= rect.minY {
@@ -2460,9 +2674,6 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         case .highlighter:
             diameter = currentStyle.size.highlighterWidth
             style = .freehand
-        case .mosaic:
-            diameter = currentStyle.size.mosaicBlockSize
-            style = .mosaic
         default:
             return nil
         }

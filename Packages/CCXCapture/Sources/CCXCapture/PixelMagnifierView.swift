@@ -65,6 +65,7 @@ final class PixelMagnifierView: NSView {
     private let colorLabel = MagnifierReadoutLabel(font: infoFont, color: .white)
     private let hintLabel = MagnifierReadoutLabel(font: hintFont, color: NSColor.white.withAlphaComponent(0.55))
 
+    private let selectionMode: SnipSelectionMode
     private var boundImage: CGImage?
     private var sample: CCXColorSample?
     private var format: ColorFormat = .hex
@@ -81,11 +82,23 @@ final class PixelMagnifierView: NSView {
     var displayedColorText: String { colorLabel.stringValue }
     var displayedHintText: String { hintLabel.stringValue }
 
-    override init(frame frameRect: NSRect) {
+    init(frame frameRect: NSRect = .zero, selectionMode: SnipSelectionMode = .snip) {
+        self.selectionMode = selectionMode
         super.init(frame: frameRect)
         wantsLayer = true
         setUpLayers()
         setUpLabels()
+    }
+
+    static func hintText(for selectionMode: SnipSelectionMode) -> String {
+        switch selectionMode {
+        case .snip:
+            return CCXL10n.text("C copy · ⇧ format", zh: "C 拷贝 · ⇧ 格式")
+        case .ocr:
+            return CCXL10n.text("Drag OCR · ⌘A full", zh: "框选识字 · ⌘A 全屏")
+        case .record:
+            return CCXL10n.text("Drag REC · ⌘A full", zh: "框选录屏 · ⌘A 全屏")
+        }
     }
 
     @available(*, unavailable)
@@ -179,7 +192,7 @@ final class PixelMagnifierView: NSView {
         sizeLabel.frame = CGRect(x: 6, y: infoTop - 2 * lineHeight, width: side - 12, height: 15)
         colorLabel.frame = CGRect(x: 23, y: infoTop - 3 * lineHeight + 1, width: side - 29, height: 15)
         hintLabel.frame = CGRect(x: 6, y: max(3, infoTop - 4 * lineHeight + 3), width: side - 12, height: 13)
-        hintLabel.stringValue = CCXL10n.text("C copy · ⇧ format", zh: "C 拷贝 · ⇧ 格式")
+        hintLabel.stringValue = Self.hintText(for: selectionMode)
 
         addSubview(positionLabel)
         addSubview(sizeLabel)

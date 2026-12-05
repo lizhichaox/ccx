@@ -1987,8 +1987,7 @@ struct SnipOverlayViewTests {
 
         view.keyDown(with: try makeKeyEvent(characters: "6", modifiers: [], keyCode: 22)) // .mosaic
         view.mouseMoved(with: try makeMouseEvent(type: .mouseMoved, at: CGPoint(x: rect.midX + 2, y: rect.midY)))
-        let expectedMosaic = BrushCursorCache.shared.cursor(diameter: view.currentStyle.size.mosaicBlockSize, kind: .mosaic)
-        #expect(view.currentCursorForTesting === expectedMosaic)
+        #expect(view.currentCursorForTesting === NSCursor.crosshair)
 
         // Escape cancels after clearing tool cleanly.
         view.keyDown(with: escKey) // exits tool
@@ -2009,7 +2008,7 @@ struct SnipOverlayViewTests {
         view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 200, y: 600)))
         #expect(view.toolbarAnchorPoint == CGPoint(x: 200, y: 600))
         #expect(view.toolbar.frame.minY >= 600)
-        #expect(view.toolbar.frame.minX == 0)
+        #expect(view.toolbar.frame.minX == 200)
 
         // 2. Drag from top-left (200, 600) -> bottom-right (1000, 300): places toolbar below with Copy aligned at 1000.
         view.resetSelection()
@@ -2067,5 +2066,654 @@ struct SnipOverlayViewTests {
         #expect(view.toolbarAnchorPoint == CGPoint(x: 780, y: 520))
         #expect(abs((view.toolbar.frame.minX + copyOffset) - 780) <= 1)
         #expect(view.toolbar.frame.maxY == 506)
+    }
+
+    @Test func freehandPenAndHighlighterAppendInPlaceWithLocalizedDirtyRectAndNoFullRefresh() throws {
+        let view = SnipOverlayView(snapshot: try makeSnapshot(scale: 1, size: CGSize(width: 1440, height: 900)), topInset: 0)
+        let selection = CGRect(x: 200, y: 150, width: 600, height: 400)
+        try selectRect(selection, on: view)
+
+        // 1. Long 2,400-point pen stroke appends in place with zero full refresh() calls and localized dirty rect.
+        view.keyDown(with: try makeKeyEvent(characters: "4", modifiers: [], keyCode: 21)) // .pen
+        #expect(view.activeTool == .pen)
+        let start = CGPoint(x: 240, y: 200)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: start))
+        let refreshesAfterMouseDown = view.refreshCountForTesting
+
+        var expectedPoints = 1
+        var lastX = start.x
+        var lastY = start.y
+        for step in 1 ... 2400 {
+            let row = step / 150
+            let col = step % 150
+            let effectiveCol = row.isMultiple(of: 2) ? col : (149 - col)
+            let x = 240 + CGFloat(effectiveCol) * 3.2
+            let y = 200 + CGFloat(row) * 18.0
+            let next = CGPoint(x: min(x, selection.maxX - 10), y: min(y, selection.maxY - 10))
+            if hypot(next.x - lastX, next.y - lastY) >= 2.5 {
+                expectedPoints += 1
+                lastX = next.x
+                lastY = next.y
+            }
+            view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: next))
+        }
+        #expect(view.refreshCountForTesting == refreshesAfterMouseDown)
+        guard case let .pen(draftPoints)? = view.annotations.draft?.kind else {
+            Issue.record("Expected in-flight pen draft")
+            return
+        }
+        #expect(draftPoints.count == expectedPoints)
+        #expect(draftPoints.count > 2000)
+
+        let lastDirtyPen = try #require(view.annotationCanvasViewForTesting.lastInvalidatedLocalRectForTesting)
+        #expect(lastDirtyPen.width < 60)
+        #expect(lastDirtyPen.height < 60)
+
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: lastX, y: lastY)))
+        #expect(view.annotations.items.count == 1)
+
+        // 2. Highlighter stroke also avoids full refresh() and ignores sub-threshold (< 2.5pt) jitter.
+        view.keyDown(with: try makeKeyEvent(characters: "5", modifiers: [], keyCode: 23)) // .highlighter
+        let hiStart = CGPoint(x: 260, y: 300)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: hiStart))
+        let hiRefreshes = view.refreshCountForTesting
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 261, y: 300.5))) // < 2.5pt jitter
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 270, y: 300)))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 280, y: 304)))
+        #expect(view.refreshCountForTesting == hiRefreshes)
+        guard case let .highlighter(hiPoints)? = view.annotations.draft?.kind else {
+            Issue.record("Expected in-flight highlighter draft")
+            return
+        }
+        #expect(hiPoints.count == 3)
+        let lastDirtyHi = try #require(view.annotationCanvasViewForTesting.lastInvalidatedLocalRectForTesting)
+        #expect(lastDirtyHi.width < 140)
+        #expect(lastDirtyHi.height < 140)
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 280, y: 304)))
+        #expect(view.annotations.items.count == 2)
+    }
+
+    @Test func annotationCanvasSizedToClipRectSavesVRAMAndDrawsAlignedAtOffsetOrigin() throws {
+        // Build a 2560x1440 (5K logical) display snapshot with a high-contrast green/white split inside the selection.
+        let displaySize = CGSize(width: 2560, height: 1440)
+        let snapCtx = try #require(CGContext(
+            data: nil,
+            width: Int(displaySize.width),
+            height: Int(displaySize.height),
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        snapCtx.setFillColor(red: 0.1, green: 0.8, blue: 0.2, alpha: 1)
+        snapCtx.fill(CGRect(origin: .zero, size: displaySize))
+        snapCtx.setFillColor(red: 0.95, green: 0.95, blue: 0.95, alpha: 1)
+        snapCtx.fill(CGRect(x: 1020, y: 500, width: 80, height: 120))
+        let image = try #require(snapCtx.makeImage())
+        let snapshot = DisplaySnapshot(
+            displayID: 7,
+            screenFrame: CGRect(origin: .zero, size: displaySize),
+            backingScaleFactor: 1,
+            image: image
+        )
+
+        let view = SnipOverlayView(snapshot: snapshot, topInset: 0)
+        #expect(view.mosaicCache.knownOpaque)
+        #expect(view.annotationCanvasFrameForTesting == .zero)
+        #expect(view.isAnnotationCanvasHiddenForTesting)
+
+        let selection = CGRect(x: 900, y: 500, width: 200, height: 120)
+        try selectRect(selection, on: view)
+
+        let expectedCanvasFrame = CGRect(
+            x: selection.minX - AnnotationCanvasView.selectionChromeMargin,
+            y: selection.minY - AnnotationCanvasView.selectionChromeMargin,
+            width: selection.width + AnnotationCanvasView.selectionChromeMargin * 2,
+            height: selection.height + AnnotationCanvasView.selectionChromeMargin * 2
+        )
+        #expect(view.annotationCanvasFrameForTesting == expectedCanvasFrame)
+        let canvasArea = expectedCanvasFrame.width * expectedCanvasFrame.height
+        let fullDisplayArea = displaySize.width * displaySize.height
+        #expect(canvasArea < fullDisplayArea * 0.05) // >95% backing-store VRAM reduction
+
+        // Commit a red rectangle, a mosaic box, and a blue text label inside the offset selection.
+        view.annotations.commit(AnnotationItem(
+            kind: .rectangle(CGRect(x: 920, y: 520, width: 60, height: 40)),
+            style: AnnotationStyle(color: .red, size: .large)
+        ))
+        view.annotations.commit(AnnotationItem(
+            kind: .mosaic(CGRect(x: 1000, y: 520, width: 60, height: 40), .pixelate),
+            style: AnnotationStyle(color: .red, size: .medium, mosaicMode: .pixelate)
+        ))
+        view.annotations.commit(AnnotationItem(
+            kind: .text(origin: CGPoint(x: 920, y: 610), content: "MMMM"),
+            style: AnnotationStyle(color: .blue, size: .large),
+            textMaxWidth: 160
+        ))
+        view.annotations.selectedID = nil
+
+        // Render AnnotationCanvasView directly and verify coordinates align pixel-for-pixel at the offset origin.
+        let canvas = view.annotationCanvasViewForTesting
+        let renderW = Int(canvas.bounds.width)
+        let renderH = Int(canvas.bounds.height)
+        let renderCtx = try #require(CGContext(
+            data: nil,
+            width: renderW,
+            height: renderH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: renderCtx, flipped: false)
+        canvas.draw(canvas.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        let rendered = try #require(renderCtx.makeImage())
+
+        // Rectangle left border at overlay (920, 540) -> canvas local (920 - 888 = 32, 540 - 488 = 52) -> image y = renderH - 1 - 52.
+        let rectBorderPixel = try #require(CCXColorSample.samplePixel(
+            from: rendered,
+            pixelX: 32,
+            pixelY: renderH - 1 - 52
+        ))
+        #expect(rectBorderPixel.alpha > 200)
+        #expect(rectBorderPixel.red > 200 && rectBorderPixel.green < 100)
+
+        // Mosaic interior at overlay (1010, 540) -> canvas local (122, 52) must be opaque sampled background, not clear.
+        let mosaicPixel = try #require(CCXColorSample.samplePixel(
+            from: rendered,
+            pixelX: 122,
+            pixelY: renderH - 1 - 52
+        ))
+        #expect(mosaicPixel.alpha == 255)
+        #expect(mosaicPixel.green > 150)
+
+        // Blue text drawn at overlay (920, 610) -> canvas local x: 32..<100, y: 95..<122 must render blue glyph pixels.
+        var foundBlueTextPixel = false
+        for localY in 95 ..< 122 where !foundBlueTextPixel {
+            let imageY = renderH - 1 - localY
+            for localX in 32 ..< 100 {
+                if let px = CCXColorSample.samplePixel(from: rendered, pixelX: localX, pixelY: imageY),
+                   px.alpha > 180, px.blue > 180, px.red < 80 {
+                    foundBlueTextPixel = true
+                    break
+                }
+            }
+        }
+        #expect(foundBlueTextPixel)
+
+        // Outside clipRect (canvas local (4, 4)) must remain fully transparent.
+        let marginPixel = try #require(CCXColorSample.samplePixel(
+            from: rendered,
+            pixelX: 4,
+            pixelY: renderH - 1 - 4
+        ))
+        #expect(marginPixel.alpha == 0)
+
+        // Reset and teardown shrink canvas frame back to zero.
+        view.resetSelection()
+        #expect(view.annotationCanvasFrameForTesting == .zero)
+        #expect(view.isAnnotationCanvasHiddenForTesting)
+        view.tearDown()
+        #expect(view.annotationCanvasFrameForTesting == .zero)
+    }
+
+    @Test func bareShiftCyclesColorFormatOnKeyUpWithoutInterferingWithQuestionMarkOrShiftDrag() throws {
+        let view = SnipOverlayView(snapshot: try makeSnapshot(size: CGSize(width: 500, height: 400)), topInset: 0)
+        var actions: [OverlayAction] = []
+        view.onFinish = { actions.append($0) }
+        view.primeWithMouseLocation(CGPoint(x: 120, y: 120))
+
+        func makeFlagsEvent(_ modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(
+                with: .flagsChanged,
+                location: .zero,
+                modifierFlags: modifiers,
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 56
+            ))
+        }
+
+        let shiftDown = try makeFlagsEvent([.shift])
+        let shiftCmdDown = try makeFlagsEvent([.shift, .command])
+        let shiftUp = try makeFlagsEvent([])
+        let qKey = try makeKeyEvent(characters: "?", modifiers: [.shift], keyCode: 44)
+
+        // 1. Typing '?' (Shift down -> '?' -> Shift up) opens cheat sheet without cycling colorFormat.
+        #expect(view.colorFormatForTesting == .hex)
+        view.flagsChanged(with: shiftDown)
+        #expect(view.colorFormatForTesting == .hex) // Does not cycle on key-down.
+        view.keyDown(with: qKey)
+        #expect(view.isCheatSheetVisibleForTesting)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .hex)
+
+        // Dismiss cheat sheet via '?' also leaves colorFormat untouched.
+        view.flagsChanged(with: shiftDown)
+        view.keyDown(with: qKey)
+        #expect(!view.isCheatSheetVisibleForTesting)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .hex)
+
+        // 2. Bare Shift tap cycles .hex -> .rgb on key-up.
+        view.flagsChanged(with: shiftDown)
+        #expect(view.colorFormatForTesting == .hex)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .rgb)
+
+        // 3. Shift + Command chord cancels pending Shift color cycle.
+        view.flagsChanged(with: shiftDown)
+        view.flagsChanged(with: shiftCmdDown)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .rgb)
+
+        // 4. Shift + C copies hovered color in current format (.rgb) without cycling.
+        view.flagsChanged(with: shiftDown)
+        view.keyDown(with: try makeKeyEvent(characters: "C", modifiers: [.shift], keyCode: 8))
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .rgb)
+        guard case let .copyColor(_, copiedFormat)? = actions.last else {
+            Issue.record("Expected .copyColor action, got \(actions)")
+            return
+        }
+        #expect(copiedFormat == .rgb)
+
+        // 5. Shift + Drag does not mutate colorFormat.
+        view.flagsChanged(with: shiftDown)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 60, y: 60)))
+        view.mouseDragged(with: try #require(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: CGPoint(x: 180, y: 140), modifierFlags: [.shift],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+        )))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 180, y: 140)))
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .rgb)
+
+        // 6. Returning to hover and tapping bare Shift cycles .rgb -> .hsl -> .hex.
+        view.resetSelection()
+        view.primeWithMouseLocation(CGPoint(x: 120, y: 120))
+        view.flagsChanged(with: shiftDown)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .hsl)
+        view.flagsChanged(with: shiftDown)
+        view.flagsChanged(with: shiftUp)
+        #expect(view.colorFormatForTesting == .hex)
+    }
+
+    @Test func cheatSheetConsumesNonDismissingKeysAndCommandEquivalents() throws {
+        let view = SnipOverlayView(snapshot: try makeSnapshot(size: CGSize(width: 600, height: 420)), topInset: 0)
+        var actions: [OverlayAction] = []
+        view.onFinish = { actions.append($0) }
+
+        let selection = CGRect(x: 80, y: 80, width: 240, height: 180)
+        try selectRect(selection, on: view)
+        view.annotations.commit(AnnotationItem(
+            kind: .rectangle(CGRect(x: 100, y: 100, width: 80, height: 60)),
+            style: AnnotationStyle(color: .red, size: .medium)
+        ))
+
+        let qKey = try makeKeyEvent(characters: "?", modifiers: [.shift], keyCode: 44)
+        let escKey = try makeKeyEvent(characters: "\u{1b}", modifiers: [], keyCode: 53)
+        view.keyDown(with: qKey)
+        #expect(view.isCheatSheetVisibleForTesting)
+
+        // Non-dismissing keyDown events must be consumed with zero side effects behind the cheat sheet.
+        view.keyDown(with: try makeKeyEvent(characters: "1", modifiers: [], keyCode: 18))
+        view.keyDown(with: try makeKeyEvent(characters: "4", modifiers: [], keyCode: 21))
+        view.keyDown(with: try makeKeyEvent(characters: "v", modifiers: [], keyCode: 9))
+        view.keyDown(with: try makeKeyEvent(characters: "l", modifiers: [], keyCode: 37))
+        view.keyDown(with: try makeKeyEvent(characters: "r", modifiers: [], keyCode: 15))
+        view.keyDown(with: try makeKeyEvent(characters: "t", modifiers: [], keyCode: 17))
+        view.keyDown(with: try makeKeyEvent(characters: "]", modifiers: [], keyCode: 30))
+        view.keyDown(with: try makeKeyEvent(characters: "\r", modifiers: [], keyCode: 36))
+        view.keyDown(with: try makeKeyEvent(characters: "\u{7f}", modifiers: [], keyCode: 51))
+        view.keyDown(with: try makeKeyEvent(characters: "", modifiers: [], keyCode: 124))
+        view.keyDown(with: try makeKeyEvent(characters: "", modifiers: [.option], keyCode: 124))
+
+        // Command key equivalents must also be consumed without executing behind the cheat sheet.
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "z", modifiers: [.command], keyCode: 6)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "z", modifiers: [.command, .shift], keyCode: 6)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "d", modifiers: [.command], keyCode: 2)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "c", modifiers: [.command], keyCode: 8)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "s", modifiers: [.command], keyCode: 1)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "s", modifiers: [.command, .shift], keyCode: 1)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "w", modifiers: [.command], keyCode: 13)))
+        #expect(!view.handleScrollThickness(deltaY: 50))
+
+        #expect(view.isCheatSheetVisibleForTesting)
+        #expect(view.activeTool == .select)
+        #expect(view.annotations.items.count == 1)
+        #expect(view.machine.selectionRect == selection)
+        #expect(actions.isEmpty)
+
+        // Dismiss via Escape, then verify hovering cheat sheet blocks Cmd+A / C / Cmd+C as well.
+        view.keyDown(with: escKey)
+        #expect(!view.isCheatSheetVisibleForTesting)
+        #expect(actions.isEmpty)
+
+        view.resetSelection()
+        view.primeWithMouseLocation(CGPoint(x: 150, y: 150))
+        view.keyDown(with: qKey)
+        #expect(view.isCheatSheetVisibleForTesting)
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "a", modifiers: [.command], keyCode: 0)))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "c", modifiers: [.command], keyCode: 8)))
+        view.keyDown(with: try makeKeyEvent(characters: "c", modifiers: [], keyCode: 8))
+        #expect(view.machine.isHovering)
+        #expect(actions.isEmpty)
+
+        #expect(view.performKeyEquivalent(with: escKey))
+        #expect(!view.isCheatSheetVisibleForTesting)
+    }
+
+    @Test func ocrAndRecordModesKeepFullScreenBadgeDisableColorCopyAndShowModeSpecificHints() throws {
+        let size = CGSize(width: 1280, height: 800)
+        let topInset: CGFloat = 32
+        let hintFont = NSFont.monospacedSystemFont(ofSize: 8.5, weight: .regular)
+        let shiftDown = try #require(NSEvent.keyEvent(
+            with: .flagsChanged, location: .zero, modifierFlags: [.shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56
+        ))
+        let shiftUp = try #require(NSEvent.keyEvent(
+            with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56
+        ))
+        let qKey = try makeKeyEvent(characters: "?", modifiers: [.shift], keyCode: 44)
+
+        for mode in [SnipSelectionMode.ocr, SnipSelectionMode.record] {
+            for language in CCXLanguage.allCases {
+                try CCXL10n.withLanguageForTesting(language) {
+                    let view = SnipOverlayView(
+                        snapshot: try makeSnapshot(scale: 1, size: size),
+                        topInset: topInset,
+                        selectionMode: mode
+                    )
+                    var actions: [OverlayAction] = []
+                    view.onFinish = { actions.append($0) }
+                    view.hoverRectProvider = { _ in nil } // Full-screen / desktop hover (rect == bounds)
+
+                    view.mouseMoved(with: try makeMouseEvent(type: .mouseMoved, at: CGPoint(x: 400, y: 300)))
+                    #expect(view.machine.highlightedRect == view.bounds)
+                    #expect(!view.isSizeLabelHidden)
+                    let expectedPrefix: String = switch (mode, language) {
+                    case (.ocr, .en): "OCR · "
+                    case (.ocr, .zhHans): "识字 · "
+                    case (.record, .en): "REC · "
+                    case (.record, .zhHans): "录制 · "
+                    case (.snip, _): ""
+                    }
+                    #expect(view.sizeLabelTextForTesting.trimmingCharacters(in: .whitespaces).hasPrefix(expectedPrefix))
+                    #expect(view.sizeLabelFrame.maxY <= size.height - topInset)
+                    #expect(view.sizeLabelFrame.minX >= 0)
+
+                    // Snip-only hover color copy ('C', 'Shift+C', 'Cmd+C', bare Shift) must NOT abort or mutate.
+                    view.keyDown(with: try makeKeyEvent(characters: "c", modifiers: [], keyCode: 8))
+                    view.keyDown(with: try makeKeyEvent(characters: "C", modifiers: [.shift], keyCode: 8))
+                    #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "c", modifiers: [.command], keyCode: 8)) == false)
+                    view.flagsChanged(with: shiftDown)
+                    view.flagsChanged(with: shiftUp)
+                    #expect(actions.isEmpty)
+                    #expect(view.colorFormatForTesting == .hex)
+
+                    // Magnifier subtitle reflects the active mode and fits single-line within 142pt.
+                    let hint = view.magnifierViewForTesting.displayedHintText
+                    #expect(hint == PixelMagnifierView.hintText(for: mode))
+                    #expect(!hint.contains("C copy") && !hint.contains("C 拷贝"))
+                    let hintWidth = (hint as NSString).size(withAttributes: [.font: hintFont]).width
+                    #expect(hintWidth <= 142)
+
+                    // '?' cheat sheet omits unavailable Snip annotation and color-copy shortcuts.
+                    view.keyDown(with: qKey)
+                    let entries = try #require(view.cheatSheetEntriesForTesting)
+                    let keys = Set(entries.map(\.keys))
+                    #expect(keys.contains("⌘A"))
+                    #expect(keys.contains("Esc"))
+                    #expect(!keys.contains("1–8"))
+                    #expect(!keys.contains("C"))
+                    #expect(!keys.contains("⌘Z / ⇧⌘Z"))
+                    #expect(!keys.contains("⌘C"))
+                    #expect(!keys.contains("⌘S / ⇧⌘S"))
+                }
+            }
+        }
+    }
+
+    @Test func keyboardResizeSyncsToolbarAnchorPointAndMosaicUsesCrosshairCursor() throws {
+        let size = CGSize(width: 1400, height: 900)
+        let view = SnipOverlayView(snapshot: try makeSnapshot(scale: 1, size: size), topInset: 32)
+        let copyOffset = SnipActionToolbar.copyButtonCenterXOffset(for: .snip)
+
+        // 1. Top-left -> bottom-right selection puts toolbarAnchorPoint at bottom-right (1000, 300).
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 200, y: 600)))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 1000, y: 300)))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 1000, y: 300)))
+        #expect(view.toolbarAnchorPoint == CGPoint(x: 1000, y: 300))
+
+        // Option+Right expands width by 1pt -> bottom-right anchor shifts right by +1pt.
+        view.keyDown(with: try makeKeyEvent(characters: "", modifiers: [.option], keyCode: 124))
+        #expect(view.machine.selectionRect == CGRect(x: 200, y: 300, width: 801, height: 300))
+        #expect(view.toolbarAnchorPoint == CGPoint(x: 1001, y: 300))
+
+        // Shift+Option+Up expands height by 10pt downward (top-left anchored) -> bottom-right anchor drops by 10pt.
+        view.keyDown(with: try makeKeyEvent(characters: "", modifiers: [.option, .shift], keyCode: 126))
+        #expect(view.machine.selectionRect == CGRect(x: 200, y: 290, width: 801, height: 310))
+        #expect(view.toolbarAnchorPoint == CGPoint(x: 1001, y: 290))
+        #expect(abs((view.toolbar.frame.minX + copyOffset) - 1001) <= 1)
+        #expect(view.toolbar.frame.maxY <= 290)
+
+        // 2. Bottom-right -> top-left selection puts toolbarAnchorPoint at top-left (200, 600); Option+Right keeps it anchored there.
+        view.resetSelection()
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 600, y: 300)))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 200, y: 600)))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 200, y: 600)))
+        #expect(view.toolbarAnchorPoint == CGPoint(x: 200, y: 600))
+        view.keyDown(with: try makeKeyEvent(characters: "", modifiers: [.option, .shift], keyCode: 124))
+        #expect(view.machine.selectionRect == CGRect(x: 200, y: 300, width: 410, height: 300))
+        #expect(view.toolbarAnchorPoint == CGPoint(x: 200, y: 600))
+
+        // 3. Mosaic tool uses crosshair cursor both while hovering and while dragging a mosaic rectangle.
+        view.keyDown(with: try makeKeyEvent(characters: "6", modifiers: [], keyCode: 22)) // .mosaic
+        view.mouseMoved(with: try makeMouseEvent(type: .mouseMoved, at: CGPoint(x: 350, y: 450)))
+        #expect(view.currentCursorForTesting === NSCursor.crosshair)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 350, y: 450)))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: CGPoint(x: 420, y: 400)))
+        #expect(view.currentCursorForTesting === NSCursor.crosshair)
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: CGPoint(x: 420, y: 400)))
+    }
+
+    @Test func inlineTextCommitAndDuplicatePreserveSelectionMeasureWidth() throws {
+        let view = SnipOverlayView(snapshot: try makeSnapshot(scale: 1, size: CGSize(width: 800, height: 600)), topInset: 0)
+        let selection = CGRect(x: 100, y: 100, width: 160, height: 180)
+        try selectRect(selection, on: view)
+
+        view.keyDown(with: try makeKeyEvent(characters: "7", modifiers: [], keyCode: 26)) // .text
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 112, y: 240)))
+        #expect(view.isEditingTextForTesting)
+
+        let field = try #require(view.inlineEditorFieldForTesting)
+        let longText = "One two three four five six seven eight nine ten eleven twelve"
+        field.stringValue = longText
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        let liveEditorFrame = try #require(view.inlineEditorFrameForTesting)
+
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "\r", modifiers: [.command], keyCode: 36)))
+        #expect(!view.isEditingTextForTesting)
+        let committed = try #require(view.annotations.items.first)
+        guard case let .text(origin, content) = committed.kind else {
+            Issue.record("Expected committed text annotation")
+            return
+        }
+        #expect(content == longText)
+        let expectedMeasureWidth = max(24, (selection.maxX - origin.x) - 12)
+        #expect(committed.textMaxWidth == expectedMeasureWidth)
+        #expect(expectedMeasureWidth < 160)
+
+        // Committed box wraps at expectedMeasureWidth rather than expanding to the 640pt fallback.
+        let committedBox = committed.boundingBox
+        let default640Box = AnnotationItem.textBoundingBox(
+            origin: origin,
+            content: longText,
+            fontSize: committed.style.size.fontSize,
+            maxWidth: 640
+        )
+        #expect(committedBox.width <= selection.maxX - origin.x)
+        #expect(committedBox.height > default640Box.height)
+        #expect(abs((committedBox.width + 12) - liveEditorFrame.width) <= 2)
+
+        // Re-editing the existing item preserves measureWidth on commit.
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: committedBox.midX, y: committedBox.midY), clickCount: 2))
+        #expect(view.isEditingTextForTesting)
+        let editField = try #require(view.inlineEditorFieldForTesting)
+        editField.stringValue = longText + " updated"
+        view.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: editField))
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "\r", modifiers: [.command], keyCode: 36)))
+        let reedited = try #require(view.annotations.items.first)
+        #expect(reedited.textMaxWidth == expectedMeasureWidth)
+
+        // Cmd+D preserves textMaxWidth on the duplicated text annotation.
+        #expect(view.performKeyEquivalent(with: try makeKeyEvent(characters: "d", modifiers: [.command], keyCode: 2)))
+        #expect(view.annotations.items.count == 2)
+        #expect(view.annotations.items[1].textMaxWidth == expectedMeasureWidth)
+    }
+
+    @Test func overlayControllerDeinitRemovesObserverScrollConfirmsAnnotationsAndCoordinatorNotifiesScrollState() throws {
+        final class TrackingNotificationCenter: NotificationCenter, @unchecked Sendable {
+            var addCount = 0
+            var removeCount = 0
+
+            override func addObserver(
+                forName name: NSNotification.Name?,
+                object obj: Any?,
+                queue: OperationQueue?,
+                using block: @escaping @Sendable (Notification) -> Void
+            ) -> any NSObjectProtocol {
+                addCount += 1
+                return super.addObserver(forName: name, object: obj, queue: queue, using: block)
+            }
+
+            override func removeObserver(_ observer: Any) {
+                removeCount += 1
+                super.removeObserver(observer)
+            }
+        }
+
+        let snapshot = try makeSnapshot(scale: 1, size: CGSize(width: 400, height: 300))
+
+        // 1. Deallocating SnipOverlayController without calling close() removes its screen parameters observer.
+        let trackingCenter = TrackingNotificationCenter()
+        var cancelledByScreenChange = 0
+        do {
+            let controller = SnipOverlayController(
+                snapshots: [snapshot],
+                detector: SmartElementDetector(),
+                notificationCenter: trackingCenter,
+                onFinish: { outcome in
+                    if case .cancelled = outcome { cancelledByScreenChange += 1 }
+                }
+            )
+            controller.installScreenParametersObserver()
+            #expect(trackingCenter.addCount == 1)
+            #expect(trackingCenter.removeCount == 0)
+        }
+        #expect(trackingCenter.removeCount == 1)
+        trackingCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        #expect(cancelledByScreenChange == 0)
+
+        // 2. Scroll capture transition with NO annotations proceeds immediately without prompting.
+        var unannotatedScrollRequests: [ScrollCaptureRequest] = []
+        var unannotatedConfirmCalls = 0
+        let cleanController = SnipOverlayController(
+            snapshots: [snapshot],
+            detector: SmartElementDetector(),
+            onRequestScrollCapture: { unannotatedScrollRequests.append($0) },
+            onFinish: { _ in }
+        )
+        cleanController.confirmScrollDiscardAnnotationsHandler = { _ in
+            unannotatedConfirmCalls += 1
+            return false
+        }
+        let cleanView = SnipOverlayView(snapshot: snapshot, topInset: 0)
+        cleanController.attachViewForTesting(cleanView)
+        try selectRect(CGRect(x: 40, y: 40, width: 200, height: 120), on: cleanView)
+        cleanView.keyDown(with: try makeKeyEvent(characters: "l", modifiers: [], keyCode: 37))
+        #expect(unannotatedConfirmCalls == 0)
+        #expect(unannotatedScrollRequests.count == 1)
+
+        // 3. Scroll capture transition WITH annotations prompts before discarding; declining preserves annotations.
+        var annotatedScrollRequests: [ScrollCaptureRequest] = []
+        var annotatedOutcomes: [SnipOutcome] = []
+        var promptedCounts: [Int] = []
+        let annotatedController = SnipOverlayController(
+            snapshots: [snapshot],
+            detector: SmartElementDetector(),
+            onRequestScrollCapture: { annotatedScrollRequests.append($0) },
+            onFinish: { annotatedOutcomes.append($0) }
+        )
+        let annotatedView = SnipOverlayView(snapshot: snapshot, topInset: 0)
+        annotatedController.attachViewForTesting(annotatedView)
+        try selectRect(CGRect(x: 40, y: 40, width: 200, height: 120), on: annotatedView)
+        annotatedView.annotations.commit(AnnotationItem(
+            kind: .rectangle(CGRect(x: 60, y: 60, width: 80, height: 50)),
+            style: AnnotationStyle(color: .red, size: .medium)
+        ))
+        annotatedView.annotations.commit(AnnotationItem(
+            kind: .counter(center: CGPoint(x: 100, y: 100), number: 1),
+            style: AnnotationStyle(color: .blue, size: .medium)
+        ))
+
+        annotatedController.confirmScrollDiscardAnnotationsHandler = { count in
+            promptedCounts.append(count)
+            return false
+        }
+        annotatedView.keyDown(with: try makeKeyEvent(characters: "l", modifiers: [], keyCode: 37))
+        #expect(promptedCounts == [2])
+        #expect(annotatedScrollRequests.isEmpty)
+        #expect(annotatedOutcomes.isEmpty)
+        #expect(annotatedView.annotations.items.count == 2)
+
+        // Confirming transitions cleanly to Scroll Capture.
+        annotatedController.confirmScrollDiscardAnnotationsHandler = { count in
+            promptedCounts.append(count)
+            return true
+        }
+        annotatedView.keyDown(with: try makeKeyEvent(characters: "l", modifiers: [], keyCode: 37))
+        #expect(promptedCounts == [2, 2])
+        #expect(annotatedScrollRequests.count == 1)
+        #expect(annotatedScrollRequests[0].localRect == CGRect(x: 40, y: 40, width: 200, height: 120))
+
+        // 4. SnipCoordinator reports Scroll Capture lifecycle transitions via onScrollCaptureStateChanged.
+        let coordinator = SnipCoordinator()
+        var scrollStates: [Bool] = []
+        coordinator.onScrollCaptureStateChanged = { scrollStates.append($0) }
+        var capturedFinish: (@MainActor (SnipOutcome) -> Void)?
+        coordinator.scrollCaptureStarterForTesting = { _, finish in
+            capturedFinish = finish
+        }
+        let scrollRequest = try #require(annotatedScrollRequests.first)
+        var finishedOutcomes = 0
+        coordinator.beginScrollCaptureForTesting(scrollRequest) { _ in
+            finishedOutcomes += 1
+        }
+        #expect(scrollStates == [true])
+        #expect(coordinator.isSessionActive)
+
+        coordinator.cancelActiveSnip()
+        #expect(scrollStates == [true, false])
+        #expect(!coordinator.isSessionActive)
+        #expect(finishedOutcomes == 1)
+
+        // Normal completion also notifies false exactly once.
+        coordinator.beginScrollCaptureForTesting(scrollRequest) { _ in
+            finishedOutcomes += 1
+        }
+        #expect(scrollStates == [true, false, true])
+        capturedFinish?(.cancelled)
+        #expect(scrollStates == [true, false, true, false])
+        #expect(finishedOutcomes == 2)
     }
 }

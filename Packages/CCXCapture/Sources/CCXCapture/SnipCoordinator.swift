@@ -16,6 +16,11 @@ public final class SnipCoordinator {
     private var completion: (@MainActor (SnipOutcome) -> Void)?
     private var lastAnnotationStyle = AnnotationStyle()
     private var lastSelectionByDisplay: [CGDirectDisplayID: CGRect] = [:]
+    private var isScrollCaptureActive = false
+
+    /// Invoked whenever Scroll Capture starts (`true`) or ends/cancels (`false`).
+    public var onScrollCaptureStateChanged: ((Bool) -> Void)?
+    internal var scrollCaptureStarterForTesting: ((ScrollCaptureRequest, @escaping @MainActor (SnipOutcome) -> Void) -> Void)?
 
     /// Whether a snip session is currently capturing or showing its overlay.
     public private(set) var isSessionActive = false
@@ -193,9 +198,32 @@ public final class SnipCoordinator {
         controller.show()
     }
 
+    internal func beginScrollCaptureForTesting(
+        _ request: ScrollCaptureRequest,
+        completion: @escaping @MainActor (SnipOutcome) -> Void
+    ) {
+        guard !isSessionActive else { return }
+        isSessionActive = true
+        self.completion = completion
+        beginScrollCapture(request)
+    }
+
+    private func setScrollCaptureActive(_ active: Bool) {
+        guard isScrollCaptureActive != active else { return }
+        isScrollCaptureActive = active
+        onScrollCaptureStateChanged?(active)
+    }
+
     private func beginScrollCapture(_ request: ScrollCaptureRequest) {
         guard isSessionActive else { return }
         overlay = nil
+        setScrollCaptureActive(true)
+        if let starter = scrollCaptureStarterForTesting {
+            starter(request) { [weak self] outcome in
+                self?.finish(outcome)
+            }
+            return
+        }
         let controller = ScrollCaptureController(request: request) { [weak self] outcome in
             self?.finish(outcome)
         }
@@ -212,6 +240,7 @@ public final class SnipCoordinator {
         overlay = nil
         scrollController?.cancel()
         scrollController = nil
+        setScrollCaptureActive(false)
         let completion = self.completion
         self.completion = nil
         completion?(outcome)
