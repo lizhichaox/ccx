@@ -197,8 +197,8 @@ final class SnipHistoryDiskStore: Sendable {
                         return
                     }
 
-                    let imageBytes = ClipboardStore.estimatedMemoryBytes(pixelWidth: resolvedWidth, pixelHeight: resolvedHeight)
-                    let (nextTotalBytes, overflow) = totalMemoryBytes.addingReportingOverflow(imageBytes)
+                    let residentBytes = ClipboardStore.estimatedDiskBackedMemoryBytes(thumbnail: resolvedThumbnail)
+                    let (nextTotalBytes, overflow) = totalMemoryBytes.addingReportingOverflow(residentBytes)
                     if !entries.isEmpty, maxTotalMemoryBytes > 0, (overflow || nextTotalBytes > maxTotalMemoryBytes) {
                         needsCleanup = true
                         reachedBudget = true

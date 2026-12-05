@@ -14,6 +14,7 @@ final class ActivityArbiterTests: XCTestCase {
             XCTAssertTrue(kind.blocksSilentInstall)
         }
         XCTAssertTrue(ActivityKind.recordingSession.blocksTermination)
+        XCTAssertTrue(ActivityKind.scrollCapture.blocksTermination)
         XCTAssertTrue(ActivityKind.savePanel.blocksTermination)
         XCTAssertTrue(ActivityKind.backgroundExport.blocksTermination)
         XCTAssertFalse(ActivityKind.snipSession.blocksTermination)
@@ -27,6 +28,13 @@ final class ActivityArbiterTests: XCTestCase {
         XCTAssertTrue(arbiter.canTerminateNow)
         XCTAssertFalse(arbiter.canInstallSilentlyNow)
         snipToken.end()
+        XCTAssertTrue(arbiter.canTerminateNow)
+        XCTAssertTrue(arbiter.canInstallSilentlyNow)
+
+        let scrollToken = arbiter.begin(.scrollCapture)
+        XCTAssertFalse(arbiter.canTerminateNow)
+        XCTAssertFalse(arbiter.canInstallSilentlyNow)
+        scrollToken.end()
         XCTAssertTrue(arbiter.canTerminateNow)
         XCTAssertTrue(arbiter.canInstallSilentlyNow)
 

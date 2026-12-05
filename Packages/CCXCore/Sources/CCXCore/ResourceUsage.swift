@@ -110,8 +110,8 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
                 title: CCXL10n.text("Memory & Pins", zh: "内存与贴图"),
                 badge: memoryBadge,
                 detail: CCXL10n.text(
-                    "History caps at 20 snips (160 MB); pins free on close.",
-                    zh: "历史上限 20 张 / 160 MB；关闭贴图或清空即释放。"
+                    "20 lazy snips; up to 5 closed pins kept to reopen.",
+                    zh: "20 张历史按需加载；保留最近 5 枚关闭贴图可恢复。"
                 )
             ),
             ResourceUsageGuideItem(

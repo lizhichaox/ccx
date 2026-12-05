@@ -4,6 +4,7 @@ import os
 /// Categorizes in-flight user workflows or UI states that gate quit and silent-update eligibility.
 public enum ActivityKind: Hashable, Sendable, CaseIterable {
     case recordingSession
+    case scrollCapture
     case savePanel
     case backgroundExport
     case snipSession
@@ -16,7 +17,7 @@ public enum ActivityKind: Hashable, Sendable, CaseIterable {
     /// Whether an active item of this kind blocks process termination for silent updates.
     public var blocksTermination: Bool {
         switch self {
-        case .recordingSession, .savePanel, .backgroundExport:
+        case .recordingSession, .scrollCapture, .savePanel, .backgroundExport:
             true
         case .snipSession, .ocrTask, .pin, .menuBarPopover, .settingsWindow, .onboardingWindow:
             false

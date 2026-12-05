@@ -1315,6 +1315,219 @@ final class ClipboardStoreTests: XCTestCase {
         let reloaded = ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: defaults)
         XCTAssertTrue(reloaded.concealFromClipboardManagers)
     }
+
+    func testDiskBacked5KHistoryRetainsAll20EntriesUnder160MBBudget() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-5k-lazy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build one real 5K (5120x2880) solid PNG rapidly via CGContext (~59 MB uncompressed RGBA each).
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 5120,
+            height: 2880,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.15, green: 0.35, blue: 0.75, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 5120, height: 2880))
+        let image5K = try XCTUnwrap(ctx.makeImage())
+        let png5K = try XCTUnwrap(ClipboardStore.encodePNG(image5K, scale: 2))
+        let fingerprint5K = ImageFingerprint(image: image5K)
+
+        var records: [SnipHistoryManifestRecord] = []
+        let baseDate = Date()
+        for idx in 0..<20 {
+            let id = UUID()
+            let pngURL = dir.appendingPathComponent("\(id.uuidString).png")
+            try png5K.write(to: pngURL)
+            _ = Darwin.chmod(pngURL.path, 0o600)
+            records.append(SnipHistoryManifestRecord(
+                id: id,
+                timestamp: baseDate.addingTimeInterval(TimeInterval(-idx)),
+                scale: 2,
+                screenRect: CGRect(x: 0, y: 0, width: 2560, height: 1440),
+                pixelWidth: 5120,
+                pixelHeight: 2880,
+                fingerprint: fingerprint5K
+            ))
+        }
+        let indexURL = dir.appendingPathComponent("index.json")
+        try JSONEncoder().encode(records).write(to: indexURL)
+        _ = Darwin.chmod(indexURL.path, 0o600)
+
+        let store = ClipboardStore(
+            maxHistoryCount: 20,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            maxHistoryMemoryBytes: ClipboardStore.defaultMaxHistoryMemoryBytes
+        )
+        try await waitUntil(timeoutSeconds: 5) { store.history.count == 20 }
+        store.flushPendingPersistence()
+
+        XCTAssertEqual(store.history.count, 20)
+        XCTAssertEqual(store.history.map(\.id), records.map(\.id))
+        for entry in store.history {
+            XCTAssertFalse(entry.hasInMemoryFullImageForTesting)
+            XCTAssertEqual(entry.pixelWidth, 5120)
+            XCTAssertEqual(entry.pixelHeight, 2880)
+            XCTAssertEqual(
+                entry.estimatedMemoryBytes,
+                ClipboardStore.estimatedMemoryBytes(for: entry.thumbnail) + 9_216
+            )
+            XCTAssertLessThan(entry.estimatedMemoryBytes, 200_000)
+        }
+
+        // Recording another snip trims by maxHistoryCount (20), not truncating 5K lazy entries down to 2.
+        let smallImg = makeTestImage(width: 16, height: 16) { _, _ in (200, 100, 50, 255) }
+        _ = store.recordSnip(image: smallImg, scale: 2, screenRect: CGRect(x: 0, y: 0, width: 8, height: 8))
+        XCTAssertEqual(store.history.count, 20)
+    }
+
+    func testCopyHistoryEntryWritesRawDiskPNGDirectlyAndFallsBackWhenInMemory() async throws {
+        @MainActor
+        final class LazyCapturePasteboard: ClipboardPasteboard {
+            var changeCount: Int = 10
+            var lastLazyPNG: Data?
+            var lastConcealed: Bool?
+            var tiffProviderInvoked = false
+            var writeDataCalls = 0
+            private var storedPNG: Data?
+
+            func clearContents() { storedPNG = nil; changeCount += 1 }
+            func writeData(_ items: [(NSPasteboard.PasteboardType, Data)]) {
+                writeDataCalls += 1
+                storedPNG = items.first(where: { $0.0 == .png })?.1
+                changeCount += 1
+            }
+            func writeLazyImage(png: Data, tiffProvider: @escaping @Sendable () -> Data?) {
+                writeLazyImage(png: png, concealed: false, tiffProvider: tiffProvider)
+            }
+            func writeLazyImage(png: Data, concealed: Bool, tiffProvider: @escaping @Sendable () -> Data?) {
+                lastLazyPNG = png
+                lastConcealed = concealed
+                storedPNG = png
+                changeCount += 1
+                // Intentionally do NOT invoke tiffProvider so we assert lazy, zero-decode MainActor behavior.
+                _ = tiffProvider
+            }
+            func writeString(_ string: String) { changeCount += 1 }
+            func hasImageData() -> Bool { storedPNG != nil }
+            func data(forType type: NSPasteboard.PasteboardType) -> Data? { type == .png ? storedPNG : nil }
+            func string() -> String? { nil }
+            func readImageFileURLs() -> [URL] { [] }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-copy-entry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pb = LazyCapturePasteboard()
+        let store = ClipboardStore(maxHistoryCount: 5, pasteboard: pb, historyDirectoryURL: dir)
+        let img = makeTestImage(width: 24, height: 16) { x, _ in
+            x < 12 ? (220, 40, 40, 255) : (40, 140, 220, 255)
+        }
+        let recorded = try XCTUnwrap(store.recordSnip(image: img, scale: 2, screenRect: CGRect(x: 0, y: 0, width: 12, height: 8)))
+        store.flushPendingPersistence()
+        try await waitUntil { store.history.first?.hasInMemoryFullImageForTesting == false }
+
+        let diskEntry = try XCTUnwrap(store.history.first)
+        XCTAssertEqual(diskEntry.id, recorded.id)
+        let diskPNGURL = dir.appendingPathComponent("\(diskEntry.id.uuidString).png")
+        let onDiskBytes = try Data(contentsOf: diskPNGURL)
+
+        store.concealFromClipboardManagers = true
+        store.copyHistoryEntry(diskEntry)
+
+        XCTAssertEqual(pb.lastLazyPNG, onDiskBytes)
+        XCTAssertEqual(pb.lastConcealed, true)
+        XCTAssertFalse(pb.tiffProviderInvoked)
+        XCTAssertEqual(pb.writeDataCalls, 0)
+        XCTAssertEqual(store.cachedClipboardIdentityIfKnown(), diskEntry.pinIdentity)
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+
+        // Fallback path when no backing file exists (in-memory only store).
+        let memPB = LazyCapturePasteboard()
+        let memStore = ClipboardStore(maxHistoryCount: 5, pasteboard: memPB, historyDirectoryURL: nil)
+        let memEntry = try XCTUnwrap(memStore.recordSnip(image: img, scale: 2, screenRect: .zero))
+        XCTAssertTrue(memEntry.hasInMemoryFullImageForTesting)
+
+        memStore.copyHistoryEntry(memEntry)
+        XCTAssertNotNil(memPB.lastLazyPNG)
+        XCTAssertEqual(memStore.cachedClipboardIdentityIfKnown(), memEntry.pinIdentity)
+        XCTAssertTrue(memStore.ownsCurrentPasteboardContent)
+    }
+
+    func testClearHistoryAndOwnedClipboardPreservesExternalPasteboardContent() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-owned-pb-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pb = InMemoryClipboardPasteboard()
+        pb.writeString("pre-existing-user-clipboard")
+
+        let store = ClipboardStore(maxHistoryCount: 5, pasteboard: pb, historyDirectoryURL: dir)
+        let img = makeTestImage(width: 8, height: 8) { _, _ in (90, 180, 60, 255) }
+
+        // 1. Pre-existing external pasteboard content must NOT be cleared when clearing history.
+        _ = store.recordSnip(image: img, scale: 2, screenRect: .zero)
+        XCTAssertFalse(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertEqual(pb.string(), "pre-existing-user-clipboard")
+
+        // 2. CCX-owned copyImage -> cleared by clearHistoryAndOwnedClipboard().
+        _ = store.recordSnip(image: img, scale: 2, screenRect: .zero)
+        store.copyImage(img, scale: 2)
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertFalse(store.hasPasteboardContent)
+        XCTAssertFalse(store.ownsCurrentPasteboardContent)
+
+        // 3. CCX-owned recordAndCopyImage -> overwritten externally -> external content preserved.
+        _ = store.recordAndCopyImage(img, scale: 2, screenRect: .zero)
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+        pb.writeString("copied-from-safari")
+        XCTAssertFalse(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertEqual(pb.string(), "copied-from-safari")
+
+        // 4. CCX-owned copyText -> cleared by clearHistoryAndOwnedClipboard().
+        store.copyText("ocr-output")
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertNil(pb.string())
+
+        // 5. CCX-owned copyFileURL -> cleared by clearHistoryAndOwnedClipboard().
+        store.copyFileURL(URL(fileURLWithPath: "/tmp/clip.mp4"))
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertFalse(store.hasPasteboardContent)
+
+        // 6. CCX-owned copyHistoryEntry -> cleared by clearHistoryAndOwnedClipboard().
+        let entry = try XCTUnwrap(store.recordSnip(image: img, scale: 2, screenRect: .zero))
+        store.flushPendingPersistence()
+        try await waitUntil { store.history.first?.hasInMemoryFullImageForTesting == false }
+        store.copyHistoryEntry(try XCTUnwrap(store.history.first))
+        XCTAssertEqual(store.history.first?.id, entry.id)
+        XCTAssertTrue(store.ownsCurrentPasteboardContent)
+        store.clearHistoryAndOwnedClipboard()
+        XCTAssertTrue(store.history.isEmpty)
+        XCTAssertFalse(store.hasPasteboardContent)
+
+        // 7. Explicit clearHistoryAndClipboard() and clearClipboard() still clear unconditionally.
+        pb.writeString("external-item")
+        store.clearHistoryAndClipboard()
+        XCTAssertNil(pb.string())
+        pb.writeString("external-item-2")
+        store.clearClipboard()
+        XCTAssertNil(pb.string())
+    }
 }
 
 final class TextRecognizerTests: XCTestCase {
@@ -1416,5 +1629,85 @@ final class TextRecognizerTests: XCTestCase {
             RecognizedTextBlock(text: "Overflow", boundingBox: CGRect(x: 0.1, y: .greatestFiniteMagnitude, width: 0.1, height: .greatestFiniteMagnitude)),
         ]
         XCTAssertEqual(TextRecognizer.assembleLayout(from: cyclicEdgeBlocks), "C\tB\tA")
+    }
+
+    func testAssembleLayoutJoinsCJKSymbolsAndPunctuationWithoutStraySpaces() {
+        let blocks: [RecognizedTextBlock] = [
+            RecognizedTextBlock(text: "《", boundingBox: CGRect(x: 0.10, y: 0.50, width: 0.04, height: 0.04)),
+            RecognizedTextBlock(text: "截屏指南", boundingBox: CGRect(x: 0.142, y: 0.50, width: 0.16, height: 0.04)),
+            RecognizedTextBlock(text: "》", boundingBox: CGRect(x: 0.304, y: 0.50, width: 0.04, height: 0.04)),
+            RecognizedTextBlock(text: "「", boundingBox: CGRect(x: 0.346, y: 0.50, width: 0.04, height: 0.04)),
+            RecognizedTextBlock(text: "示例", boundingBox: CGRect(x: 0.388, y: 0.50, width: 0.08, height: 0.04)),
+            RecognizedTextBlock(text: "」", boundingBox: CGRect(x: 0.470, y: 0.50, width: 0.04, height: 0.04)),
+            RecognizedTextBlock(text: "、", boundingBox: CGRect(x: 0.512, y: 0.50, width: 0.04, height: 0.04)),
+            RecognizedTextBlock(text: "测试", boundingBox: CGRect(x: 0.554, y: 0.50, width: 0.08, height: 0.04)),
+            RecognizedTextBlock(text: "。", boundingBox: CGRect(x: 0.636, y: 0.50, width: 0.04, height: 0.04)),
+        ]
+        XCTAssertEqual(TextRecognizer.assembleLayout(from: blocks), "《截屏指南》「示例」、测试。")
+    }
+
+    func testResolveResultPrioritizesProminentQRCardOverShortCaptionAndPreservesDocumentText() {
+        let qrURL = "https://example.com/pay"
+        let prominentQR = RecognizedBarcode(payload: qrURL, boundingBox: CGRect(x: 0.25, y: 0.25, width: 0.4, height: 0.4)) // area = 0.16
+        let boundaryQR = RecognizedBarcode(payload: qrURL, boundingBox: CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.4)) // area = 0.12
+        let smallCornerQR = RecognizedBarcode(payload: qrURL, boundingBox: CGRect(x: 0.8, y: 0.05, width: 0.2, height: 0.2)) // area = 0.04
+
+        // 1. No text + any barcode (even small) -> .qrCode
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: "", barcodes: [smallCornerQR]),
+            TextRecognitionResult(text: qrURL, kind: .qrCode)
+        )
+
+        // 2. No text + no barcodes -> empty .text
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: "", barcodes: []),
+            TextRecognitionResult(text: "", kind: .text)
+        )
+
+        // 3. Prominent QR card with short caption -> prioritizes .qrCode
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: "WeChat Pay\n\nScan to pay\nCCX Store", barcodes: [prominentQR]),
+            TextRecognitionResult(text: qrURL, kind: .qrCode)
+        )
+
+        // 4. Exact thresholds: area == 0.12, 60 characters, 3 lines -> prioritizes .qrCode
+        let exact60Chars = String(repeating: "a", count: 19) + "\n" + String(repeating: "b", count: 19) + "\n" + String(repeating: "c", count: 20)
+        XCTAssertEqual(exact60Chars.count, 60)
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: exact60Chars, barcodes: [boundaryQR]),
+            TextRecognitionResult(text: qrURL, kind: .qrCode)
+        )
+
+        // 5. Small corner QR with short text (area < 0.12) -> preserves .text
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: "Scan to pay", barcodes: [smallCornerQR]),
+            TextRecognitionResult(text: "Scan to pay", kind: .text)
+        )
+
+        // 6. Prominent QR with > 60 characters -> preserves .text
+        let chars61 = String(repeating: "x", count: 61)
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: chars61, barcodes: [prominentQR]),
+            TextRecognitionResult(text: chars61, kind: .text)
+        )
+
+        // 7. Prominent QR with > 3 lines -> preserves .text
+        let fourLines = "Line 1\nLine 2\nLine 3\nLine 4"
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: fourLines, barcodes: [prominentQR]),
+            TextRecognitionResult(text: fourLines, kind: .text)
+        )
+
+        // 8. Deduplicates duplicate barcode payloads and ignores empty/invalid ones.
+        let dupes = [
+            RecognizedBarcode(payload: "   ", boundingBox: CGRect(x: 0, y: 0, width: 0.9, height: 0.9)),
+            RecognizedBarcode(payload: " https://a.example ", boundingBox: CGRect(x: 0.1, y: 0.1, width: 0.4, height: 0.4)),
+            RecognizedBarcode(payload: "https://a.example", boundingBox: .null),
+            RecognizedBarcode(payload: "https://b.example", boundingBox: CGRect(x: 0.6, y: 0.1, width: 0.2, height: 0.2)),
+        ]
+        XCTAssertEqual(
+            TextRecognizer.resolveResult(assembledText: "Pay here", barcodes: dupes),
+            TextRecognitionResult(text: "https://a.example\nhttps://b.example", kind: .qrCode)
+        )
     }
 }

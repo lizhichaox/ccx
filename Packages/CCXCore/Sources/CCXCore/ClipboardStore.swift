@@ -49,7 +49,7 @@ public enum SnipHistoryRetention: String, CaseIterable, Codable, Sendable {
     }
 }
 
-private final class LazyHistoryImageStorage: @unchecked Sendable {
+private final class LazyHistoryImageStorage: Sendable {
     let inMemoryImage: CGImage?
     let backingFileURL: URL?
     let fallbackThumbnail: CGImage
@@ -106,8 +106,17 @@ public struct SnipHistoryEntry: Identifiable, Sendable {
         hasInMemoryFullImage
     }
 
+    /// Private disk backing URL when this entry has been compacted onto disk.
+    internal var backingFileURL: URL? {
+        imageStorage.backingFileURL
+    }
+
     var estimatedMemoryBytes: Int {
-        ClipboardStore.estimatedMemoryBytes(pixelWidth: pixelWidth, pixelHeight: pixelHeight)
+        if let inMemory = imageStorage.inMemoryImage {
+            return ClipboardStore.estimatedMemoryBytes(for: inMemory)
+        }
+        // Disk-backed entry: only thumbnail (~160px) + fingerprint (~9 KB) stay resident.
+        return ClipboardStore.estimatedDiskBackedMemoryBytes(thumbnail: thumbnail)
     }
 
     public var pinIdentity: PinContentIdentity {
@@ -555,6 +564,9 @@ public final class ClipboardStore {
     nonisolated static let maxDecodeFileBytes = 100 * 1024 * 1024 // 100 MB
     nonisolated static let maxDecodeDimension = 32_768
     nonisolated static let maxDecodePixels = 100_000_000 // 100 MP
+    /// Resident overhead (~9 KB) charged for fingerprint and metadata on disk-backed history entries.
+    nonisolated static let diskBackedEntryOverheadBytes = 9_216
+    private nonisolated static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
 
     private static let retentionDefaultsKey = "CCXSnipHistoryRetention"
     private static let concealDefaultsKey = "CCXConcealClipboardFromManagers"
@@ -594,6 +606,7 @@ public final class ClipboardStore {
     private var clearGeneration: UInt64 = 0
     private var cachedBadge: (changeCount: Int, badge: ClipboardPinBadge)?
     private var latestSnipPasteboardChangeCount: Int?
+    private var lastOwnedPasteboardChangeCount: Int?
     private var cachedCopiedImageIdentity: (changeCount: Int, identity: PinContentIdentity)?
 
     public static func defaultHistoryDirectoryURL() -> URL {
@@ -672,6 +685,13 @@ public final class ClipboardStore {
         return pasteboard.changeCount != latestSnipPasteboardChangeCount
     }
 
+    /// Whether the current pasteboard contents were written by CCX and have not been
+    /// overwritten by another application.
+    public var ownsCurrentPasteboardContent: Bool {
+        guard let lastOwnedPasteboardChangeCount else { return false }
+        return pasteboard.changeCount == lastOwnedPasteboardChangeCount
+    }
+
     @discardableResult
     public func recordSnip(image: CGImage, scale: CGFloat, screenRect: CGRect) -> SnipHistoryEntry? {
         recordSnipInternal(image: image, scale: scale, screenRect: screenRect, preEncodedPNG: nil)
@@ -689,8 +709,10 @@ public final class ClipboardStore {
             pasteboard.writeLazyImage(png: png, concealed: concealFromClipboardManagers) {
                 Self.convertImageDataToTIFF(png, scale: scale)
             }
+            let changeCount = pasteboard.changeCount
+            lastOwnedPasteboardChangeCount = changeCount
             cachedCopiedImageIdentity = (
-                pasteboard.changeCount,
+                changeCount,
                 .image(fingerprint, historyEntryID: entry?.id)
             )
         } else {
@@ -842,6 +864,12 @@ public final class ClipboardStore {
         return max(0, max(rgbaBytes, rowBytes))
     }
 
+    nonisolated static func estimatedDiskBackedMemoryBytes(thumbnail: CGImage) -> Int {
+        let thumbBytes = estimatedMemoryBytes(for: thumbnail)
+        let (total, overflow) = thumbBytes.addingReportingOverflow(diskBackedEntryOverheadBytes)
+        return overflow ? Int.max / 4 : total
+    }
+
     private func currentManifest() -> [SnipHistoryManifestRecord] {
         history.map { entry in
             SnipHistoryManifestRecord(
@@ -886,6 +914,7 @@ public final class ClipboardStore {
     public func clearClipboard() {
         cachedBadge = nil
         cachedCopiedImageIdentity = nil
+        lastOwnedPasteboardChangeCount = nil
         pasteboard.clearContents()
     }
 
@@ -893,6 +922,40 @@ public final class ClipboardStore {
     public func clearHistoryAndClipboard() {
         clearHistory()
         clearClipboard()
+    }
+
+    /// Clears recent snip history and clears the system pasteboard only if its current contents
+    /// were written by CCX (`pasteboard.changeCount == lastOwnedPasteboardChangeCount`).
+    public func clearHistoryAndOwnedClipboard() {
+        clearHistory()
+        if ownsCurrentPasteboardContent {
+            clearClipboard()
+        }
+    }
+
+    /// Copies a history entry directly from its persisted PNG bytes without decoding or
+    /// re-encoding on the main actor when a valid backing file exists; falls back to `copyImage`.
+    public func copyHistoryEntry(_ entry: SnipHistoryEntry) {
+        let currentEntry = history.first(where: { $0.id == entry.id }) ?? entry
+        if let backingFileURL = currentEntry.backingFileURL ?? entry.backingFileURL,
+           let png = SnipHistoryDiskStore.readPrivateRegularFile(at: backingFileURL, maxBytes: Self.maxDecodeFileBytes),
+           png.count >= Self.pngSignature.count,
+           png.starts(with: Self.pngSignature)
+        {
+            let scale = currentEntry.scale
+            cachedBadge = nil
+            pasteboard.writeLazyImage(png: png, concealed: concealFromClipboardManagers) {
+                Self.convertImageDataToTIFF(png, scale: scale)
+            }
+            let changeCount = pasteboard.changeCount
+            lastOwnedPasteboardChangeCount = changeCount
+            cachedCopiedImageIdentity = (
+                changeCount,
+                .image(currentEntry.fingerprint, historyEntryID: currentEntry.id)
+            )
+            return
+        }
+        copyImage(currentEntry.image, scale: currentEntry.scale, historyEntryID: currentEntry.id)
     }
 
     /// Writes PNG immediately and registers a lazy LZW-compressed TIFF provider (only
@@ -919,8 +982,10 @@ public final class ClipboardStore {
             // Do not wipe the user's existing clipboard if image encoding fails.
             return
         }
+        let changeCount = pasteboard.changeCount
+        lastOwnedPasteboardChangeCount = changeCount
         cachedCopiedImageIdentity = (
-            pasteboard.changeCount,
+            changeCount,
             .image(fingerprint, historyEntryID: historyEntryID)
         )
     }
@@ -929,12 +994,14 @@ public final class ClipboardStore {
         cachedBadge = nil
         cachedCopiedImageIdentity = nil
         pasteboard.writeString(text, concealed: concealFromClipboardManagers)
+        lastOwnedPasteboardChangeCount = pasteboard.changeCount
     }
 
     public func copyFileURL(_ url: URL) {
         cachedBadge = nil
         cachedCopiedImageIdentity = nil
         pasteboard.writeFileURLs([url], concealed: concealFromClipboardManagers)
+        lastOwnedPasteboardChangeCount = pasteboard.changeCount
     }
 
     /// Zero-decode clipboard identity lookup when the current pasteboard item is text, HEX color,

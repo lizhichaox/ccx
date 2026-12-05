@@ -691,15 +691,22 @@ final class AppUpdaterTests: XCTestCase {
             XCTFail("Expected state to remain .available when blocked")
         }
 
-        // Allow termination -> full download + real SHA-256 verify + mock extract/signature/install + terminate
+        // Allow termination -> full download + real SHA-256 verify + mock extract/signature + terminate request
+        // (install helper must NOT spawn prematurely before quit hook runs).
         canTerminateBox.value = true
         manager.installAvailableUpdate()
         await manager.waitForActiveTask()
 
         XCTAssertTrue(verifiedBox.value)
+        XCTAssertFalse(installedBox.value)
+        XCTAssertNil(relaunchBox.value)
+        XCTAssertEqual(terminatedCountBox.value, 1)
+
+        // AppDelegate's applicationWillTerminate applies the pending interactive install even with auto-check OFF.
+        XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
         XCTAssertTrue(installedBox.value)
         XCTAssertEqual(relaunchBox.value, true)
-        XCTAssertEqual(terminatedCountBox.value, 1)
+        XCTAssertFalse(manager.applyPreparedUpdateOnQuitIfReady())
     }
 
     func testVerifyDownloadedAppMetadataAndUnsignedFailClosed() throws {
@@ -1110,19 +1117,26 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertEqual(verifyCount.value, 1)
         XCTAssertEqual(relaunchFlags.value, [])
 
-        // Transition to idle -> schedules debounce, re-verifies signature, installs with relaunch: true
+        // Transition to idle -> schedules debounce, re-verifies signature, requests termination
+        // without prematurely spawning the detached swap helper.
         canInstallSilently.value = true
         manager.notifyActivityStateChanged()
         await manager.waitForIdleInstallTask()
 
         XCTAssertEqual(verifyCount.value, 2)
-        XCTAssertEqual(relaunchFlags.value, [true])
+        XCTAssertEqual(relaunchFlags.value, [])
         XCTAssertEqual(terminateCount.value, 1)
         if case .installing = manager.state {
             // expected
         } else {
             XCTFail("Expected .installing after silent idle install, got \(manager.state)")
         }
+
+        // Quit hook performs final verification and spawns the swap helper with relaunch: true.
+        XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
+        XCTAssertEqual(verifyCount.value, 3)
+        XCTAssertEqual(relaunchFlags.value, [true])
+        XCTAssertFalse(manager.applyPreparedUpdateOnQuitIfReady())
     }
 
     @MainActor
@@ -1263,15 +1277,20 @@ final class AppUpdaterTests: XCTestCase {
         let downloadsAfterPrepare = transport.downloadCount
         XCTAssertEqual(verifyCount.value, 1)
 
-        // Manual click "Restart" from .readyToInstall -> zero extra network fetches/downloads
+        // Manual click "Restart" from .readyToInstall -> zero extra network fetches/downloads;
+        // defers swap helper spawn until applicationWillTerminate calls applyPreparedUpdateOnQuitIfReady.
         manager.installAvailableUpdate()
         await manager.waitForActiveTask()
 
         XCTAssertEqual(transport.fetchCount, fetchesAfterPrepare)
         XCTAssertEqual(transport.downloadCount, downloadsAfterPrepare)
         XCTAssertEqual(verifyCount.value, 2)
-        XCTAssertEqual(relaunchFlags.value, [true])
+        XCTAssertEqual(relaunchFlags.value, [])
         XCTAssertEqual(terminateCount.value, 1)
+
+        XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
+        XCTAssertEqual(verifyCount.value, 3)
+        XCTAssertEqual(relaunchFlags.value, [true])
     }
 
     @MainActor
@@ -1315,11 +1334,15 @@ final class AppUpdaterTests: XCTestCase {
         manager.installAvailableUpdate()
         await manager.waitForActiveTask()
 
-        // Re-verify failed -> cleaned up prepared payload -> fell back to fresh download + verify + install
+        // Re-verify failed -> cleaned up prepared payload -> fell back to fresh download + verify + terminate request
         XCTAssertEqual(transport.downloadCount, 2)
         XCTAssertEqual(verifyCount.value, 3)
-        XCTAssertEqual(relaunchFlags.value, [true])
+        XCTAssertEqual(relaunchFlags.value, [])
         XCTAssertEqual(terminateCount.value, 1)
+
+        XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
+        XCTAssertEqual(verifyCount.value, 4)
+        XCTAssertEqual(relaunchFlags.value, [true])
     }
 
     @MainActor
@@ -2176,5 +2199,245 @@ final class AppUpdaterTests: XCTestCase {
         } else {
             XCTFail("Expected .readyToInstall after recovering missing staged bundle, got \(manager.state)")
         }
+    }
+
+    private static func waitForSignal(_ semaphore: DispatchSemaphore, timeoutSeconds: TimeInterval = 5) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = semaphore.wait(timeout: .now() + timeoutSeconds)
+                continuation.resume(returning: result == .success)
+            }
+        }
+    }
+
+    // MARK: 12. Deferred Quit-Install, Termination-Cancel Recovery & Cancel-Download Race Tests
+
+    @MainActor
+    func testTerminationCancelledRestoresReadyToInstallWithoutDiscardingPreparedUpdate() async throws {
+        let (fakeInstalledApp, transport) = try makePreDownloadFixtures()
+        let stagingDirBox = AtomicBox<URL?>(nil)
+        let installCount = AtomicBox<Int>(0)
+        let relaunchFlags = AtomicBox<[Bool]>([])
+        let terminateCount = AtomicBox<Int>(0)
+        let canInstallSilently = AtomicBox<Bool>(false)
+
+        let manager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            transport: transport,
+            idleInstallDebounceInterval: 0.02,
+            extractHandler: { _, destinationDir in
+                stagingDirBox.value = destinationDir.deletingLastPathComponent()
+                let extracted = destinationDir.appendingPathComponent("CCX.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+                return extracted
+            },
+            verifyHandler: { _, _, _, _ in },
+            installHandler: { _, _, _, relaunch in
+                installCount.value += 1
+                relaunchFlags.value.append(relaunch)
+            },
+            canTerminateNow: { true },
+            canInstallSilentlyNow: { canInstallSilently.value },
+            terminateHandler: { terminateCount.value += 1 }
+        )
+
+        manager.checkForUpdatesInBackgroundIfDue(now: Date())
+        await manager.waitForActiveTask()
+        let stagingDir = try XCTUnwrap(stagingDirBox.value)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagingDir.path))
+        XCTAssertEqual(transport.downloadCount, 1)
+
+        // Trigger silent idle install -> requests termination without spawning swap helper.
+        canInstallSilently.value = true
+        manager.notifyActivityStateChanged()
+        await manager.waitForIdleInstallTask()
+        XCTAssertEqual(terminateCount.value, 1)
+        XCTAssertEqual(installCount.value, 0)
+        if case .installing = manager.state {
+            // expected
+        } else {
+            XCTFail("Expected .installing, got \(manager.state)")
+        }
+
+        // NSApplication cancels termination -> restores .readyToInstall and keeps preparedUpdate intact.
+        manager.notifyTerminationCancelled()
+        XCTAssertFalse(manager.isBusy)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagingDir.path))
+        if case .readyToInstall(let release) = manager.state {
+            XCTAssertEqual(release.version, AppSemanticVersion(major: 0, minor: 5, patch: 0))
+        } else {
+            XCTFail("Expected .readyToInstall after notifyTerminationCancelled, got \(manager.state)")
+        }
+
+        // Subsequent idle notifications must not loop silent termination attempts for the same version.
+        manager.notifyActivityStateChanged()
+        try await Task.sleep(for: .milliseconds(60))
+        await manager.waitForIdleInstallTask()
+        XCTAssertEqual(terminateCount.value, 1)
+        XCTAssertEqual(installCount.value, 0)
+
+        // Manual retry reuses the preserved preparedUpdate with zero extra network downloads,
+        // even when automaticallyChecksForUpdates is turned off.
+        manager.automaticallyChecksForUpdates = false
+        manager.installAvailableUpdate()
+        await manager.waitForActiveTask()
+        XCTAssertEqual(transport.downloadCount, 1)
+        XCTAssertEqual(terminateCount.value, 2)
+        XCTAssertEqual(installCount.value, 0)
+
+        XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
+        XCTAssertEqual(installCount.value, 1)
+        XCTAssertEqual(relaunchFlags.value, [true])
+    }
+
+    @MainActor
+    func testSilentAndManualInstallReCheckActivityAfterAsyncVerificationBeforeTerminating() async throws {
+        let (fakeInstalledApp, transport) = try makePreDownloadFixtures()
+        let canInstallSilently = AtomicBox<Bool>(false)
+        let canTerminate = AtomicBox<Bool>(true)
+        let terminateCount = AtomicBox<Int>(0)
+        let installCount = AtomicBox<Int>(0)
+        let blockedCount = AtomicBox<Int>(0)
+        let verifyCallCount = AtomicBox<Int>(0)
+        let enteredVerify = DispatchSemaphore(value: 0)
+        let releaseVerify = DispatchSemaphore(value: 0)
+
+        let manager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            transport: transport,
+            idleInstallDebounceInterval: 0.01,
+            extractHandler: { _, destinationDir in
+                let extracted = destinationDir.appendingPathComponent("CCX.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+                return extracted
+            },
+            verifyHandler: { _, _, _, _ in
+                let call = verifyCallCount.value + 1
+                verifyCallCount.value = call
+                if call >= 2 {
+                    enteredVerify.signal()
+                    _ = releaseVerify.wait(timeout: .now() + 5)
+                }
+            },
+            installHandler: { _, _, _, _ in installCount.value += 1 },
+            canTerminateNow: { canTerminate.value },
+            canInstallSilentlyNow: { canInstallSilently.value },
+            onBlockedByActiveSession: { blockedCount.value += 1 },
+            terminateHandler: { terminateCount.value += 1 }
+        )
+
+        manager.checkForUpdatesInBackgroundIfDue(now: Date())
+        await manager.waitForActiveTask()
+        XCTAssertEqual(verifyCallCount.value, 1)
+
+        // 1. Silent idle install becomes busy while detached verification is in flight -> must abort without terminating.
+        canInstallSilently.value = true
+        manager.notifyActivityStateChanged()
+        let gotSilentVerify = await Self.waitForSignal(enteredVerify)
+        XCTAssertTrue(gotSilentVerify)
+
+        canInstallSilently.value = false
+        manager.notifyActivityStateChanged()
+        releaseVerify.signal()
+        await manager.waitForIdleInstallTask()
+
+        XCTAssertEqual(terminateCount.value, 0)
+        XCTAssertEqual(installCount.value, 0)
+        if case .readyToInstall = manager.state {
+            // expected
+        } else {
+            XCTFail("Expected .readyToInstall after silent verify aborted by activity, got \(manager.state)")
+        }
+
+        // 2. Manual install becomes blocked by an active recording during async re-verification -> must abort cleanly.
+        manager.installAvailableUpdate()
+        let gotManualVerify = await Self.waitForSignal(enteredVerify)
+        XCTAssertTrue(gotManualVerify)
+
+        canTerminate.value = false
+        releaseVerify.signal()
+        await manager.waitForActiveTask()
+
+        XCTAssertEqual(terminateCount.value, 0)
+        XCTAssertEqual(installCount.value, 0)
+        XCTAssertEqual(blockedCount.value, 1)
+        if case .readyToInstall = manager.state {
+            // expected
+        } else {
+            XCTFail("Expected .readyToInstall after manual verify blocked by active session, got \(manager.state)")
+        }
+    }
+
+    @MainActor
+    func testCancelDownloadDefersStagingRemovalUntilDetachedExtractionFinishes() async throws {
+        let (fakeInstalledApp, transport) = try makePreDownloadFixtures()
+        let enteredExtract = DispatchSemaphore(value: 0)
+        let releaseExtract = DispatchSemaphore(value: 0)
+        let stagingDirBox = AtomicBox<URL?>(nil)
+        let extractSawIntactDirectory = AtomicBox<Bool>(false)
+
+        let manager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            transport: transport,
+            extractHandler: { _, destinationDir in
+                stagingDirBox.value = destinationDir.deletingLastPathComponent()
+                enteredExtract.signal()
+                _ = releaseExtract.wait(timeout: .now() + 5)
+                // After MainActor called cancelDownload(), destinationDir must still be intact until we exit.
+                let extracted = destinationDir.appendingPathComponent("CCX.app", isDirectory: true)
+                do {
+                    try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+                    extractSawIntactDirectory.value = FileManager.default.fileExists(atPath: extracted.path)
+                } catch {
+                    extractSawIntactDirectory.value = false
+                }
+                return extracted
+            },
+            verifyHandler: { _, _, _, _ in
+                XCTFail("verifyHandler must not run after task cancellation")
+            },
+            canTerminateNow: { true },
+            canInstallSilentlyNow: { false }
+        )
+        manager.automaticallyChecksForUpdates = false
+
+        manager.checkForUpdates(userInitiated: true)
+        await manager.waitForActiveTask()
+
+        manager.installAvailableUpdate()
+        let didEnterExtract = await Self.waitForSignal(enteredExtract)
+        XCTAssertTrue(didEnterExtract)
+
+        let stagingDir = try XCTUnwrap(stagingDirBox.value)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagingDir.path))
+
+        // Cancel on MainActor while detached extraction is actively running.
+        manager.cancelDownload()
+        XCTAssertFalse(manager.isBusy)
+        if case .available(let release) = manager.state {
+            XCTAssertEqual(release.version, AppSemanticVersion(major: 0, minor: 5, patch: 0))
+        } else {
+            XCTFail("Expected .available after cancelDownload, got \(manager.state)")
+        }
+        // Staging directory must still exist until the active detached extraction exits.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stagingDir.path))
+
+        releaseExtract.signal()
+        await manager.waitForPendingCleanupTasks()
+
+        XCTAssertTrue(extractSawIntactDirectory.value)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stagingDir.path))
     }
 }

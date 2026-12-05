@@ -13,6 +13,17 @@ public struct RecognizedTextBlock: Equatable, Sendable {
     }
 }
 
+/// Recognized barcode payload paired with its Vision normalized bottom-left bounding box (`0...1`).
+internal struct RecognizedBarcode: Equatable, Sendable {
+    let payload: String
+    let boundingBox: CGRect
+
+    init(payload: String, boundingBox: CGRect) {
+        self.payload = payload
+        self.boundingBox = boundingBox
+    }
+}
+
 /// Content source produced by `TextRecognizer.recognize(in:)`.
 public enum TextRecognitionKind: Equatable, Sendable {
     case text
@@ -157,11 +168,16 @@ public enum TextRecognizer {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static let barcodePriorityMinArea: CGFloat = 0.12
+    private static let barcodePriorityMaxTextCharacters = 60
+    private static let barcodePriorityMaxTextLines = 3
+
     private static func isCJKCharacter(_ character: Character?) -> Bool {
         guard let scalar = character?.unicodeScalars.first else { return false }
         switch scalar.value {
         case 0x4E00...0x9FFF,
              0x3400...0x4DBF,
+             0x3000...0x303F,
              0x3040...0x309F,
              0x30A0...0x30FF,
              0xFF00...0xFFEF:
@@ -171,9 +187,67 @@ public enum TextRecognizer {
         }
     }
 
+    internal static func shouldConsiderBarcodeOverText(_ assembledText: String) -> Bool {
+        let trimmed = assembledText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        guard trimmed.count <= barcodePriorityMaxTextCharacters else { return false }
+        let lineCount = trimmed.split(whereSeparator: \.isNewline).count
+        return lineCount <= barcodePriorityMaxTextLines
+    }
+
+    /// Resolves OCR text and barcode observations into a single recognition result.
+    ///
+    /// Returns `.qrCode` when no text is present and barcodes exist, or when both exist
+    /// and a prominent barcode (area >= 12% of the image) is paired with only a short caption
+    /// (<= 60 characters and <= 3 lines); otherwise returns `.text`.
+    internal static func resolveResult(
+        assembledText: String,
+        barcodes: [RecognizedBarcode]
+    ) -> TextRecognitionResult {
+        let trimmedText = assembledText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var payloads: [String] = []
+        var largestBarcodeArea: CGFloat = 0
+
+        for barcode in barcodes {
+            let payload = barcode.payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !payload.isEmpty else { continue }
+            if !payloads.contains(payload) {
+                payloads.append(payload)
+            }
+            let box = barcode.boundingBox
+            if !box.isNull, !box.isInfinite,
+               box.origin.x.isFinite, box.origin.y.isFinite,
+               box.width.isFinite, box.height.isFinite
+            {
+                let standardized = box.standardized
+                if standardized.width > 0, standardized.height > 0 {
+                    let clampedWidth = min(max(standardized.width, 0), 1)
+                    let clampedHeight = min(max(standardized.height, 0), 1)
+                    largestBarcodeArea = max(largestBarcodeArea, clampedWidth * clampedHeight)
+                }
+            }
+        }
+
+        if trimmedText.isEmpty {
+            if !payloads.isEmpty {
+                return TextRecognitionResult(text: payloads.joined(separator: "\n"), kind: .qrCode)
+            }
+            return TextRecognitionResult(text: "", kind: .text)
+        }
+
+        if !payloads.isEmpty,
+           largestBarcodeArea >= barcodePriorityMinArea,
+           shouldConsiderBarcodeOverText(trimmedText)
+        {
+            return TextRecognitionResult(text: payloads.joined(separator: "\n"), kind: .qrCode)
+        }
+
+        return TextRecognitionResult(text: trimmedText, kind: .text)
+    }
+
     /// Extracts multi-line text using Apple Vision's accurate recognizer across
-    /// Simplified/Traditional Chinese and English without leaving the device, falling back to
-    /// QR/2D barcode payload detection when no readable text is present.
+    /// Simplified/Traditional Chinese and English without leaving the device, also detecting
+    /// QR/2D barcodes when no text is present or when a prominent QR card has a short caption.
     public static func recognize(in image: CGImage) async throws -> TextRecognitionResult {
         try Task.checkCancellation()
         guard image.width > 0, image.height > 0 else {
@@ -206,33 +280,32 @@ public enum TextRecognizer {
                         return RecognizedTextBlock(text: text, boundingBox: observation.boundingBox)
                     }
                     let assembled = assembleLayout(from: blocks)
-                    if !assembled.isEmpty {
-                        return TextRecognitionResult(text: assembled, kind: .text)
-                    }
 
-                    // Fallback to QR / 2D barcode payload decoding when OCR finds no readable text.
-                    let barcodeRequest = VNDetectBarcodesRequest()
-                    barcodeRequest.symbologies = [.qr, .aztec, .dataMatrix, .pdf417]
-                    guard cancelBox.install([barcodeRequest]) else {
-                        throw CancellationError()
-                    }
+                    var barcodes: [RecognizedBarcode] = []
+                    if assembled.isEmpty || shouldConsiderBarcodeOverText(assembled) {
+                        let barcodeRequest = VNDetectBarcodesRequest()
+                        barcodeRequest.symbologies = [.qr, .aztec, .dataMatrix, .pdf417]
+                        guard cancelBox.install([barcodeRequest]) else {
+                            throw CancellationError()
+                        }
 
-                    try handler.perform([barcodeRequest])
-                    try cancelBox.checkCancellation()
+                        do {
+                            try handler.perform([barcodeRequest])
+                        } catch {
+                            try cancelBox.checkCancellation()
+                            if assembled.isEmpty {
+                                throw error
+                            }
+                        }
+                        try cancelBox.checkCancellation()
 
-                    var payloads: [String] = []
-                    for observation in barcodeRequest.results ?? [] {
-                        guard let payload = observation.payloadStringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !payload.isEmpty
-                        else { continue }
-                        if !payloads.contains(payload) {
-                            payloads.append(payload)
+                        barcodes = (barcodeRequest.results ?? []).compactMap { observation in
+                            guard let payload = observation.payloadStringValue else { return nil }
+                            return RecognizedBarcode(payload: payload, boundingBox: observation.boundingBox)
                         }
                     }
-                    if !payloads.isEmpty {
-                        return TextRecognitionResult(text: payloads.joined(separator: "\n"), kind: .qrCode)
-                    }
-                    return TextRecognitionResult(text: "", kind: .text)
+
+                    return resolveResult(assembledText: assembled, barcodes: barcodes)
                 }
             }.value
         } onCancel: {

@@ -2205,12 +2205,33 @@ public final class AppUpdateManager: ObservableObject {
         let targetAppURL: URL
     }
 
+    private struct PendingInstallOnTerminate: Sendable {
+        let release: AppReleaseInfo
+        let targetAppURL: URL
+        let relaunch: Bool
+        let initiatedSilently: Bool
+    }
+
     @Published public private(set) var state: AppUpdateState = .idle
     @Published public var automaticallyChecksForUpdates: Bool {
         didSet {
             userDefaults.set(automaticallyChecksForUpdates, forKey: Self.autoCheckKey)
             if !automaticallyChecksForUpdates {
                 cancelIdleInstallTask()
+                if let pending = pendingInstallOnTerminate, pending.initiatedSilently {
+                    pendingInstallOnTerminate = nil
+                    if case .installing(let release) = state, release.version == pending.release.version {
+                        if let prepared = preparedUpdate,
+                           prepared.release.version == release.version,
+                           FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
+                        {
+                            state = .readyToInstall(release)
+                        } else {
+                            clearPreparedUpdate()
+                            state = .available(release)
+                        }
+                    }
+                }
                 return
             }
             switch state {
@@ -2248,7 +2269,8 @@ public final class AppUpdateManager: ObservableObject {
     /// Called when user-initiated installation encounters a non-cancellation error or an
     /// ineligible install location (never invoked for silent background checks or pre-downloads).
     public var onUserFacingError: ((String) -> Void)?
-    /// Called after the detached swap-and-relaunch helper is running to terminate the current app.
+    /// Called after read-only preflight and signature verification pass to request app termination;
+    /// the detached swap helper is spawned during quit via `applyPreparedUpdateOnQuitIfReady(relaunch:)`.
     public var terminateHandler: () -> Void
 
     private let userDefaults: UserDefaults
@@ -2266,11 +2288,13 @@ public final class AppUpdateManager: ObservableObject {
 
     nonisolated(unsafe) private var activeTask: Task<Void, Never>?
     private var activeTaskID = UUID()
-    nonisolated(unsafe) private var activeStagingDirURL: URL?
+    private var inFlightStagingDirURL: URL?
+    private var drainingCancelledTasks: [UUID: Task<Void, Never>] = [:]
     nonisolated(unsafe) private var preparedUpdate: PreparedUpdate?
     nonisolated(unsafe) private var idleInstallTask: Task<Void, Never>?
     private var idleInstallTaskID = UUID()
     private var attemptedSilentInstallVersion: String?
+    private var pendingInstallOnTerminate: PendingInstallOnTerminate?
 
     public init(
         userDefaults: UserDefaults = .standard,
@@ -2359,9 +2383,6 @@ public final class AppUpdateManager: ObservableObject {
     deinit {
         idleInstallTask?.cancel()
         activeTask?.cancel()
-        if let stagingDir = activeStagingDirURL {
-            AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: stagingDir)
-        }
         if let preparedStagingDir = preparedUpdate?.stagingDirURL {
             AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: preparedStagingDir)
         }
@@ -2460,7 +2481,6 @@ public final class AppUpdateManager: ObservableObject {
             let currentBundleID = self.currentBundleID
             let currentTeamIDProvider = self.currentTeamIDProvider
             let verifyHandler = self.verifyHandler
-            let installHandler = self.installHandler
 
             activeTask = Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -2468,15 +2488,21 @@ public final class AppUpdateManager: ObservableObject {
                     if self.activeTaskID == taskID {
                         self.activeTask = nil
                     }
+                    self.drainingCancelledTasks.removeValue(forKey: taskID)
                 }
 
                 let reverifySucceeded: Bool
                 do {
-                    try await Task.detached(priority: .userInitiated) {
+                    let verifyTask = Task.detached(priority: .userInitiated) {
                         try Task.checkCancellation()
                         let expectedTeamID = currentTeamIDProvider()
                         try verifyHandler(prepared.verifiedAppURL, currentBundleID, release.version, expectedTeamID)
-                    }.value
+                    }
+                    try await withTaskCancellationHandler {
+                        try await verifyTask.value
+                    } onCancel: {
+                        verifyTask.cancel()
+                    }
                     reverifySucceeded = true
                 } catch is CancellationError {
                     if self.activeTaskID == taskID {
@@ -2510,37 +2536,36 @@ public final class AppUpdateManager: ObservableObject {
                     return
                 }
 
+                guard self.preparedUpdate?.release.version == release.version else {
+                    self.state = .available(release)
+                    return
+                }
+
                 guard self.canTerminateNow() else {
                     self.onBlockedByActiveSession()
                     self.state = .readyToInstall(release)
                     return
                 }
 
-                self.state = .installing(release)
-
-                do {
-                    try await Task.detached(priority: .userInitiated) {
-                        try installHandler(prepared.verifiedAppURL, targetAppURL, prepared.stagingDirURL, true)
-                    }.value
-                    self.preparedUpdate = nil
-                    self.terminateHandler()
-                } catch is CancellationError {
-                    if self.activeTaskID == taskID {
-                        if FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path) {
-                            self.state = .readyToInstall(release)
-                        } else {
-                            self.clearPreparedUpdate()
-                            self.state = .available(release)
-                        }
-                    }
-                } catch {
-                    if self.activeTaskID == taskID {
-                        self.clearPreparedUpdate()
-                        let message = Self.friendlyErrorMessage(for: error)
-                        self.state = .failed(message: message, release: release)
-                        self.onUserFacingError?(message)
-                    }
+                let resolvedTargetAppURL: URL
+                switch self.installEligibilityProvider(self.currentBundleURL) {
+                case .canInstallInPlace(let url):
+                    resolvedTargetAppURL = url
+                case .manualRequired(let reason):
+                    let message = AppUpdateError.installLocationNotWritable(reason).errorDescription ?? reason
+                    self.state = .failed(message: message, release: release)
+                    self.onUserFacingError?(message)
+                    return
                 }
+
+                self.pendingInstallOnTerminate = PendingInstallOnTerminate(
+                    release: release,
+                    targetAppURL: resolvedTargetAppURL,
+                    relaunch: true,
+                    initiatedSilently: false
+                )
+                self.state = .installing(release)
+                self.terminateHandler()
             }
             return
         }
@@ -2559,38 +2584,83 @@ public final class AppUpdateManager: ObservableObject {
         scheduleSilentInstallIfIdle()
     }
 
-    /// Synchronously applies a prepared `.readyToInstall` update during application termination
-    /// (without relaunching by default, or with `relaunch: true` when triggered by an explicit app relaunch).
+    /// Synchronously applies a prepared update during application termination
+    /// (without relaunching by default, or with `relaunch: true` when triggered by an explicit
+    /// app relaunch or a pending install-and-restart request).
     @discardableResult
     public func applyPreparedUpdateOnQuitIfReady(relaunch: Bool = false) -> Bool {
-        guard automaticallyChecksForUpdates,
-              case .readyToInstall(let release) = state,
-              release.version > currentVersion,
-              let prepared = preparedUpdate,
-              prepared.release.version == release.version
-        else {
+        let pending = pendingInstallOnTerminate
+        pendingInstallOnTerminate = nil
+
+        let release: AppReleaseInfo
+        let effectiveRelaunch: Bool
+        let targetAppURL: URL
+
+        if let pending {
+            if pending.initiatedSilently && !automaticallyChecksForUpdates {
+                if let prepared = preparedUpdate,
+                   prepared.release.version == pending.release.version,
+                   FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
+                {
+                    state = .readyToInstall(pending.release)
+                } else {
+                    clearPreparedUpdate()
+                    state = .available(pending.release)
+                }
+                return false
+            }
+            guard pending.release.version > currentVersion,
+                  let prepared = preparedUpdate,
+                  prepared.release.version == pending.release.version
+            else {
+                return false
+            }
+            release = pending.release
+            effectiveRelaunch = relaunch || pending.relaunch
+            switch installEligibilityProvider(currentBundleURL) {
+            case .canInstallInPlace(let url) where url.standardizedFileURL == pending.targetAppURL.standardizedFileURL:
+                targetAppURL = pending.targetAppURL
+            case .canInstallInPlace, .manualRequired:
+                if FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path) {
+                    state = .readyToInstall(release)
+                } else {
+                    clearPreparedUpdate()
+                    state = .available(release)
+                }
+                return false
+            }
+        } else {
+            guard automaticallyChecksForUpdates,
+                  case .readyToInstall(let readyRelease) = state,
+                  readyRelease.version > currentVersion,
+                  let prepared = preparedUpdate,
+                  prepared.release.version == readyRelease.version
+            else {
+                return false
+            }
+            release = readyRelease
+            effectiveRelaunch = relaunch
+            switch installEligibilityProvider(currentBundleURL) {
+            case .canInstallInPlace(let url):
+                targetAppURL = url
+            case .manualRequired:
+                return false
+            }
+        }
+
+        guard let prepared = preparedUpdate, prepared.release.version == release.version else {
             return false
         }
 
         cancelIdleInstallTask()
-        activeTask?.cancel()
-        activeTask = nil
-        activeTaskID = UUID()
-
-        let targetAppURL: URL
-        switch installEligibilityProvider(currentBundleURL) {
-        case .canInstallInPlace(let url):
-            targetAppURL = url
-        case .manualRequired:
-            return false
-        }
+        cancelActiveTask()
 
         var verified = false
         do {
             let expectedTeamID = currentTeamIDProvider()
             try verifyHandler(prepared.verifiedAppURL, currentBundleID, release.version, expectedTeamID)
             verified = true
-            try installHandler(prepared.verifiedAppURL, targetAppURL, prepared.stagingDirURL, relaunch)
+            try installHandler(prepared.verifiedAppURL, targetAppURL, prepared.stagingDirURL, effectiveRelaunch)
             preparedUpdate = nil
             state = .installing(release)
             return true
@@ -2598,36 +2668,43 @@ public final class AppUpdateManager: ObservableObject {
             if !verified || !FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path) {
                 clearPreparedUpdate()
                 state = .available(release)
+            } else {
+                state = .readyToInstall(release)
             }
             return false
         }
     }
 
-    /// Recovers from `.installing` if `NSApplication` cancels termination after an install helper was launched.
+    /// Recovers from `.installing` if `NSApplication` cancels termination before quit-time install runs,
+    /// preserving any prepared verified update in `.readyToInstall`.
     public func notifyTerminationCancelled() {
+        let pending = pendingInstallOnTerminate
+        pendingInstallOnTerminate = nil
         guard case .installing(let release) = state else { return }
         cancelIdleInstallTask()
-        activeTask?.cancel()
-        activeTask = nil
-        activeTaskID = UUID()
-        clearPreparedUpdate()
-        state = .available(release)
+        cancelActiveTask()
+        if pending?.initiatedSilently == true {
+            attemptedSilentInstallVersion = release.version.description
+        }
+        if let prepared = preparedUpdate,
+           prepared.release.version == release.version,
+           FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
+        {
+            state = .readyToInstall(release)
+        } else {
+            clearPreparedUpdate()
+            state = .available(release)
+        }
     }
 
-    /// Cancels any active download, verification, or pending idle-install timer, cleans up
-    /// temporary in-flight staging files, and preserves `.readyToInstall` if already prepared
-    /// or restores `.available(release)`.
+    /// Cancels any active download, verification, or pending idle-install timer, lets any
+    /// in-flight background task clean up its own staging directory safely on exit, and preserves
+    /// `.readyToInstall` if already prepared or restores `.available(release)`.
     public func cancelDownload() {
         let release = availableRelease
+        pendingInstallOnTerminate = nil
         cancelIdleInstallTask()
-        activeTask?.cancel()
-        activeTask = nil
-        activeTaskID = UUID()
-
-        if let stagingDir = activeStagingDirURL {
-            AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: stagingDir)
-            activeStagingDirURL = nil
-        }
+        cancelActiveTask()
 
         if let prepared = preparedUpdate {
             state = .readyToInstall(prepared.release)
@@ -2668,8 +2745,25 @@ public final class AppUpdateManager: ObservableObject {
         }
     }
 
+    /// Awaits completion of any previously cancelled tasks still draining their cleanup defers (for deterministic tests).
+    internal func waitForPendingCleanupTasks() async {
+        while let task = drainingCancelledTasks.values.first {
+            await task.value
+        }
+    }
+
     private var userAgent: String {
         "CCX/\(currentVersion.description) (macOS)"
+    }
+
+    private func cancelActiveTask() {
+        if let runningTask = activeTask {
+            let cancelledTaskID = activeTaskID
+            drainingCancelledTasks[cancelledTaskID] = runningTask
+            runningTask.cancel()
+            activeTask = nil
+        }
+        activeTaskID = UUID()
     }
 
     private func cancelIdleInstallTask() {
@@ -2679,6 +2773,7 @@ public final class AppUpdateManager: ObservableObject {
     }
 
     private func clearPreparedUpdate() {
+        pendingInstallOnTerminate = nil
         if let prepared = preparedUpdate {
             AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: prepared.stagingDirURL)
             preparedUpdate = nil
@@ -2726,6 +2821,7 @@ public final class AppUpdateManager: ObservableObject {
 
             guard !Task.isCancelled,
                   self.idleInstallTaskID == timerID,
+                  self.activeTask == nil,
                   self.automaticallyChecksForUpdates,
                   case .readyToInstall(let currentRelease) = self.state,
                   currentRelease.version == release.version,
@@ -2751,10 +2847,9 @@ public final class AppUpdateManager: ObservableObject {
         }
         let versionString = release.version.description
 
-        let targetAppURL: URL
         switch installEligibilityProvider(currentBundleURL) {
-        case .canInstallInPlace(let url):
-            targetAppURL = url
+        case .canInstallInPlace:
+            break
         case .manualRequired:
             attemptedSilentInstallVersion = versionString
             return
@@ -2763,14 +2858,18 @@ public final class AppUpdateManager: ObservableObject {
         let currentBundleID = self.currentBundleID
         let currentTeamIDProvider = self.currentTeamIDProvider
         let verifyHandler = self.verifyHandler
-        let installHandler = self.installHandler
 
         do {
-            try await Task.detached(priority: .utility) {
+            let verifyTask = Task.detached(priority: .utility) {
                 try Task.checkCancellation()
                 let expectedTeamID = currentTeamIDProvider()
                 try verifyHandler(prepared.verifiedAppURL, currentBundleID, release.version, expectedTeamID)
-            }.value
+            }
+            try await withTaskCancellationHandler {
+                try await verifyTask.value
+            } onCancel: {
+                verifyTask.cancel()
+            }
         } catch is CancellationError {
             return
         } catch let error as AppUpdateError where error == .cancelled {
@@ -2787,6 +2886,7 @@ public final class AppUpdateManager: ObservableObject {
 
         guard !Task.isCancelled,
               idleInstallTaskID == timerID,
+              activeTask == nil,
               automaticallyChecksForUpdates,
               case .readyToInstall(let currentRelease) = state,
               currentRelease.version == release.version,
@@ -2797,23 +2897,23 @@ public final class AppUpdateManager: ObservableObject {
             return
         }
 
-        state = .installing(release)
-
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try installHandler(prepared.verifiedAppURL, targetAppURL, prepared.stagingDirURL, true)
-            }.value
-            preparedUpdate = nil
-            terminateHandler()
-        } catch {
+        let resolvedTargetAppURL: URL
+        switch installEligibilityProvider(currentBundleURL) {
+        case .canInstallInPlace(let url):
+            resolvedTargetAppURL = url
+        case .manualRequired:
             attemptedSilentInstallVersion = versionString
-            if FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path) {
-                state = .readyToInstall(release)
-            } else {
-                clearPreparedUpdate()
-                state = .available(release)
-            }
+            return
         }
+
+        pendingInstallOnTerminate = PendingInstallOnTerminate(
+            release: release,
+            targetAppURL: resolvedTargetAppURL,
+            relaunch: true,
+            initiatedSilently: true
+        )
+        state = .installing(release)
+        terminateHandler()
     }
 
     private func startDownloadAndVerify(
@@ -2833,6 +2933,7 @@ public final class AppUpdateManager: ObservableObject {
                 if self.activeTaskID == taskID {
                     self.activeTask = nil
                 }
+                self.drainingCancelledTasks.removeValue(forKey: taskID)
             }
             await self.runDownloadAndVerify(
                 release: release,
@@ -2865,23 +2966,23 @@ public final class AppUpdateManager: ObservableObject {
         let currentTeamIDProvider = self.currentTeamIDProvider
         let extractHandler = self.extractHandler
         let verifyHandler = self.verifyHandler
-        let installHandler = self.installHandler
 
         var stagingDirURL: URL?
         var retainedStagingDir = false
+        var detachedRemovedStagingDir = false
         defer {
-            if !retainedStagingDir, let stagingDirURL {
+            if !retainedStagingDir, !detachedRemovedStagingDir, let stagingDirURL {
                 AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: stagingDirURL)
             }
-            if self.activeTaskID == taskID {
-                self.activeStagingDirURL = nil
+            if let stagingDirURL, self.inFlightStagingDirURL == stagingDirURL {
+                self.inFlightStagingDirURL = nil
             }
         }
 
         do {
             let stagingDir = try AppUpdateInstaller.createPrivateStagingDirectory()
             stagingDirURL = stagingDir
-            self.activeStagingDirURL = stagingDir
+            self.inFlightStagingDirURL = stagingDir
 
             try Task.checkCancellation()
 
@@ -2924,7 +3025,15 @@ public final class AppUpdateManager: ObservableObject {
 
             let extractDirURL = stagingDir.appendingPathComponent("extracted", isDirectory: true)
             let priority: TaskPriority = autoInstallImmediately ? .userInitiated : .utility
-            let verifiedAppURL = try await Task.detached(priority: priority) { () throws -> URL in
+            let detachedRemovedLock = OSAllocatedUnfairLock(initialState: false)
+            let extractTask = Task.detached(priority: priority) { () throws -> URL in
+                var completedNormally = false
+                defer {
+                    if !completedNormally && Task.isCancelled {
+                        AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: stagingDir)
+                        detachedRemovedLock.withLock { $0 = true }
+                    }
+                }
                 try Task.checkCancellation()
                 try AppUpdateChecksumVerifier.verifyFile(at: zipFileURL, expectedHex: expectedSHA256)
                 try Task.checkCancellation()
@@ -2940,50 +3049,66 @@ public final class AppUpdateManager: ObservableObject {
                 let expectedTeamID = currentTeamIDProvider()
                 try verifyHandler(extractedAppURL, currentBundleID, release.version, expectedTeamID)
                 try? FileManager.default.removeItem(at: zipFileURL)
+                completedNormally = true
                 return extractedAppURL
-            }.value
+            }
+            let verifiedAppURL: URL
+            do {
+                verifiedAppURL = try await withTaskCancellationHandler {
+                    try await extractTask.value
+                } onCancel: {
+                    extractTask.cancel()
+                }
+            } catch {
+                detachedRemovedStagingDir = detachedRemovedLock.withLock { $0 }
+                throw error
+            }
 
             try Task.checkCancellation()
             guard self.activeTaskID == taskID else { return }
 
+            self.clearPreparedUpdate()
+            self.preparedUpdate = PreparedUpdate(
+                release: release,
+                verifiedAppURL: verifiedAppURL,
+                stagingDirURL: stagingDir,
+                targetAppURL: targetAppURL
+            )
+            retainedStagingDir = true
+            if self.inFlightStagingDirURL == stagingDir {
+                self.inFlightStagingDirURL = nil
+            }
+
             if !autoInstallImmediately {
-                self.clearPreparedUpdate()
-                self.preparedUpdate = PreparedUpdate(
-                    release: release,
-                    verifiedAppURL: verifiedAppURL,
-                    stagingDirURL: stagingDir,
-                    targetAppURL: targetAppURL
-                )
-                retainedStagingDir = true
-                self.activeStagingDirURL = nil
                 self.state = .readyToInstall(release)
                 self.scheduleSilentInstallIfIdle()
                 return
             }
 
             guard self.canTerminateNow() else {
-                self.clearPreparedUpdate()
-                self.preparedUpdate = PreparedUpdate(
-                    release: release,
-                    verifiedAppURL: verifiedAppURL,
-                    stagingDirURL: stagingDir,
-                    targetAppURL: targetAppURL
-                )
-                retainedStagingDir = true
-                self.activeStagingDirURL = nil
                 self.state = .readyToInstall(release)
                 self.onBlockedByActiveSession()
                 return
             }
 
+            let resolvedTargetAppURL: URL
+            switch self.installEligibilityProvider(self.currentBundleURL) {
+            case .canInstallInPlace(let url):
+                resolvedTargetAppURL = url
+            case .manualRequired(let reason):
+                let message = AppUpdateError.installLocationNotWritable(reason).errorDescription ?? reason
+                self.state = .failed(message: message, release: release)
+                self.onUserFacingError?(message)
+                return
+            }
+
+            self.pendingInstallOnTerminate = PendingInstallOnTerminate(
+                release: release,
+                targetAppURL: resolvedTargetAppURL,
+                relaunch: true,
+                initiatedSilently: false
+            )
             self.state = .installing(release)
-
-            try await Task.detached(priority: .userInitiated) {
-                try installHandler(verifiedAppURL, targetAppURL, stagingDir, true)
-            }.value
-
-            retainedStagingDir = true
-            self.activeStagingDirURL = nil
             self.terminateHandler()
         } catch is CancellationError {
             if self.activeTaskID == taskID {
@@ -3020,8 +3145,7 @@ public final class AppUpdateManager: ObservableObject {
             return
         case .checking:
             guard userInitiated else { return }
-            activeTask?.cancel()
-            activeTask = nil
+            cancelActiveTask()
         case .idle, .upToDate, .available, .readyToInstall, .failed:
             break
         }
@@ -3042,6 +3166,7 @@ public final class AppUpdateManager: ObservableObject {
                 if self.activeTaskID == taskID {
                     self.activeTask = nil
                 }
+                self.drainingCancelledTasks.removeValue(forKey: taskID)
             }
 
             do {
