@@ -58,6 +58,8 @@ public final class ScrollCaptureEngine {
     private var isStarted = false
     private var isStopped = false
 
+    internal var isStoppedForTesting: Bool { isStopped }
+
     public init(request: ScrollCaptureRequest, fallbackInitialImage: CGImage, generatesPreview: Bool = true) {
         self.request = request
         self.fallbackInitialImage = fallbackInitialImage
@@ -444,6 +446,11 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
 /// floating HUD chrome, and stops automatically once pixel height stalls or the user takes over.
 @MainActor
 public final class AutoScrollDriver {
+    private struct LoopTaskHandle: Sendable {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
     public var onStateChanged: ((Bool) -> Void)?
     public var onReachedBottom: (() -> Void)?
     public var onAccessibilityRequired: (() -> Void)?
@@ -457,7 +464,7 @@ public final class AutoScrollDriver {
     private let startDelay: TimeInterval
     private let tickInterval: TimeInterval
 
-    private var loopTask: Task<Void, Never>?
+    private let loopTaskLock = OSAllocatedUnfairLock<LoopTaskHandle?>(initialState: nil)
     private var captureScreenRect: CGRect = .zero
     private var targetAppKitPoint: CGPoint = .zero
     private var targetQuartzPoint: CGPoint = .zero
@@ -468,6 +475,10 @@ public final class AutoScrollDriver {
     private static let initialGraceTicks = 2
     private static let maxStalledTicks = 12
     private static let pointerTakeoverThreshold: CGFloat = 40
+
+    internal var activeLoopTaskForTesting: Task<Void, Never>? {
+        loopTaskLock.withLock { $0?.task }
+    }
 
     public init(
         trustChecker: (@Sendable () -> Bool)? = nil,
@@ -483,6 +494,15 @@ public final class AutoScrollDriver {
         self.scrollPoster = scrollPoster ?? { Self.defaultPostScroll(at: $0, lines: $1) }
         self.startDelay = startDelay
         self.tickInterval = tickInterval
+    }
+
+    deinit {
+        let task = loopTaskLock.withLock { handle -> Task<Void, Never>? in
+            let current = handle?.task
+            handle = nil
+            return current
+        }
+        task?.cancel()
     }
 
     public static func scrollTargetPoint(in captureScreenRect: CGRect, avoiding hudFrame: CGRect? = nil) -> CGPoint {
@@ -560,13 +580,51 @@ public final class AutoScrollDriver {
         onStateChanged?(true)
 
         let stepLines = Self.scrollStepLines(for: rect.height)
-        if startDelay <= 0 {
+        let clampedDelay = startDelay.isFinite ? min(max(startDelay, 0), 60) : 0
+        let clampedTick = tickInterval.isFinite ? min(max(tickInterval, 0.001), 60) : 0.18
+        let delayNanoseconds = UInt64((clampedDelay * 1_000_000_000).rounded())
+        let intervalNanoseconds = UInt64((clampedTick * 1_000_000_000).rounded())
+
+        if clampedDelay <= 0 {
             pointerWarper(targetQuartzPoint)
         }
-        loopTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.runScrollLoop(stepLines: stepLines, initialDelay: self.startDelay)
+
+        // Keep `self` weak across every `Task.sleep` suspension so dropping the driver while
+        // sleeping allows immediate deallocation and loop cancellation in `deinit`.
+        let runID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.clearLoopTask(matching: runID)
+            }
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+                guard !Task.isCancelled else { return }
+                let shouldContinue = { () -> Bool in
+                    guard let driver = self, driver.isRunning else { return false }
+                    driver.pointerWarper(driver.targetQuartzPoint)
+                    return true
+                }()
+                guard shouldContinue else { return }
+            }
+
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+                guard !Task.isCancelled else { break }
+                let shouldContinue = { () -> Bool in
+                    guard let driver = self, driver.isRunning else { return false }
+                    driver.tick(stepLines: stepLines)
+                    return driver.isRunning
+                }()
+                if !shouldContinue { break }
+            }
         }
+
+        let previousTask = loopTaskLock.withLock { handle -> Task<Void, Never>? in
+            let existing = handle?.task
+            handle = LoopTaskHandle(id: runID, task: task)
+            return existing
+        }
+        previousTask?.cancel()
     }
 
     public func notifyHeightAdvanced(_ newHeight: Int) {
@@ -578,31 +636,24 @@ public final class AutoScrollDriver {
 
     public func stop() {
         let wasRunning = isRunning
-        loopTask?.cancel()
-        loopTask = nil
+        let existingTask = loopTaskLock.withLock { handle -> Task<Void, Never>? in
+            let current = handle?.task
+            handle = nil
+            return current
+        }
+        existingTask?.cancel()
         isRunning = false
         if wasRunning {
             onStateChanged?(false)
         }
     }
 
-    private func runScrollLoop(stepLines: Int32, initialDelay: TimeInterval) async {
-        let clampedDelay = initialDelay.isFinite ? min(max(initialDelay, 0), 60) : 0
-        if clampedDelay > 0 {
-            let delayNanoseconds = UInt64((clampedDelay * 1_000_000_000).rounded())
-            try? await Task.sleep(nanoseconds: delayNanoseconds)
-            guard !Task.isCancelled, isRunning else { return }
-            pointerWarper(targetQuartzPoint)
+    private func clearLoopTask(matching runID: UUID) {
+        loopTaskLock.withLock { handle in
+            if handle?.id == runID {
+                handle = nil
+            }
         }
-
-        let clampedTick = tickInterval.isFinite ? min(max(tickInterval, 0.001), 60) : 0.18
-        let intervalNanoseconds = UInt64((clampedTick * 1_000_000_000).rounded())
-        while !Task.isCancelled, isRunning {
-            try? await Task.sleep(nanoseconds: intervalNanoseconds)
-            guard !Task.isCancelled, isRunning else { break }
-            tick(stepLines: stepLines)
-        }
-        loopTask = nil
     }
 
     private func tick(stepLines: Int32) {
