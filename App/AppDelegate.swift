@@ -189,6 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingCoordinator.onRequestSavePanel = { [weak self] result, onComplete in
             self?.presentSavePanel(for: result, onComplete: onComplete)
         }
+        snipCoordinator.onScrollCaptureStateChanged = { [weak self] active in
+            self?.activityArbiter.setCondition(.scrollCapture, active: active)
+        }
 
         didBecomeActiveObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
