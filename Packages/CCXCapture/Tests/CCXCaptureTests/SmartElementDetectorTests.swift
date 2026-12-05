@@ -1,4 +1,5 @@
 import ApplicationServices
+import CCXAnnotate
 import CoreGraphics
 import Foundation
 import os
@@ -1288,63 +1289,63 @@ struct OverlayGeometryTests {
     let bounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
 
     @Test @MainActor func toolbarPrefersBelowThenAboveThenInside() {
-        let size = SnipActionToolbar.preferredSize
-        let below = SnipActionToolbar.frame(for: CGRect(x: 400, y: 400, width: 300, height: 200), in: bounds, topInset: 32)
+        let size = AnnotationActionToolbar.preferredSize
+        let below = AnnotationActionToolbar.frame(for: CGRect(x: 400, y: 400, width: 300, height: 200), in: bounds, topInset: 32)
         #expect(below.maxY <= 400 && below.midX == 550)
-        let above = SnipActionToolbar.frame(for: CGRect(x: 400, y: 0, width: 300, height: 200), in: bounds, topInset: 32)
+        let above = AnnotationActionToolbar.frame(for: CGRect(x: 400, y: 0, width: 300, height: 200), in: bounds, topInset: 32)
         #expect(above.minY >= 200 && above.midX == 550)
-        let inside = SnipActionToolbar.frame(for: bounds, in: bounds, topInset: 32)
+        let inside = AnnotationActionToolbar.frame(for: bounds, in: bounds, topInset: 32)
         #expect(bounds.contains(inside) && inside.size == size && inside.maxX == bounds.maxX - 8 && inside.minY == 8)
-        let leftEdge = SnipActionToolbar.frame(for: CGRect(x: 0, y: 400, width: 20, height: 20), in: bounds, topInset: 32)
+        let leftEdge = AnnotationActionToolbar.frame(for: CGRect(x: 0, y: 400, width: 20, height: 20), in: bounds, topInset: 32)
         #expect(leftEdge.minX == 0)
-        let rightEdge = SnipActionToolbar.frame(for: CGRect(x: 1492, y: 400, width: 20, height: 20), in: bounds, topInset: 32)
+        let rightEdge = AnnotationActionToolbar.frame(for: CGRect(x: 1492, y: 400, width: 20, height: 20), in: bounds, topInset: 32)
         #expect(rightEdge.maxX == bounds.maxX)
 
-        let expanded = SnipActionToolbar.frame(for: CGRect(x: 400, y: 400, width: 300, height: 200), in: bounds, topInset: 32, showsStyleBar: true)
-        #expect(bounds.contains(expanded) && expanded.size == SnipActionToolbar.expandedSize)
+        let expanded = AnnotationActionToolbar.frame(for: CGRect(x: 400, y: 400, width: 300, height: 200), in: bounds, topInset: 32, showsStyleBar: true)
+        #expect(bounds.contains(expanded) && expanded.size == AnnotationActionToolbar.expandedSize)
         #expect(expanded.maxY <= 400 && expanded.midX == 550)
     }
 
     @Test @MainActor func toolbarRightAlignsWideSelectionsAndCentersNarrowSelections() {
-        let width = SnipActionToolbar.preferredSize.width
+        let width = AnnotationActionToolbar.preferredSize.width
 
-        let wideBelow = SnipActionToolbar.frame(for: CGRect(x: 200, y: 400, width: 900, height: 200), in: bounds, topInset: 32)
+        let wideBelow = AnnotationActionToolbar.frame(for: CGRect(x: 200, y: 400, width: 900, height: 200), in: bounds, topInset: 32)
         #expect(wideBelow.maxY <= 400 && wideBelow.maxX == 1100)
 
-        let wideAbove = SnipActionToolbar.frame(for: CGRect(x: 200, y: 0, width: 900, height: 200), in: bounds, topInset: 32)
+        let wideAbove = AnnotationActionToolbar.frame(for: CGRect(x: 200, y: 0, width: 900, height: 200), in: bounds, topInset: 32)
         #expect(wideAbove.minY >= 200 && wideAbove.maxX == 1100)
 
-        let atThreshold = SnipActionToolbar.frame(for: CGRect(x: 200, y: 400, width: width, height: 200), in: bounds, topInset: 32)
-        let justOver = SnipActionToolbar.frame(for: CGRect(x: 200, y: 400, width: width + 1, height: 200), in: bounds, topInset: 32)
+        let atThreshold = AnnotationActionToolbar.frame(for: CGRect(x: 200, y: 400, width: width, height: 200), in: bounds, topInset: 32)
+        let justOver = AnnotationActionToolbar.frame(for: CGRect(x: 200, y: 400, width: width + 1, height: 200), in: bounds, topInset: 32)
         #expect(atThreshold.minX == 200 && atThreshold.maxX == 200 + width)
         #expect(justOver.minX - atThreshold.minX == 1)
     }
 
     @Test @MainActor func toolbarClampedFramePreservesPrimaryTopAndRespectsBoundsAndTopInset() {
-        let compactSize = SnipActionToolbar.preferredSize
-        let expandedSize = SnipActionToolbar.expandedSize
+        let compactSize = AnnotationActionToolbar.preferredSize
+        let expandedSize = AnnotationActionToolbar.expandedSize
 
         let freeAnchor = CGPoint(x: 220, y: 640)
-        let compact = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: freeAnchor, size: compactSize, in: bounds, topInset: 32)
-        let expanded = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: freeAnchor, size: expandedSize, in: bounds, topInset: 32)
+        let compact = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: freeAnchor, size: compactSize, in: bounds, topInset: 32)
+        let expanded = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: freeAnchor, size: expandedSize, in: bounds, topInset: 32)
         #expect(compact == CGRect(x: 220, y: 640 - compactSize.height, width: compactSize.width, height: compactSize.height))
         #expect(expanded.minX == compact.minX)
         #expect(expanded.maxY == compact.maxY)
         #expect(expanded.size == expandedSize)
 
-        let overflow = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 2000, y: 1200), size: compactSize, in: bounds, topInset: 32)
+        let overflow = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 2000, y: 1200), size: compactSize, in: bounds, topInset: 32)
         #expect(overflow.maxX == bounds.maxX)
         #expect(overflow.maxY == bounds.maxY - 32)
 
         // When anchored near the bottom and expanded, pushes upward so the style bar remains inside bounds.
-        let nearBottomCompact = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 100, y: compactSize.height), size: compactSize, in: bounds, topInset: 32)
+        let nearBottomCompact = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 100, y: compactSize.height), size: compactSize, in: bounds, topInset: 32)
         #expect(nearBottomCompact.minY == 0)
-        let nearBottomExpanded = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 100, y: compactSize.height), size: expandedSize, in: bounds, topInset: 32)
+        let nearBottomExpanded = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 100, y: compactSize.height), size: expandedSize, in: bounds, topInset: 32)
         #expect(nearBottomExpanded.minY == 0)
         #expect(nearBottomExpanded.size == expandedSize)
 
         let narrowBounds = CGRect(x: 0, y: 0, width: 300, height: 200)
-        let narrowClamped = SnipActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 80, y: 180), size: compactSize, in: narrowBounds, topInset: 10)
+        let narrowClamped = AnnotationActionToolbar.clampedFrame(anchoredAtTopLeft: CGPoint(x: 80, y: 180), size: compactSize, in: narrowBounds, topInset: 10)
         #expect(narrowClamped.minX == narrowBounds.minX)
     }
 

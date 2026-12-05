@@ -136,17 +136,25 @@ final class AnnotationCanvasView: NSView {
     /// Invalidates only a newly appended freehand stroke segment (in overlay coordinates) without
     /// unioning unrelated prior dirty rects or scanning full polyline bounds.
     func invalidateIncremental(rect overlayRect: CGRect, strokeWidth: CGFloat) {
+        guard !overlayRect.isNull, !overlayRect.isInfinite,
+              overlayRect.origin.x.isFinite, overlayRect.origin.y.isFinite,
+              overlayRect.size.width.isFinite, overlayRect.size.height.isFinite
+        else { return }
+        let pad = AnnotationInteractionHelpers.freehandDirtyPadding(forStrokeWidth: strokeWidth)
+        invalidateIncremental(paddedOverlayRect: overlayRect.standardized.insetBy(dx: -pad, dy: -pad))
+    }
+
+    /// Invalidates an already stroke-padded incremental dirty rect (in overlay coordinates), such as
+    /// the rect returned by `AnnotationInteractionHelpers.appendFreehandPoint` / `updateDraftItem`.
+    func invalidateIncremental(paddedOverlayRect overlayRect: CGRect) {
         guard !bounds.isEmpty,
               !overlayRect.isNull, !overlayRect.isInfinite,
               overlayRect.origin.x.isFinite, overlayRect.origin.y.isFinite,
               overlayRect.size.width.isFinite, overlayRect.size.height.isFinite
         else { return }
-        let safeStroke = strokeWidth.isFinite ? max(0, strokeWidth) : 0
-        let pad = ceil(max(8, safeStroke / 2 + 6))
         let frameOrigin = frame.origin
         let localRect = overlayRect.standardized
             .offsetBy(dx: -frameOrigin.x, dy: -frameOrigin.y)
-            .insetBy(dx: -pad, dy: -pad)
         let target = localRect.intersection(bounds)
         guard !target.isNull, !target.isEmpty else { return }
         lastDirtyRect = target

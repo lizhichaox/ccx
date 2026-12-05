@@ -333,7 +333,7 @@ struct SnipOverlayViewTests {
         view.layoutSubtreeIfNeeded()
 
         let autoFrame = view.toolbar.frame
-        #expect(autoFrame.size == SnipActionToolbar.preferredSize)
+        #expect(autoFrame.size == AnnotationActionToolbar.preferredSize)
         #expect(view.customToolbarTopLeft == nil)
 
         let grip = view.toolbar.dragHandleView
@@ -363,7 +363,7 @@ struct SnipOverlayViewTests {
         #expect(view.toolbar.frame.origin == CGPoint(x: autoFrame.minX + 140, y: autoFrame.minY + 220))
         grip.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: dragEnd))
         #expect(!view.toolbar.isDragging)
-        #expect(view.customToolbarTopLeft == CGPoint(x: autoFrame.minX + 140, y: autoFrame.minY + 220 + SnipActionToolbar.preferredSize.height))
+        #expect(view.customToolbarTopLeft == CGPoint(x: autoFrame.minX + 140, y: autoFrame.minY + 220 + AnnotationActionToolbar.preferredSize.height))
 
         // Dragging far top-right clamps to display bounds and topInset (800 - 32 = 768).
         let clampedHandleCenter = grip.convert(CGPoint(x: grip.bounds.midX, y: grip.bounds.midY), to: view)
@@ -376,7 +376,7 @@ struct SnipOverlayViewTests {
         // Enabling a drawing tool expands the style bar while keeping the primary bar's top anchored at 768.
         view.keyDown(with: try makeKeyEvent(characters: "1", modifiers: [], keyCode: 18))
         #expect(view.activeTool == .rectangle)
-        #expect(view.toolbar.frame.size == SnipActionToolbar.expandedSize)
+        #expect(view.toolbar.frame.size == AnnotationActionToolbar.expandedSize)
         #expect(view.toolbar.frame.maxX == 1200)
         #expect(view.toolbar.frame.maxY == 768)
 
@@ -390,7 +390,7 @@ struct SnipOverlayViewTests {
         grip.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: dockedHandleCenter, clickCount: 2))
         #expect(view.customToolbarTopLeft == nil)
         let nudgedSelection = try #require(view.machine.selectionRect)
-        #expect(view.toolbar.frame == SnipActionToolbar.frame(
+        #expect(view.toolbar.frame == AnnotationActionToolbar.frame(
             for: nudgedSelection,
             in: view.bounds,
             topInset: 32,
@@ -2000,7 +2000,7 @@ struct SnipOverlayViewTests {
         let size = CGSize(width: 1400, height: 900)
         let topInset: CGFloat = 32
         let view = SnipOverlayView(snapshot: try makeSnapshot(size: size), topInset: topInset)
-        let copyOffset = SnipActionToolbar.copyButtonCenterXOffset(for: .snip)
+        let copyOffset = AnnotationActionToolbar.copyButtonCenterXOffset(for: .snip)
 
         // 1. Drag from bottom-right (1000, 300) -> top-left (200, 600): places toolbar above selection near final point.
         view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 1000, y: 300)))
@@ -2486,7 +2486,7 @@ struct SnipOverlayViewTests {
     @Test func keyboardResizeSyncsToolbarAnchorPointAndMosaicUsesCrosshairCursor() throws {
         let size = CGSize(width: 1400, height: 900)
         let view = SnipOverlayView(snapshot: try makeSnapshot(scale: 1, size: size), topInset: 32)
-        let copyOffset = SnipActionToolbar.copyButtonCenterXOffset(for: .snip)
+        let copyOffset = AnnotationActionToolbar.copyButtonCenterXOffset(for: .snip)
 
         // 1. Top-left -> bottom-right selection puts toolbarAnchorPoint at bottom-right (1000, 300).
         view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: CGPoint(x: 200, y: 600)))
