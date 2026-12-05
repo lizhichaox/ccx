@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Foundation
+import os
 
 /// Global actions that can be bound to a system-wide hotkey.
 public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
@@ -461,12 +462,6 @@ enum KeyCodeNames {
 private let ccxHotKeySignature: OSType = 0x4343_5848
 private let validCarbonModifierMask = UInt32(cmdKey | shiftKey | optionKey | controlKey)
 
-private struct SendableHotKeyTeardown: @unchecked Sendable {
-    let token: UInt
-    let hotKeyRefs: [EventHotKeyRef]
-    let eventHandlerRef: EventHandlerRef?
-}
-
 /// Carbon event callback. Carbon delivers hotkey events on the main thread through the
 /// application event target; the `userData` pointer carries an integer token (not a
 /// retained object), so no Swift object crosses the C boundary unsafely.
@@ -515,10 +510,14 @@ public final class GlobalHotKeyManager {
     /// Most recent Carbon `OSStatus` returned when registering each action (`noErr` on success).
     public private(set) var lastRegistrationStatus: [CCXHotKeyAction: OSStatus] = [:]
 
+    private struct CarbonRegistrationState: Sendable {
+        var hotKeyRefs: [CCXHotKeyAction: UncheckedSendableBox<EventHotKeyRef>] = [:]
+        var eventHandlerRef: UncheckedSendableBox<EventHandlerRef>?
+    }
+
     private var combos: [CCXHotKeyAction: HotKeyCombo] = [:]
-    // Carbon refs are only mutated on `@MainActor` and handed off once from `deinit`.
-    nonisolated(unsafe) private var hotKeyRefs: [CCXHotKeyAction: EventHotKeyRef] = [:]
-    nonisolated(unsafe) private var eventHandlerRef: EventHandlerRef?
+    private let carbonState = OSAllocatedUnfairLock(initialState: CarbonRegistrationState())
+    private let teardownBag = TeardownBag()
     private let token: UInt
 
     private final class WeakBox {
@@ -531,27 +530,30 @@ public final class GlobalHotKeyManager {
 
     public init() {
         Self.instances = Self.instances.filter { $0.value.manager != nil }
-        token = Self.allocateToken()
-        Self.instances[token] = WeakBox(self)
+        let allocatedToken = Self.allocateToken()
+        token = allocatedToken
+        Self.instances[allocatedToken] = WeakBox(self)
+
+        let carbonState = self.carbonState
+        teardownBag.registerMainActor {
+            Self.instances.removeValue(forKey: allocatedToken)
+            let snapshot = carbonState.withLock { state -> CarbonRegistrationState in
+                let current = state
+                state.hotKeyRefs.removeAll()
+                state.eventHandlerRef = nil
+                return current
+            }
+            for box in snapshot.hotKeyRefs.values {
+                UnregisterEventHotKey(box.value)
+            }
+            if let handlerBox = snapshot.eventHandlerRef {
+                RemoveEventHandler(handlerBox.value)
+            }
+        }
     }
 
     deinit {
-        let teardown = SendableHotKeyTeardown(
-            token: token,
-            hotKeyRefs: Array(hotKeyRefs.values),
-            eventHandlerRef: eventHandlerRef
-        )
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                Self.performTeardown(teardown)
-            }
-        } else {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    Self.performTeardown(teardown)
-                }
-            }
-        }
+        teardownBag.drain()
     }
 
     private static func allocateToken() -> UInt {
@@ -564,16 +566,6 @@ public final class GlobalHotKeyManager {
         nextToken = candidate &+ 1
         if nextToken == 0 { nextToken = 1 }
         return candidate
-    }
-
-    private static func performTeardown(_ teardown: SendableHotKeyTeardown) {
-        instances.removeValue(forKey: teardown.token)
-        for ref in teardown.hotKeyRefs {
-            UnregisterEventHotKey(ref)
-        }
-        if let handler = teardown.eventHandlerRef {
-            RemoveEventHandler(handler)
-        }
     }
 
     static func dispatch(token: UInt, carbonID: UInt32) {
@@ -590,7 +582,7 @@ public final class GlobalHotKeyManager {
 
     /// Whether `action` currently has an active Carbon hotkey registration.
     public func isRegistered(_ action: CCXHotKeyAction) -> Bool {
-        hotKeyRefs[action] != nil && combos[action] != nil
+        carbonState.withLock { $0.hotKeyRefs[action] != nil } && combos[action] != nil
     }
 
     /// Registers (or re-binds) `action` to `combo`. Returns `false` when the combo is
@@ -599,7 +591,7 @@ public final class GlobalHotKeyManager {
     @discardableResult
     public func register(_ action: CCXHotKeyAction, combo: HotKeyCombo) -> Bool {
         let normalized = combo.normalized
-        if combos[action] == normalized, hotKeyRefs[action] != nil {
+        if combos[action] == normalized, carbonState.withLock({ $0.hotKeyRefs[action] != nil }) {
             lastRegistrationStatus[action] = noErr
             return true
         }
@@ -628,7 +620,7 @@ public final class GlobalHotKeyManager {
         symbolicHotKeysProvider: () -> Set<HotKeyCombo> = HotKeyConflictDetector.activeSystemSymbolicHotKeys
     ) -> HotKeyRegistrationResult {
         let normalized = combo.normalized
-        if combos[action] == normalized, hotKeyRefs[action] != nil {
+        if combos[action] == normalized, carbonState.withLock({ $0.hotKeyRefs[action] != nil }) {
             lastRegistrationStatus[action] = noErr
             return .registered(normalized)
         }
@@ -653,8 +645,8 @@ public final class GlobalHotKeyManager {
     }
 
     public func unregister(_ action: CCXHotKeyAction) {
-        if let ref = hotKeyRefs.removeValue(forKey: action) {
-            UnregisterEventHotKey(ref)
+        if let refBox = carbonState.withLock({ $0.hotKeyRefs.removeValue(forKey: action) }) {
+            UnregisterEventHotKey(refBox.value)
         }
         combos.removeValue(forKey: action)
     }
@@ -663,13 +655,17 @@ public final class GlobalHotKeyManager {
         for action in Array(combos.keys) {
             unregister(action)
         }
-        for ref in hotKeyRefs.values {
-            UnregisterEventHotKey(ref)
+        let snapshot = carbonState.withLock { state -> CarbonRegistrationState in
+            let current = state
+            state.hotKeyRefs.removeAll()
+            state.eventHandlerRef = nil
+            return current
         }
-        hotKeyRefs.removeAll()
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
+        for refBox in snapshot.hotKeyRefs.values {
+            UnregisterEventHotKey(refBox.value)
+        }
+        if let handlerBox = snapshot.eventHandlerRef {
+            RemoveEventHandler(handlerBox.value)
         }
     }
 
@@ -702,13 +698,14 @@ public final class GlobalHotKeyManager {
         )
         lastRegistrationStatus[action] = status
         guard status == noErr, let ref else { return false }
-        hotKeyRefs[action] = ref
+        let refBox = UncheckedSendableBox(ref)
+        carbonState.withLock { $0.hotKeyRefs[action] = refBox }
         combos[action] = combo
         return true
     }
 
     private func installEventHandlerIfNeeded(for action: CCXHotKeyAction) -> Bool {
-        if eventHandlerRef != nil { return true }
+        if carbonState.withLock({ $0.eventHandlerRef != nil }) { return true }
         var spec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -726,7 +723,8 @@ public final class GlobalHotKeyManager {
             lastRegistrationStatus[action] = status
             return false
         }
-        eventHandlerRef = handler
+        let handlerBox = UncheckedSendableBox(handler)
+        carbonState.withLock { $0.eventHandlerRef = handlerBox }
         return true
     }
 }

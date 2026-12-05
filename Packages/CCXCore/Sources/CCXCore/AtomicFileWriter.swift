@@ -7,11 +7,7 @@ public enum AtomicFileWriter {
 
     /// Strips trailing path separators while preserving `"/"`.
     public static func normalizedPath(_ path: String) -> String {
-        var normalized = path
-        while normalized.count > 1 && normalized.hasSuffix("/") {
-            normalized.removeLast()
-        }
-        return normalized
+        PrivateFileSecurity.normalizedPath(path)
     }
 
     /// Returns `true` when `path` exists as a real directory (not a symlink) via `lstat`.
@@ -38,43 +34,12 @@ public enum AtomicFileWriter {
 
     /// Ensures `url` exists as a non-symlink directory owned by the current user with `0o700` permissions.
     public static func ensurePrivateDirectory(at url: URL) -> Bool {
-        guard url.isFileURL else { return false }
-        let path = normalizedPath(url.path)
-        guard !path.isEmpty else { return false }
-        var st = stat()
-        if Darwin.lstat(path, &st) == 0 {
-            guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.getuid() else { return false }
-            return Darwin.chmod(path, 0o700) == 0
-        }
-        guard errno == ENOENT else { return false }
-        if Darwin.mkdir(path, 0o700) != 0 && errno != EEXIST {
-            guard errno == ENOENT else { return false }
-            do {
-                try FileManager.default.createDirectory(
-                    at: URL(fileURLWithPath: path, isDirectory: true),
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-            } catch {
-                return false
-            }
-        }
-        guard Darwin.lstat(path, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFDIR,
-              st.st_uid == Darwin.getuid()
-        else { return false }
-        return Darwin.chmod(path, 0o700) == 0
+        PrivateFileSecurity.ensurePrivateDirectory(at: url)
     }
 
     /// Returns `true` when `url` is an existing non-symlink directory owned by the current user.
     public static func isPrivateExistingDirectory(at url: URL) -> Bool {
-        guard url.isFileURL else { return false }
-        let path = normalizedPath(url.path)
-        guard !path.isEmpty else { return false }
-        var st = stat()
-        return Darwin.lstat(path, &st) == 0
-            && (st.st_mode & S_IFMT) == S_IFDIR
-            && st.st_uid == Darwin.getuid()
+        PrivateFileSecurity.isOwnedRealDirectory(at: url)
     }
 
     /// Atomically writes `data` to `url`, refusing symlinks and non-regular existing destinations
@@ -447,12 +412,7 @@ public enum AtomicFileWriter {
     // MARK: - Private Helpers
 
     private static func isValidPathComponent(_ value: String) -> Bool {
-        !value.isEmpty
-            && value != "."
-            && value != ".."
-            && !value.contains("/")
-            && !value.contains("\\")
-            && !value.contains("\0")
+        PrivateFileSecurity.isValidSinglePathComponent(value)
     }
 
     private static func symlinkSafeCreationDate(at url: URL) -> Date? {
@@ -479,34 +439,11 @@ public enum AtomicFileWriter {
     }
 
     private static func unlinkOwnedEntry(at url: URL) {
-        let path = normalizedPath(url.path)
-        guard !path.isEmpty else { return }
-        var st = stat()
-        guard Darwin.lstat(path, &st) == 0,
-              st.st_uid == Darwin.getuid(),
-              (st.st_mode & S_IFMT) == S_IFREG || (st.st_mode & S_IFMT) == S_IFLNK
-        else { return }
-        _ = Darwin.unlink(path)
+        _ = PrivateFileSecurity.removeOwnedEntryIfPresent(at: url)
     }
 
     private static func writeAllBytes(_ data: Data, to fd: Int32) -> (succeeded: Bool, errorCode: Int32) {
-        data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return (true, 0) }
-            var remaining = rawBuffer.count
-            var offset = 0
-            while remaining > 0 {
-                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-                if written > 0 {
-                    offset += written
-                    remaining -= written
-                } else if written < 0, errno == EINTR {
-                    continue
-                } else {
-                    return (false, errno)
-                }
-            }
-            return (true, 0)
-        }
+        PrivateFileSecurity.writeAllBytes(data, to: fd)
     }
 
     private static func mapPOSIXWriteError(_ errnoValue: Int32) -> Error {

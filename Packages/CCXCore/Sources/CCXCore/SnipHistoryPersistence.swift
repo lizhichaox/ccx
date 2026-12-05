@@ -305,180 +305,38 @@ final class SnipHistoryDiskStore: Sendable {
     private static func ensureSecureDirectory(at directoryURL: URL) -> Bool {
         let parentURL = directoryURL.deletingLastPathComponent()
         if parentURL.lastPathComponent == "com.lizhichaox.ccx" {
-            guard ensureSinglePrivateDirectory(at: parentURL) else { return false }
+            guard PrivateFileSecurity.ensurePrivateDirectory(at: parentURL) else { return false }
         }
-        return ensureSinglePrivateDirectory(at: directoryURL)
-    }
-
-    private static func ensureSinglePrivateDirectory(at url: URL) -> Bool {
-        let path = url.path
-        var st = stat()
-        if Darwin.lstat(path, &st) == 0 {
-            guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.getuid() else {
-                return false
-            }
-            return enforcePrivateDirectoryPermissions(at: url)
-        }
-        guard errno == ENOENT else { return false }
-
-        if Darwin.mkdir(path, 0o700) != 0 && errno != EEXIST {
-            guard errno == ENOENT else { return false }
-            do {
-                try FileManager.default.createDirectory(
-                    at: url,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: 0o700]
-                )
-            } catch {
-                return false
-            }
-        }
-
-        if Darwin.lstat(path, &st) != 0 { return false }
-        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.getuid() else { return false }
-        return enforcePrivateDirectoryPermissions(at: url)
+        return PrivateFileSecurity.ensurePrivateDirectory(at: directoryURL)
     }
 
     private static func verifyExistingSecureDirectory(at directoryURL: URL) -> Bool {
         let parentURL = directoryURL.deletingLastPathComponent()
         if parentURL.lastPathComponent == "com.lizhichaox.ccx" {
-            var parentStat = stat()
-            guard Darwin.lstat(parentURL.path, &parentStat) == 0,
-                  (parentStat.st_mode & S_IFMT) == S_IFDIR,
-                  parentStat.st_uid == Darwin.getuid()
-            else { return false }
+            guard PrivateFileSecurity.isOwnedRealDirectory(at: parentURL) else { return false }
         }
-        var st = stat()
-        guard Darwin.lstat(directoryURL.path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFDIR && st.st_uid == Darwin.getuid()
+        return PrivateFileSecurity.isOwnedRealDirectory(at: directoryURL)
     }
 
     private static func enforcePrivateDirectoryPermissions(at url: URL) -> Bool {
-        Darwin.chmod(url.path, 0o700) == 0
+        PrivateFileSecurity.ensurePrivateDirectory(at: url)
     }
 
     private static func entryExists(at url: URL) -> Bool {
         var st = stat()
-        return Darwin.lstat(url.path, &st) == 0
+        return Darwin.lstat(PrivateFileSecurity.normalizedPath(url.path), &st) == 0
     }
 
     private static func isExistingRegularUserFile(at url: URL) -> Bool {
-        var st = stat()
-        guard Darwin.lstat(url.path, &st) == 0 else { return false }
-        return (st.st_mode & S_IFMT) == S_IFREG
-            && st.st_uid == Darwin.getuid()
-            && (st.st_mode & 0o777) == 0o600
-            && st.st_size > 0
+        PrivateFileSecurity.isOwnedRegularFile(at: url, requireMode: 0o600, requireNonEmpty: true)
     }
 
     private static func writePrivateFileAtomically(_ data: Data, to destinationURL: URL) -> Bool {
-        let destPath = destinationURL.path
-        var destStat = stat()
-        if Darwin.lstat(destPath, &destStat) == 0 {
-            // Refuse to overwrite symlinks, directories, or files owned by another user.
-            guard (destStat.st_mode & S_IFMT) == S_IFREG, destStat.st_uid == Darwin.getuid() else {
-                return false
-            }
-        } else if errno != ENOENT {
-            return false
-        }
-
-        let directoryURL = destinationURL.deletingLastPathComponent()
-        let tempName = ".tmp-\(UUID().uuidString)"
-        let tempURL = directoryURL.appendingPathComponent(tempName)
-        let tempPath = tempURL.path
-
-        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { return false }
-
-        var succeeded = false
-        defer {
-            if !succeeded {
-                _ = Darwin.unlink(tempPath)
-            }
-        }
-
-        guard Darwin.fchmod(fd, 0o600) == 0 else {
-            _ = Darwin.close(fd)
-            return false
-        }
-
-        let writeOK: Bool = data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return true }
-            var remaining = rawBuffer.count
-            var offset = 0
-            while remaining > 0 {
-                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-                if written > 0 {
-                    offset += written
-                    remaining -= written
-                } else if written < 0, errno == EINTR {
-                    continue
-                } else {
-                    return false
-                }
-            }
-            return true
-        }
-
-        let closeOK = Darwin.close(fd) == 0
-        guard writeOK, closeOK else { return false }
-
-        // Re-check destination isn't a symlink right before atomic rename.
-        if Darwin.lstat(destPath, &destStat) == 0 {
-            guard (destStat.st_mode & S_IFMT) == S_IFREG, destStat.st_uid == Darwin.getuid() else {
-                return false
-            }
-        } else if errno != ENOENT {
-            return false
-        }
-
-        guard Darwin.rename(tempPath, destPath) == 0 else { return false }
-        succeeded = true
-        return true
+        PrivateFileSecurity.writePrivateRegularFileAtomically(data, to: destinationURL, mode: 0o600)
     }
 
     static func readPrivateRegularFile(at url: URL, maxBytes: Int) -> Data? {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { return nil }
-        defer { _ = Darwin.close(fd) }
-
-        var st = stat()
-        guard Darwin.fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_uid == Darwin.getuid(),
-              st.st_size >= 0,
-              st.st_size <= Int64(maxBytes)
-        else { return nil }
-
-        // Self-heal file permissions back to user-only 0600 on the already-open descriptor.
-        if (st.st_mode & 0o777) != 0o600 {
-            _ = Darwin.fchmod(fd, 0o600)
-        }
-
-        let expectedSize = Int(st.st_size)
-        var data = Data()
-        data.reserveCapacity(expectedSize)
-        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
-
-        while true {
-            let bytesRead = chunk.withUnsafeMutableBytes { buf in
-                Darwin.read(fd, buf.baseAddress, buf.count)
-            }
-            if bytesRead > 0 {
-                if data.count + bytesRead > maxBytes {
-                    return nil
-                }
-                data.append(chunk, count: bytesRead)
-            } else if bytesRead == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                return nil
-            }
-        }
-        return data
+        PrivateFileSecurity.readOwnedRegularFile(at: url, maxBytes: maxBytes, selfHealPermissions: true)
     }
 
     private static func pruneUnreferencedFiles(in directoryURL: URL, keepingPNGNames validNames: Set<String>) {
@@ -486,19 +344,13 @@ final class SnipHistoryDiskStore: Sendable {
         guard let contents = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) else {
             return
         }
-        let uid = Darwin.getuid()
         for fileURL in contents {
             let name = fileURL.lastPathComponent
             if name == "index.json" || validNames.contains(name) {
                 continue
             }
             if name.hasSuffix(".png") || name.hasPrefix(".tmp-") {
-                var st = stat()
-                guard Darwin.lstat(fileURL.path, &st) == 0, st.st_uid == uid else { continue }
-                let fileType = st.st_mode & S_IFMT
-                if fileType == S_IFREG || fileType == S_IFLNK {
-                    _ = Darwin.unlink(fileURL.path)
-                }
+                _ = PrivateFileSecurity.removeOwnedEntryIfPresent(at: fileURL)
             }
         }
     }
@@ -509,12 +361,13 @@ final class SnipHistoryDiskStore: Sendable {
             return
         }
         for fileURL in contents {
+            if PrivateFileSecurity.removeOwnedEntryIfPresent(at: fileURL) {
+                continue
+            }
             var st = stat()
-            guard Darwin.lstat(fileURL.path, &st) == 0 else { continue }
+            guard Darwin.lstat(PrivateFileSecurity.normalizedPath(fileURL.path), &st) == 0 else { continue }
             if (st.st_mode & S_IFMT) == S_IFDIR {
                 try? fm.removeItem(at: fileURL)
-            } else {
-                _ = Darwin.unlink(fileURL.path)
             }
         }
     }

@@ -119,47 +119,193 @@ public enum PermissionManager {
         return succeeded
     }
 
+    private struct ProcessRunState: Sendable {
+        var hasResumed = false
+        var isLaunched = false
+        var hasExited = false
+        var cancelRequested = false
+        var continuation: CheckedContinuation<Bool, Never>?
+        var timeoutTask: Task<Void, Never>?
+        var process: UncheckedSendableBox<Process>?
+    }
+
     private nonisolated static func runTCCUtilReset(service: String, bundleIdentifier: String) async -> Bool {
-        await withCheckedContinuation { continuation in
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            process.arguments = ["reset", service, bundleIdentifier]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+        await runProcess(
+            executableURL: URL(fileURLWithPath: "/usr/bin/tccutil"),
+            arguments: ["reset", service, bundleIdentifier],
+            timeout: .seconds(5)
+        )
+    }
 
-            let resumed = OSAllocatedUnfairLock(initialState: false)
-            @Sendable func finish(_ result: Bool) {
-                let shouldResume = resumed.withLock { already -> Bool in
-                    if already { return false }
-                    already = true
-                    return true
+    /// Runs a short-lived helper process with lock-synchronized `Process` termination and
+    /// `terminationHandler`, terminating the child safely on timeout or caller task cancellation.
+    internal nonisolated static func runProcess(
+        executableURL: URL,
+        arguments: [String],
+        timeout: Duration = .seconds(5)
+    ) async -> Bool {
+        if Task.isCancelled || timeout <= .zero {
+            return false
+        }
+
+        let state = OSAllocatedUnfairLock(initialState: ProcessRunState())
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let process = Process()
+                process.executableURL = executableURL
+                process.arguments = arguments
+                process.environment = [
+                    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                    "LC_ALL": "C",
+                ]
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+
+                let alreadyCancelled = state.withLock { s -> Bool in
+                    if s.hasResumed || s.cancelRequested {
+                        s.hasResumed = true
+                        return true
+                    }
+                    s.continuation = continuation
+                    s.process = UncheckedSendableBox(process)
+                    return false
                 }
-                if shouldResume {
-                    continuation.resume(returning: result)
+                if alreadyCancelled {
+                    continuation.resume(returning: false)
+                    return
                 }
-            }
 
-            let timeoutTask = Task.detached(priority: .utility) {
-                try? await Task.sleep(for: .seconds(5))
-                guard !Task.isCancelled else { return }
-                if process.isRunning {
-                    process.terminate()
+                process.terminationHandler = { finishedProcess in
+                    let succeeded = finishedProcess.terminationReason == .exit
+                        && finishedProcess.terminationStatus == 0
+                    let pending = state.withLock { s -> (
+                        continuation: CheckedContinuation<Bool, Never>?,
+                        timeoutTask: Task<Void, Never>?
+                    ) in
+                        s.hasExited = true
+                        s.process = nil
+                        guard !s.hasResumed else { return (nil, nil) }
+                        s.hasResumed = true
+                        let cont = s.continuation
+                        let timer = s.timeoutTask
+                        s.continuation = nil
+                        s.timeoutTask = nil
+                        return (cont, timer)
+                    }
+                    pending.timeoutTask?.cancel()
+                    pending.continuation?.resume(returning: succeeded)
                 }
-                finish(false)
-            }
 
-            process.terminationHandler = { finishedProcess in
-                timeoutTask.cancel()
-                finish(finishedProcess.terminationReason == .exit && finishedProcess.terminationStatus == 0)
-            }
+                let timeoutTask = Task.detached(priority: .utility) {
+                    do {
+                        try await Task.sleep(for: timeout)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    let cont = state.withLock { s -> CheckedContinuation<Bool, Never>? in
+                        s.cancelRequested = true
+                        if s.isLaunched, !s.hasExited, let proc = s.process?.value, proc.isRunning {
+                            proc.terminate()
+                        }
+                        guard !s.hasResumed else { return nil }
+                        s.hasResumed = true
+                        let c = s.continuation
+                        s.continuation = nil
+                        s.timeoutTask = nil
+                        return c
+                    }
+                    cont?.resume(returning: false)
+                }
 
-            do {
-                try process.run()
-            } catch {
-                timeoutTask.cancel()
-                finish(false)
+                let cancelBeforeRun = state.withLock { s -> (
+                    cancelled: Bool,
+                    continuation: CheckedContinuation<Bool, Never>?
+                ) in
+                    if s.hasResumed || s.cancelRequested {
+                        s.hasResumed = true
+                        s.process = nil
+                        let c = s.continuation
+                        s.continuation = nil
+                        s.timeoutTask = nil
+                        return (true, c)
+                    }
+                    s.timeoutTask = timeoutTask
+                    return (false, nil)
+                }
+                if cancelBeforeRun.cancelled {
+                    process.terminationHandler = nil
+                    timeoutTask.cancel()
+                    cancelBeforeRun.continuation?.resume(returning: false)
+                    return
+                }
+
+                do {
+                    try process.run()
+                } catch {
+                    process.terminationHandler = nil
+                    let pending = state.withLock { s -> (
+                        continuation: CheckedContinuation<Bool, Never>?,
+                        timeoutTask: Task<Void, Never>?
+                    ) in
+                        s.hasExited = true
+                        s.process = nil
+                        guard !s.hasResumed else { return (nil, nil) }
+                        s.hasResumed = true
+                        let c = s.continuation
+                        let t = s.timeoutTask
+                        s.continuation = nil
+                        s.timeoutTask = nil
+                        return (c, t)
+                    }
+                    pending.timeoutTask?.cancel()
+                    pending.continuation?.resume(returning: false)
+                    return
+                }
+
+                let cancelDuringRun = state.withLock { s -> (
+                    continuation: CheckedContinuation<Bool, Never>?,
+                    timeoutTask: Task<Void, Never>?
+                ) in
+                    s.isLaunched = true
+                    if s.cancelRequested, !s.hasExited {
+                        if process.isRunning {
+                            process.terminate()
+                        }
+                        guard !s.hasResumed else { return (nil, nil) }
+                        s.hasResumed = true
+                        let c = s.continuation
+                        let t = s.timeoutTask
+                        s.continuation = nil
+                        s.timeoutTask = nil
+                        return (c, t)
+                    }
+                    return (nil, nil)
+                }
+                cancelDuringRun.timeoutTask?.cancel()
+                cancelDuringRun.continuation?.resume(returning: false)
             }
+        } onCancel: {
+            let pending = state.withLock { s -> (
+                continuation: CheckedContinuation<Bool, Never>?,
+                timeoutTask: Task<Void, Never>?
+            ) in
+                s.cancelRequested = true
+                if s.isLaunched, !s.hasExited, let proc = s.process?.value, proc.isRunning {
+                    proc.terminate()
+                }
+                guard !s.hasResumed else { return (nil, nil) }
+                s.hasResumed = true
+                let c = s.continuation
+                let t = s.timeoutTask
+                s.continuation = nil
+                s.timeoutTask = nil
+                return (c, t)
+            }
+            pending.timeoutTask?.cancel()
+            pending.continuation?.resume(returning: false)
         }
     }
 
