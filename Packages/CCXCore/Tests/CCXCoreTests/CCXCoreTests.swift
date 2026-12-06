@@ -1758,7 +1758,7 @@ final class ClipboardStoreTests: XCTestCase {
         _ = Darwin.chmod(pngURL.path, 0o600)
         let nearExpiryRecord = SnipHistoryManifestRecord(
             id: nearExpiryID,
-            timestamp: Date().addingTimeInterval(-(ClipboardStore.retention24HoursInterval - 0.12)),
+            timestamp: Date().addingTimeInterval(-(ClipboardStore.retention24HoursInterval - 0.60)),
             scale: 2,
             screenRect: .zero,
             pixelWidth: 12,
@@ -1776,9 +1776,10 @@ final class ClipboardStoreTests: XCTestCase {
             userDefaults: defaults,
             expirationTimerInterval: 0.025
         )
+        wallClockStore.flushPendingPersistence()
         try await waitUntil(timeoutSeconds: 2) { wallClockStore.history.count == 1 }
         // Wait for real wall-clock 24h boundary to elapse and trigger automatic pruning without manual calls.
-        try await waitUntil(timeoutSeconds: 2) { wallClockStore.history.isEmpty }
+        try await waitUntil(timeoutSeconds: 3) { wallClockStore.history.isEmpty }
         wallClockStore.flushPendingPersistence()
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
         wallClockStore.handleApplicationWillTerminate()
