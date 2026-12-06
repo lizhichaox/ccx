@@ -5,7 +5,8 @@ import os
 
 extension AppUpdateManager {
     internal func scheduleSilentInstallIfIdle() {
-        guard automaticallyChecksForUpdates,
+        guard hasValidCurrentVersion,
+              automaticallyChecksForUpdates,
               case .readyToInstall(let release) = state,
               let prepared = preparedUpdate,
               prepared.release.version == release.version,
@@ -176,7 +177,7 @@ extension AppUpdateManager {
         autoInstallImmediately: Bool,
         silentFailure: Bool
     ) async {
-        guard !Task.isCancelled, activeTaskID == taskID else { return }
+        guard hasValidCurrentVersion, !Task.isCancelled, activeTaskID == taskID else { return }
         guard release.version > currentVersion else {
             clearPreparedUpdate()
             state = .upToDate(checkedAt: Date())
@@ -188,6 +189,7 @@ extension AppUpdateManager {
         let userAgent = self.userAgent
         let currentBundleID = self.currentBundleID
         let currentTeamIDProvider = self.currentTeamIDProvider
+        let manifestSigningPublicKeyBase64 = self.manifestSigningPublicKeyBase64
         let extractHandler = self.extractHandler
         let verifyHandler = self.verifyHandler
 
@@ -216,6 +218,23 @@ extension AppUpdateManager {
                 userAgent: userAgent
             )
             try Task.checkCancellation()
+
+            if let manifestSigningPublicKeyBase64 {
+                guard let signatureURL = release.checksumsSignatureDownloadURL else {
+                    throw AppUpdateError.manifestSignatureInvalid
+                }
+                let signatureData = try await transport.fetchData(
+                    from: signatureURL,
+                    maxBytes: AppUpdateManifestVerifier.maxSignatureBytes,
+                    userAgent: userAgent
+                )
+                try Task.checkCancellation()
+                try AppUpdateManifestVerifier.verifyDetachedSignature(
+                    manifestData: checksumsData,
+                    signatureData: signatureData,
+                    publicKeyBase64: manifestSigningPublicKeyBase64
+                )
+            }
 
             guard let checksumsText = String(data: checksumsData, encoding: .utf8),
                   let expectedSHA256 = AppUpdateChecksumVerifier.parseExpectedSHA256(
@@ -362,6 +381,17 @@ extension AppUpdateManager {
     }
 
     internal func performCheckForUpdates(userInitiated: Bool, now: Date) {
+        guard hasValidCurrentVersion else {
+            if userInitiated {
+                let message = AppUpdateError.invalidBundleMetadata.errorDescription
+                    ?? AppUpdateInstaller.Messages.genericUpdateFailed
+                state = .failed(message: message, release: nil)
+                onUserFacingError?(message)
+            } else {
+                state = .idle
+            }
+            return
+        }
         switch state {
         case .downloading, .verifying, .installing:
             return
@@ -422,6 +452,7 @@ extension AppUpdateManager {
                        prepared.release.version == release.version,
                        prepared.release.zipDownloadURL == release.zipDownloadURL,
                        prepared.release.checksumsDownloadURL == release.checksumsDownloadURL,
+                       prepared.release.checksumsSignatureDownloadURL == release.checksumsSignatureDownloadURL,
                        FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
                     {
                         self.preparedUpdate = PreparedUpdate(

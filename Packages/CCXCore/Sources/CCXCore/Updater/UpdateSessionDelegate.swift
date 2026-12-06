@@ -53,7 +53,8 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
     }
 
     public func fetchData(from url: URL, maxBytes: Int, userAgent: String) async throws -> Data {
-        guard AppUpdateURLPolicy.isAllowedDownloadURL(url) else {
+        let allowGitHubAPIHost = url.host?.lowercased() == "api.github.com"
+        guard Self.isAllowedRequestURL(url, destinationURL: nil, allowGitHubAPIHost: allowGitHubAPIHost) else {
             throw AppUpdateError.untrustedURL
         }
         guard maxBytes > 0 else {
@@ -64,6 +65,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
         return try await runStreamingRequest(
             request: request,
             destinationURL: nil,
+            allowGitHubAPIHost: allowGitHubAPIHost,
             maxBytes: Int64(maxBytes),
             expectedBytesHint: nil,
             onProgress: nil
@@ -95,7 +97,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
         userAgent: String,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws {
-        guard AppUpdateURLPolicy.isAllowedDownloadURL(url) else {
+        guard Self.isAllowedRequestURL(url, destinationURL: destinationURL, allowGitHubAPIHost: false) else {
             throw AppUpdateError.untrustedURL
         }
         guard maxBytes > 0 else {
@@ -106,10 +108,32 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
         _ = try await runStreamingRequest(
             request: request,
             destinationURL: destinationURL,
+            allowGitHubAPIHost: false,
             maxBytes: maxBytes,
             expectedBytesHint: expectedBytesHint,
             onProgress: onProgress
         )
+    }
+
+    /// Validates an initial, redirected, or final response URL according to request purpose:
+    /// - File downloads (`destinationURL != nil`) and non-API metadata fetches (`SHA256SUMS.txt` /
+    ///   `SHA256SUMS.txt.sig`, where `allowGitHubAPIHost == false`) must satisfy
+    ///   `isAllowedRepoReleaseURL(..., requireGitHubHost: false)`, forbidding redirects to
+    ///   `api.github.com` or other GitHub repositories.
+    /// - GitHub Release API calls (`allowGitHubAPIHost == true`) allow `api.github.com` and
+    ///   repository-scoped `github.com` release URLs.
+    internal static func isAllowedRequestURL(
+        _ url: URL,
+        destinationURL: URL?,
+        allowGitHubAPIHost: Bool
+    ) -> Bool {
+        if destinationURL != nil || !allowGitHubAPIHost {
+            return AppUpdateURLPolicy.isAllowedRepoReleaseURL(url, requireGitHubHost: false)
+        }
+        if url.host?.lowercased() == "github.com" {
+            return AppUpdateURLPolicy.isAllowedRepoReleaseURL(url, requireGitHubHost: true)
+        }
+        return AppUpdateURLPolicy.isAllowedDownloadURL(url)
     }
 
     private func makeRequest(url: URL, userAgent: String) -> URLRequest {
@@ -133,6 +157,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
     private func runStreamingRequest(
         request: URLRequest,
         destinationURL: URL?,
+        allowGitHubAPIHost: Bool,
         maxBytes: Int64,
         expectedBytesHint: Int64?,
         onProgress: (@Sendable (Double) -> Void)?
@@ -143,6 +168,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
             try await withCheckedThrowingContinuation { continuation in
                 let delegate = StreamingUpdateSessionDelegate(
                     destinationURL: destinationURL,
+                    allowGitHubAPIHost: allowGitHubAPIHost,
                     maxBytes: maxBytes,
                     expectedBytesHint: expectedBytesHint,
                     onProgress: onProgress,
@@ -204,6 +230,7 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
     }
 
     private let destinationURL: URL?
+    private let allowGitHubAPIHost: Bool
     private let maxBytes: Int64
     private let expectedBytesHint: Int64?
     private let onProgress: (@Sendable (Double) -> Void)?
@@ -213,12 +240,14 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
 
     init(
         destinationURL: URL?,
+        allowGitHubAPIHost: Bool,
         maxBytes: Int64,
         expectedBytesHint: Int64?,
         onProgress: (@Sendable (Double) -> Void)?,
         continuation: CheckedContinuation<Data, Error>
     ) {
         self.destinationURL = destinationURL
+        self.allowGitHubAPIHost = allowGitHubAPIHost && destinationURL == nil
         self.maxBytes = maxBytes
         self.expectedBytesHint = expectedBytesHint
         self.onProgress = onProgress
@@ -258,13 +287,11 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
 
         let targetAllowed: Bool
         if let targetURL = request.url {
-            if destinationURL != nil {
-                targetAllowed = AppUpdateURLPolicy.isAllowedRepoReleaseURL(targetURL, requireGitHubHost: false)
-            } else if targetURL.host?.lowercased() == "github.com" {
-                targetAllowed = AppUpdateURLPolicy.isAllowedRepoReleaseURL(targetURL, requireGitHubHost: true)
-            } else {
-                targetAllowed = AppUpdateURLPolicy.isAllowedDownloadURL(targetURL)
-            }
+            targetAllowed = URLSessionAppUpdateTransport.isAllowedRequestURL(
+                targetURL,
+                destinationURL: destinationURL,
+                allowGitHubAPIHost: allowGitHubAPIHost
+            )
         } else {
             targetAllowed = false
         }
@@ -293,7 +320,13 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
             return
         }
 
-        if let finalURL = http.url, !AppUpdateURLPolicy.isAllowedDownloadURL(finalURL) {
+        guard let finalURL = http.url,
+              URLSessionAppUpdateTransport.isAllowedRequestURL(
+                  finalURL,
+                  destinationURL: destinationURL,
+                  allowGitHubAPIHost: allowGitHubAPIHost
+              )
+        else {
             fail(task: dataTask, error: .untrustedURL, completionHandler: completionHandler)
             return
         }

@@ -73,13 +73,159 @@ public enum AppCodeSignatureVerifier {
         return "anchor apple generic and identifier \"\(bundleID)\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"\(teamID)\""
     }
 
+    /// Raw `CSSMERR_TP_CERT_REVOKED` status value (`-2147409652`) checked without referencing
+    /// deprecated CSSM C headers under `-warnings-as-errors`.
+    internal static let cssmCertRevokedStatus: OSStatus = -2_147_409_652
+
+    /// Entitlement keys explicitly permitted on verified CCX update bundles.
+    /// Any other entitlement key (including debug/Hardened Runtime escape entitlements such as
+    /// `com.apple.security.get-task-allow`, `com.apple.security.cs.disable-library-validation`,
+    /// `com.apple.security.cs.allow-dyld-environment-variables`,
+    /// `com.apple.security.cs.allow-unsigned-executable-memory`, or `com.apple.security.cs.allow-jit`)
+    /// is rejected fail-closed.
+    public static let allowedEntitlementKeys: Set<String> = [
+        "com.apple.security.device.audio-input",
+        "com.apple.security.app-sandbox",
+    ]
+
+    /// Enforces CCX's strict entitlement allowlist on a parsed entitlements dictionary.
+    ///
+    /// Permits only:
+    /// - `com.apple.security.device.audio-input`: strict boolean (`CFBoolean`)
+    /// - `com.apple.security.app-sandbox`: strict boolean `false`
+    public static func validateEntitlements(_ entitlements: [String: Any]?) throws {
+        guard let entitlements else { return }
+        for (key, value) in entitlements {
+            switch key {
+            case "com.apple.security.device.audio-input":
+                guard extractStrictBool(value) != nil else {
+                    throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+                }
+            case "com.apple.security.app-sandbox":
+                guard extractStrictBool(value) == false else {
+                    throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+                }
+            default:
+                throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+            }
+        }
+    }
+
+    /// Returns `true` when `status` indicates explicit certificate or notarization revocation.
+    internal static func isExplicitRevocationStatus(_ status: OSStatus) -> Bool {
+        status == errSecCertificateRevoked
+            || status == errSecCSRevokedNotarization
+            || status == errSSLPeerCertRevoked
+            || status == cssmCertRevokedStatus
+    }
+
+    /// Returns `true` when `status` reflects an unreachable network or incomplete online
+    /// OCSP/CRL revocation probe (never matching explicit revocation or cryptographic errors).
+    internal static func isOfflineRevocationProbeStatus(_ status: OSStatus) -> Bool {
+        switch status {
+        case errSecIncompleteCertRevocationCheck,
+             errSecNetworkFailure,
+             errSecOCSPUnavailable,
+             errSecCRLServerDown,
+             errSecCRLNotFound,
+             errSecInvalidNetworkAddress,
+             errSSLNetworkTimeout:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Evaluates the result of a revocation-enforced signature check: fails closed on explicit
+    /// revocation or cryptographic failures, and runs `offlineFallback` only when the revocation
+    /// probe itself failed due to offline/network-unavailable conditions.
+    internal static func evaluateRevocationCheckStatus(
+        _ status: OSStatus,
+        offlineFallback: () -> OSStatus
+    ) throws {
+        if status == errSecSuccess {
+            return
+        }
+        if isExplicitRevocationStatus(status) {
+            throw AppUpdateError.signatureVerificationFailed(status)
+        }
+        if isOfflineRevocationProbeStatus(status) {
+            let offlineStatus = offlineFallback()
+            guard offlineStatus == errSecSuccess else {
+                throw AppUpdateError.signatureVerificationFailed(offlineStatus)
+            }
+            return
+        }
+        throw AppUpdateError.signatureVerificationFailed(status)
+    }
+
+    /// Validates signing metadata extracted from `SecCodeCopySigningInformation`:
+    /// identifier, Team ID, Hardened Runtime flag, trusted secure timestamp, sealed `Info.plist`,
+    /// and strict entitlements allowlist.
+    internal static func validateSigningInformation(
+        _ signingInfo: [String: Any],
+        expectedBundleID: String,
+        expectedVersion: AppSemanticVersion,
+        expectedTeamID: String,
+        expectedExecutableName: String
+    ) throws {
+        guard let signedIdentifier = signingInfo[kSecCodeInfoIdentifier as String] as? String,
+              signedIdentifier == expectedBundleID,
+              let signedTeamID = signingInfo[kSecCodeInfoTeamIdentifier as String] as? String,
+              signedTeamID == expectedTeamID,
+              let rawFlags = (signingInfo[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value,
+              (rawFlags & SecCodeSignatureFlags.runtime.rawValue) != 0,
+              (signingInfo[kSecCodeInfoTimestamp as String] as? Date) != nil,
+              let sealedPlist = signingInfo[kSecCodeInfoPList as String] as? [String: Any],
+              (sealedPlist["CFBundleIdentifier"] as? String) == expectedBundleID,
+              (sealedPlist["CFBundleShortVersionString"] as? String) == expectedVersion.description,
+              (sealedPlist["CFBundleExecutable"] as? String) == expectedExecutableName
+        else {
+            throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+        }
+
+        if let rawEntitlementsDict = signingInfo[kSecCodeInfoEntitlementsDict as String] {
+            guard let entitlementsDict = rawEntitlementsDict as? [String: Any] else {
+                throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+            }
+            try validateEntitlements(entitlementsDict)
+        } else if signingInfo[kSecCodeInfoEntitlements as String] != nil {
+            // Raw entitlement blob exists without a parseable standard dictionary -> fail closed.
+            throw AppUpdateError.signatureVerificationFailed(errSecCSReqFailed)
+        }
+    }
+
+    /// Verifies that `staticCode` satisfies Apple's `notarized` code requirement.
+    internal static func verifyNotarization(staticCode: SecStaticCode) throws {
+        var notarizedRequirement: SecRequirement?
+        let reqStatus = SecRequirementCreateWithString("notarized" as CFString, SecCSFlags(), &notarizedRequirement)
+        guard reqStatus == errSecSuccess, let notarizedRequirement else {
+            throw AppUpdateError.signatureVerificationFailed(reqStatus)
+        }
+
+        let notarizationFlags = SecCSFlags(
+            rawValue: kSecCSCheckAllArchitectures
+                | kSecCSStrictValidate
+                | kSecCSCheckNestedCode
+                | kSecCSAllowNetworkAccess
+        )
+        let status = SecStaticCodeCheckValidity(staticCode, notarizationFlags, notarizedRequirement)
+        guard status == errSecSuccess else {
+            throw AppUpdateError.signatureVerificationFailed(status)
+        }
+    }
+
     /// Verifies bundle structure, `Info.plist` metadata, Developer ID code signature across all
-    /// architectures, Team ID match, and Hardened Runtime flag for an extracted `.app` bundle.
+    /// architectures, certificate revocation (fail-closed when revoked, offline-tolerant on
+    /// unreachable revocation servers), Apple Notarization (when `requireNotarization` is `true`),
+    /// Team ID match, Hardened Runtime flag, trusted secure timestamp, and strict entitlements
+    /// allowlist for an extracted `.app` bundle.
     public static func verifyDownloadedApp(
         at appURL: URL,
         expectedBundleID: String,
         expectedVersion: AppSemanticVersion,
-        expectedTeamID: String?
+        expectedTeamID: String?,
+        requireNotarization: Bool = true
     ) throws {
         guard PrivateFileSecurity.isOwnedRealDirectory(at: appURL) else {
             throw AppUpdateError.invalidBundleMetadata
@@ -144,29 +290,49 @@ public enum AppCodeSignatureVerifier {
             throw AppUpdateError.signatureVerificationFailed(reqStatus)
         }
 
-        let checkFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
-        let validityStatus = SecStaticCodeCheckValidity(staticCode, checkFlags, requirement)
-        guard validityStatus == errSecSuccess else {
-            throw AppUpdateError.signatureVerificationFailed(validityStatus)
+        let baseFlags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode)
+        let revocationFlags = SecCSFlags(
+            rawValue: baseFlags.rawValue
+                | SecCSFlags.enforceRevocationChecks.rawValue
+                | kSecCSAllowNetworkAccess
+        )
+        let offlineFlags = SecCSFlags(
+            rawValue: baseFlags.rawValue | SecCSFlags.noNetworkAccess.rawValue
+        )
+
+        let revocationStatus = SecStaticCodeCheckValidity(staticCode, revocationFlags, requirement)
+        try evaluateRevocationCheckStatus(revocationStatus) {
+            SecStaticCodeCheckValidity(staticCode, offlineFlags, requirement)
+        }
+
+        if requireNotarization {
+            try verifyNotarization(staticCode: staticCode)
         }
 
         var infoCF: CFDictionary?
         let infoFlags = SecCSFlags(rawValue: kSecCSSigningInformation)
         let infoStatus = SecCodeCopySigningInformation(staticCode, infoFlags, &infoCF)
         guard infoStatus == errSecSuccess,
-              let signingInfo = infoCF as? [String: Any],
-              let signedIdentifier = signingInfo[kSecCodeInfoIdentifier as String] as? String,
-              signedIdentifier == expectedBundleID,
-              let signedTeamID = signingInfo[kSecCodeInfoTeamIdentifier as String] as? String,
-              signedTeamID == expectedTeamID,
-              let rawFlags = (signingInfo[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value,
-              (rawFlags & SecCodeSignatureFlags.runtime.rawValue) != 0,
-              let sealedPlist = signingInfo[kSecCodeInfoPList as String] as? [String: Any],
-              (sealedPlist["CFBundleIdentifier"] as? String) == expectedBundleID,
-              (sealedPlist["CFBundleShortVersionString"] as? String) == expectedVersion.description,
-              (sealedPlist["CFBundleExecutable"] as? String) == executableName
+              let signingInfo = infoCF as? [String: Any]
         else {
             throw AppUpdateError.signatureVerificationFailed(infoStatus == errSecSuccess ? errSecCSReqFailed : infoStatus)
         }
+
+        try validateSigningInformation(
+            signingInfo,
+            expectedBundleID: expectedBundleID,
+            expectedVersion: expectedVersion,
+            expectedTeamID: expectedTeamID,
+            expectedExecutableName: executableName
+        )
+    }
+
+    private static func extractStrictBool(_ value: Any) -> Bool? {
+        guard let number = value as? NSNumber,
+              CFGetTypeID(number) == CFBooleanGetTypeID()
+        else {
+            return nil
+        }
+        return number.boolValue
     }
 }

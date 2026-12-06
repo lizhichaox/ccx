@@ -1,9 +1,62 @@
 import Darwin
 import Foundation
+import Security
 
 /// Manages private staging directories, archive extraction, sibling staging, and detached
 /// atomic swap-and-relaunch execution.
 public enum AppUpdateInstaller {
+    /// Minimal sanitized environment passed to `/usr/bin/ditto` and the detached `/bin/sh` swap helper.
+    public static let sanitizedProcessEnvironment: [String: String] = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "LC_ALL": "C",
+    ]
+
+    /// Detached `/bin/sh` swap script receiving all paths and designated requirement strictly as
+    /// positional arguments (`$1`..`$7`) with zero shell interpolation.
+    internal static let atomicReplaceHelperScript = """
+    pid=$1
+    staged=$2
+    target=$3
+    backup=$4
+    cleanup=$5
+    relaunch=$6
+    req=$7
+    i=0
+    while /bin/kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
+      /bin/sleep 0.1
+      i=$((i + 1))
+    done
+    if /bin/kill -0 "$pid" 2>/dev/null; then
+      /bin/rm -rf -- "$staged" "$cleanup"
+      exit 0
+    fi
+    if [ -L "$target" ] || [ ! -d "$target" ] || [ -L "$staged" ] || [ ! -d "$staged" ] || [ ! -O "$staged" ] || [ -e "$backup" ] || [ -L "$backup" ]; then
+      /bin/rm -rf -- "$staged" "$cleanup"
+      exit 1
+    fi
+    if [ -n "$req" ]; then
+      if ! /usr/bin/codesign --verify --deep --strict -R "=$req" -- "$staged" >/dev/null 2>&1; then
+        /bin/rm -rf -- "$staged" "$cleanup"
+        exit 1
+      fi
+    fi
+    if ! /bin/mv -- "$target" "$backup"; then
+      /bin/rm -rf -- "$staged" "$cleanup"
+      exit 1
+    fi
+    if ! /bin/mv -- "$staged" "$target"; then
+      /bin/mv -- "$backup" "$target" 2>/dev/null || true
+      /bin/rm -rf -- "$staged" "$cleanup"
+      exit 1
+    fi
+    /bin/rm -rf -- "$backup" "$cleanup"
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -- "$target" >/dev/null 2>&1 || true
+    if [ "$relaunch" = "1" ]; then
+      exec /usr/bin/open -- "$target"
+    fi
+    exit 0
+    """
+
     internal enum Messages {
         static var moveToApplicationsFirst: String {
             CCXL10n.text("Move CCX.app to Applications first.", zh: "请先将 CCX.app 移至「应用程序」")
@@ -189,7 +242,8 @@ public enum AppUpdateInstaller {
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", "--norsrc", "--noextattr", "--noqtn", zipPath, PrivateFileSecurity.normalizedPath(destinationDir.path)]
+        process.arguments = ["-x", "-k", "--norsrc", "--noextattr", "--noqtn", "--", zipPath, PrivateFileSecurity.normalizedPath(destinationDir.path)]
+        process.environment = Self.sanitizedProcessEnvironment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -258,19 +312,23 @@ public enum AppUpdateInstaller {
         return stagedURL
     }
 
-    /// Spawns a detached `/bin/sh` helper using positional arguments (zero shell interpolation)
-    /// that waits for `currentPID` to exit, atomically swaps the staged bundle into place with
-    /// rollback protection, refreshes LaunchServices, and optionally relaunches the updated app.
+    /// Spawns a detached `/bin/sh` helper using positional arguments (`$1`..`$7`, zero shell
+    /// interpolation) that waits for `currentPID` to exit, verifies staged ownership (`-O`) and
+    /// code signature against `designatedRequirement` (`$7`), atomically swaps the staged bundle
+    /// into place with rollback protection, refreshes LaunchServices, and optionally relaunches.
     public static func launchAtomicReplaceAndRelaunch(
         stagedSiblingAppURL: URL,
         targetAppURL: URL,
         cleanupDirectoryURL: URL,
         currentPID: Int32 = ProcessInfo.processInfo.processIdentifier,
-        relaunch: Bool = true
+        relaunch: Bool = true,
+        designatedRequirement: String? = nil
     ) throws {
         guard currentPID > 1 else {
             throw AppUpdateError.installFailed(Messages.verifyUpdateBundleFailed)
         }
+
+        let requirementArgument = try validatedDesignatedRequirementArgument(designatedRequirement)
         let stagedPath = PrivateFileSecurity.normalizedPath(stagedSiblingAppURL.path)
         let targetPath = PrivateFileSecurity.normalizedPath(targetAppURL.path)
         let cleanupPath = PrivateFileSecurity.normalizedPath(cleanupDirectoryURL.path)
@@ -334,56 +392,18 @@ public enum AppUpdateInstaller {
             parentDir.appendingPathComponent(".CCX-backup-\(UUID().uuidString).app", isDirectory: true).path
         )
 
-        let script = """
-        pid=$1
-        staged=$2
-        target=$3
-        backup=$4
-        cleanup=$5
-        relaunch=$6
-        i=0
-        while /bin/kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
-          /bin/sleep 0.1
-          i=$((i + 1))
-        done
-        if /bin/kill -0 "$pid" 2>/dev/null; then
-          /bin/rm -rf -- "$staged" "$cleanup"
-          exit 0
-        fi
-        if [ -L "$target" ] || [ ! -d "$target" ] || [ -L "$staged" ] || [ ! -d "$staged" ] || [ -e "$backup" ] || [ -L "$backup" ]; then
-          /bin/rm -rf -- "$staged" "$cleanup"
-          exit 1
-        fi
-        if ! /bin/mv -- "$target" "$backup"; then
-          /bin/rm -rf -- "$staged" "$cleanup"
-          exit 1
-        fi
-        if ! /bin/mv -- "$staged" "$target"; then
-          /bin/mv -- "$backup" "$target" 2>/dev/null || true
-          /bin/rm -rf -- "$staged" "$cleanup"
-          exit 1
-        fi
-        /bin/rm -rf -- "$backup" "$cleanup"
-        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -- "$target" >/dev/null 2>&1 || true
-        if [ "$relaunch" = "1" ]; then
-          exec /usr/bin/open -- "$target"
-        fi
-        exit 0
-        """
-
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [
-            "-c",
-            script,
-            "ccx-updater",
-            String(currentPID),
-            canonicalStagedPath,
-            canonicalTargetPath,
-            backupPath,
-            resolvedCleanupPath,
-            relaunch ? "1" : "0",
-        ]
+        process.arguments = buildAtomicReplaceHelperArguments(
+            currentPID: currentPID,
+            stagedPath: canonicalStagedPath,
+            targetPath: canonicalTargetPath,
+            backupPath: backupPath,
+            cleanupPath: resolvedCleanupPath,
+            relaunch: relaunch,
+            designatedRequirement: requirementArgument
+        )
+        process.environment = Self.sanitizedProcessEnvironment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
@@ -393,6 +413,48 @@ public enum AppUpdateInstaller {
         } catch {
             throw AppUpdateError.installFailed(Messages.startUpdaterHelperFailed)
         }
+    }
+
+    internal static func buildAtomicReplaceHelperArguments(
+        currentPID: Int32,
+        stagedPath: String,
+        targetPath: String,
+        backupPath: String,
+        cleanupPath: String,
+        relaunch: Bool,
+        designatedRequirement: String
+    ) -> [String] {
+        [
+            "-c",
+            atomicReplaceHelperScript,
+            "ccx-updater",
+            String(currentPID),
+            stagedPath,
+            targetPath,
+            backupPath,
+            cleanupPath,
+            relaunch ? "1" : "0",
+            designatedRequirement,
+        ]
+    }
+
+    private static func validatedDesignatedRequirementArgument(_ designatedRequirement: String?) throws -> String {
+        guard let designatedRequirement else {
+            return ""
+        }
+        guard !designatedRequirement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !designatedRequirement.hasPrefix("="),
+              !designatedRequirement.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            throw AppUpdateError.installFailed(Messages.verifyUpdateBundleFailed)
+        }
+        var compiledRequirement: SecRequirement?
+        guard SecRequirementCreateWithString(designatedRequirement as CFString, SecCSFlags(), &compiledRequirement) == errSecSuccess,
+              compiledRequirement != nil
+        else {
+            throw AppUpdateError.installFailed(Messages.verifyUpdateBundleFailed)
+        }
+        return designatedRequirement
     }
 
     private static func isStrictlyInsideUpdatesRoot(path: String) -> Bool {

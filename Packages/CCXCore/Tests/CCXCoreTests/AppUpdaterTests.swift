@@ -1,7 +1,9 @@
 import AppKit
+import Compression
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 @testable import CCXCore
 import XCTest
 
@@ -867,6 +869,7 @@ final class AppUpdaterTests: XCTestCase {
             .networkUnavailable,
             .missingReleaseAssets,
             .missingChecksumEntry,
+            .manifestSignatureInvalid,
             .checksumMismatch,
             .extractionFailed,
             .invalidBundleMetadata,
@@ -2439,5 +2442,951 @@ final class AppUpdaterTests: XCTestCase {
 
         XCTAssertTrue(extractSawIntactDirectory.value)
         XCTAssertFalse(FileManager.default.fileExists(atPath: stagingDir.path))
+    }
+
+    // MARK: 13. Phase 4 Supply-Chain Security Hardening Tests
+
+    private struct AdvancedZipEntry {
+        let name: String
+        let payload: Data
+        let compressionMethod: UInt16
+        let uncompressedSize: UInt32
+        let compressedSize: UInt32
+        let versionMadeBy: UInt16
+        let externalAttributes: UInt32
+        let lfhExtra: Data
+        let cdExtra: Data
+
+        init(
+            name: String,
+            payload: Data = Data(),
+            compressionMethod: UInt16 = 0,
+            uncompressedSize: UInt32? = nil,
+            compressedSize: UInt32? = nil,
+            versionMadeBy: UInt16 = (3 << 8) | 20,
+            unixMode: UInt16 = UInt16(S_IFREG) | 0o644,
+            lfhExtra: Data = Data(),
+            cdExtra: Data = Data()
+        ) {
+            self.name = name
+            self.payload = payload
+            self.compressionMethod = compressionMethod
+            self.uncompressedSize = uncompressedSize ?? UInt32(payload.count)
+            self.compressedSize = compressedSize ?? UInt32(payload.count)
+            self.versionMadeBy = versionMadeBy
+            self.externalAttributes = UInt32(unixMode) << 16
+            self.lfhExtra = lfhExtra
+            self.cdExtra = cdExtra
+        }
+    }
+
+    private func makeAdvancedSyntheticZipData(
+        entries: [AdvancedZipEntry],
+        leadingSlack: Data = Data(),
+        interEntrySlack: Data = Data(),
+        preCentralDirectorySlack: Data = Data(),
+        postCentralDirectorySlack: Data = Data(),
+        overrideLocalOffsets: [Int: UInt32] = [:]
+    ) -> Data {
+        var data = Data()
+        data.append(leadingSlack)
+        var centralDirectory = Data()
+
+        func appendUInt16LE(_ value: UInt16, to target: inout Data) {
+            target.append(UInt8(value & 0xFF))
+            target.append(UInt8((value >> 8) & 0xFF))
+        }
+
+        func appendUInt32LE(_ value: UInt32, to target: inout Data) {
+            target.append(UInt8(value & 0xFF))
+            target.append(UInt8((value >> 8) & 0xFF))
+            target.append(UInt8((value >> 16) & 0xFF))
+            target.append(UInt8((value >> 24) & 0xFF))
+        }
+
+        for (index, entry) in entries.enumerated() {
+            if index > 0 && !interEntrySlack.isEmpty {
+                data.append(interEntrySlack)
+            }
+            let nameBytes = Data(entry.name.utf8)
+            let localHeaderOffset = overrideLocalOffsets[index] ?? UInt32(data.count)
+
+            if overrideLocalOffsets[index] == nil {
+                appendUInt32LE(0x0403_4B50, to: &data)
+                appendUInt16LE(20, to: &data)
+                appendUInt16LE(0, to: &data)
+                appendUInt16LE(entry.compressionMethod, to: &data)
+                appendUInt16LE(0, to: &data)
+                appendUInt16LE(0, to: &data)
+                appendUInt32LE(0, to: &data)
+                appendUInt32LE(entry.compressedSize, to: &data)
+                appendUInt32LE(entry.uncompressedSize, to: &data)
+                appendUInt16LE(UInt16(nameBytes.count), to: &data)
+                appendUInt16LE(UInt16(entry.lfhExtra.count), to: &data)
+                data.append(nameBytes)
+                data.append(entry.lfhExtra)
+                data.append(entry.payload)
+            }
+
+            appendUInt32LE(0x0201_4B50, to: &centralDirectory)
+            appendUInt16LE(entry.versionMadeBy, to: &centralDirectory)
+            appendUInt16LE(20, to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt16LE(entry.compressionMethod, to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt32LE(0, to: &centralDirectory)
+            appendUInt32LE(entry.compressedSize, to: &centralDirectory)
+            appendUInt32LE(entry.uncompressedSize, to: &centralDirectory)
+            appendUInt16LE(UInt16(nameBytes.count), to: &centralDirectory)
+            appendUInt16LE(UInt16(entry.cdExtra.count), to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt16LE(0, to: &centralDirectory)
+            appendUInt32LE(entry.externalAttributes, to: &centralDirectory)
+            appendUInt32LE(localHeaderOffset, to: &centralDirectory)
+            centralDirectory.append(nameBytes)
+            centralDirectory.append(entry.cdExtra)
+        }
+
+        data.append(preCentralDirectorySlack)
+        let cdOffset = UInt32(data.count)
+        let cdSize = UInt32(centralDirectory.count)
+        data.append(centralDirectory)
+        data.append(postCentralDirectorySlack)
+
+        let entryCount = UInt16(entries.count)
+        appendUInt32LE(0x0605_4B50, to: &data)
+        appendUInt16LE(0, to: &data)
+        appendUInt16LE(0, to: &data)
+        appendUInt16LE(entryCount, to: &data)
+        appendUInt16LE(entryCount, to: &data)
+        appendUInt32LE(cdSize, to: &data)
+        appendUInt32LE(cdOffset, to: &data)
+        appendUInt16LE(0, to: &data)
+        return data
+    }
+
+    private func rawDeflateCompress(_ input: Data) throws -> Data {
+        let capacity = max(input.count + 1024, 1024)
+        var output = [UInt8](repeating: 0, count: capacity)
+        let compressedCount = input.withUnsafeBytes { rawBuffer -> Int in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return compression_encode_buffer(
+                &output,
+                capacity,
+                base,
+                input.count,
+                nil,
+                COMPRESSION_ZLIB
+            )
+        }
+        XCTAssertGreaterThan(compressedCount, 0)
+        return Data(output.prefix(compressedCount))
+    }
+
+    private func makeExtraField(headerID: UInt16, body: [UInt8]) -> Data {
+        var extra = Data()
+        extra.append(UInt8(headerID & 0xFF))
+        extra.append(UInt8((headerID >> 8) & 0xFF))
+        let len = UInt16(body.count)
+        extra.append(UInt8(len & 0xFF))
+        extra.append(UInt8((len >> 8) & 0xFF))
+        extra.append(contentsOf: body)
+        return extra
+    }
+
+    private func makeAdHocSignedDummyApp(at appURL: URL, bundleID: String, version: String = "0.5.0") throws {
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSURL, withIntermediateDirectories: true)
+
+        let execURL = macOSURL.appendingPathComponent("CCX")
+        try Data("#!/bin/sh\necho ccx\n".utf8).write(to: execURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": bundleID,
+            "CFBundleShortVersionString": version,
+            "CFBundleExecutable": "CCX",
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: contentsURL.appendingPathComponent("Info.plist"))
+
+        let codesign = Process()
+        codesign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        codesign.arguments = ["--force", "--sign", "-", "--identifier", bundleID, appURL.path]
+        codesign.environment = AppUpdateInstaller.sanitizedProcessEnvironment
+        try codesign.run()
+        codesign.waitUntilExit()
+        XCTAssertEqual(codesign.terminationStatus, 0)
+    }
+
+    func testEntitlementsAllowlistAndSigningInformationValidation() throws {
+        // Allowed combinations pass
+        XCTAssertNoThrow(try AppCodeSignatureVerifier.validateEntitlements(nil))
+        XCTAssertNoThrow(try AppCodeSignatureVerifier.validateEntitlements([:]))
+        XCTAssertNoThrow(try AppCodeSignatureVerifier.validateEntitlements([
+            "com.apple.security.device.audio-input": true,
+        ]))
+        XCTAssertNoThrow(try AppCodeSignatureVerifier.validateEntitlements([
+            "com.apple.security.device.audio-input": true,
+            "com.apple.security.app-sandbox": false,
+        ]))
+        XCTAssertNoThrow(try AppCodeSignatureVerifier.validateEntitlements([
+            "com.apple.security.device.audio-input": false,
+            "com.apple.security.app-sandbox": false,
+        ]))
+
+        // Forbidden / dangerous / unexpected entitlements fail closed
+        let rejectedEntitlementDicts: [[String: Any]] = [
+            ["com.apple.security.get-task-allow": true],
+            ["com.apple.security.get-task-allow": false],
+            ["com.apple.security.cs.disable-library-validation": true],
+            ["com.apple.security.cs.allow-dyld-environment-variables": true],
+            ["com.apple.security.cs.allow-unsigned-executable-memory": true],
+            ["com.apple.security.cs.allow-jit": true],
+            ["com.apple.security.app-sandbox": true],
+            ["com.apple.security.device.audio-input": NSNumber(value: 1)],
+            ["com.apple.security.device.audio-input": "true"],
+            ["com.apple.security.app-sandbox": NSNumber(value: 0)],
+            [
+                "com.apple.security.device.audio-input": true,
+                "com.example.unexpected-entitlement": true,
+            ],
+        ]
+        for dict in rejectedEntitlementDicts {
+            XCTAssertThrowsError(try AppCodeSignatureVerifier.validateEntitlements(dict)) { error in
+                XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSReqFailed))
+            }
+        }
+
+        // Full signing-info validation (timestamp, Hardened Runtime, sealed plist, entitlements)
+        let validSigningInfo: [String: Any] = [
+            kSecCodeInfoIdentifier as String: "com.lizhichaox.ccx",
+            kSecCodeInfoTeamIdentifier as String: "AB12CD34EF",
+            kSecCodeInfoFlags as String: NSNumber(value: SecCodeSignatureFlags.runtime.rawValue),
+            kSecCodeInfoTimestamp as String: Date(),
+            kSecCodeInfoPList as String: [
+                "CFBundleIdentifier": "com.lizhichaox.ccx",
+                "CFBundleShortVersionString": "0.13.0",
+                "CFBundleExecutable": "CCX",
+            ],
+            kSecCodeInfoEntitlementsDict as String: [
+                "com.apple.security.device.audio-input": true,
+                "com.apple.security.app-sandbox": false,
+            ],
+        ]
+        XCTAssertNoThrow(
+            try AppCodeSignatureVerifier.validateSigningInformation(
+                validSigningInfo,
+                expectedBundleID: "com.lizhichaox.ccx",
+                expectedVersion: AppSemanticVersion(major: 0, minor: 13, patch: 0),
+                expectedTeamID: "AB12CD34EF",
+                expectedExecutableName: "CCX"
+            )
+        )
+
+        // Missing secure timestamp must fail closed
+        var missingTimestamp = validSigningInfo
+        missingTimestamp.removeValue(forKey: kSecCodeInfoTimestamp as String)
+        XCTAssertThrowsError(
+            try AppCodeSignatureVerifier.validateSigningInformation(
+                missingTimestamp,
+                expectedBundleID: "com.lizhichaox.ccx",
+                expectedVersion: AppSemanticVersion(major: 0, minor: 13, patch: 0),
+                expectedTeamID: "AB12CD34EF",
+                expectedExecutableName: "CCX"
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSReqFailed))
+        }
+
+        // Embedded get-task-allow entitlement must fail closed
+        var debugEntitlementInfo = validSigningInfo
+        debugEntitlementInfo[kSecCodeInfoEntitlementsDict as String] = [
+            "com.apple.security.device.audio-input": true,
+            "com.apple.security.get-task-allow": true,
+        ]
+        XCTAssertThrowsError(
+            try AppCodeSignatureVerifier.validateSigningInformation(
+                debugEntitlementInfo,
+                expectedBundleID: "com.lizhichaox.ccx",
+                expectedVersion: AppSemanticVersion(major: 0, minor: 13, patch: 0),
+                expectedTeamID: "AB12CD34EF",
+                expectedExecutableName: "CCX"
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSReqFailed))
+        }
+
+        // Raw unparseable entitlement blob without entitlements dictionary must fail closed
+        var rawOnlyEntitlementInfo = validSigningInfo
+        rawOnlyEntitlementInfo.removeValue(forKey: kSecCodeInfoEntitlementsDict as String)
+        rawOnlyEntitlementInfo[kSecCodeInfoEntitlements as String] = Data("malformed".utf8)
+        XCTAssertThrowsError(
+            try AppCodeSignatureVerifier.validateSigningInformation(
+                rawOnlyEntitlementInfo,
+                expectedBundleID: "com.lizhichaox.ccx",
+                expectedVersion: AppSemanticVersion(major: 0, minor: 13, patch: 0),
+                expectedTeamID: "AB12CD34EF",
+                expectedExecutableName: "CCX"
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSReqFailed))
+        }
+    }
+
+    func testRevocationStatusEvaluationAndNotarizationRequirement() throws {
+        // 1. Success passes without running offline fallback
+        var fallbackCalls = 0
+        XCTAssertNoThrow(
+            try AppCodeSignatureVerifier.evaluateRevocationCheckStatus(errSecSuccess) {
+                fallbackCalls += 1
+                return errSecSuccess
+            }
+        )
+        XCTAssertEqual(fallbackCalls, 0)
+
+        // 2. Explicit revocation statuses ALWAYS fail closed and NEVER fall back to offline
+        for revokedStatus in [
+            errSecCertificateRevoked,
+            errSecCSRevokedNotarization,
+            errSSLPeerCertRevoked,
+            AppCodeSignatureVerifier.cssmCertRevokedStatus,
+        ] {
+            var calledFallback = false
+            XCTAssertThrowsError(
+                try AppCodeSignatureVerifier.evaluateRevocationCheckStatus(revokedStatus) {
+                    calledFallback = true
+                    return errSecSuccess
+                }
+            ) { error in
+                XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(revokedStatus))
+            }
+            XCTAssertFalse(calledFallback, "Explicit revocation status \(revokedStatus) must never fall back offline")
+        }
+
+        // 3. Offline revocation probe errors tolerate offline mode ONLY if offline validation passes
+        for offlineProbeStatus in [
+            errSecIncompleteCertRevocationCheck,
+            errSecNetworkFailure,
+            errSecOCSPUnavailable,
+            errSecCRLServerDown,
+            errSecCRLNotFound,
+        ] {
+            var calledFallback = false
+            XCTAssertNoThrow(
+                try AppCodeSignatureVerifier.evaluateRevocationCheckStatus(offlineProbeStatus) {
+                    calledFallback = true
+                    return errSecSuccess
+                }
+            )
+            XCTAssertTrue(calledFallback)
+
+            XCTAssertThrowsError(
+                try AppCodeSignatureVerifier.evaluateRevocationCheckStatus(offlineProbeStatus) {
+                    errSecCSSignatureFailed
+                }
+            ) { error in
+                XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSSignatureFailed))
+            }
+        }
+
+        // 4. Cryptographic/requirement failures fail closed without fallback
+        var cryptoFallback = false
+        XCTAssertThrowsError(
+            try AppCodeSignatureVerifier.evaluateRevocationCheckStatus(errSecCSSignatureFailed) {
+                cryptoFallback = true
+                return errSecSuccess
+            }
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .signatureVerificationFailed(errSecCSSignatureFailed))
+        }
+        XCTAssertFalse(cryptoFallback)
+
+        // 5. Real Security.framework notarization check rejects an ad-hoc signed bundle
+        let dir = try makeTempDirectory()
+        let adHocApp = dir.appendingPathComponent("CCX.app", isDirectory: true)
+        try makeAdHocSignedDummyApp(at: adHocApp, bundleID: "com.lizhichaox.ccx")
+
+        var staticCode: SecStaticCode?
+        XCTAssertEqual(SecStaticCodeCreateWithPath(adHocApp as CFURL, SecCSFlags(), &staticCode), errSecSuccess)
+        let unwrappedCode = try XCTUnwrap(staticCode)
+        XCTAssertThrowsError(try AppCodeSignatureVerifier.verifyNotarization(staticCode: unwrappedCode)) { error in
+            guard case AppUpdateError.signatureVerificationFailed(let status) = error else {
+                return XCTFail("Expected .signatureVerificationFailed, got \(error)")
+            }
+            XCTAssertNotEqual(status, errSecSuccess)
+        }
+    }
+
+    @MainActor
+    func testEd25519ManifestSignatureVerificationOptInAndFailClosedPipeline() async throws {
+        let signingKey = Curve25519.Signing.PrivateKey()
+        let publicKeyBase64 = signingKey.publicKey.rawRepresentation.base64EncodedString()
+        let otherPublicKeyBase64 = Curve25519.Signing.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+
+        let zipBytes = Data("mock-ccx-0.13.0-signed-manifest-archive".utf8)
+        let zipSHA256 = SHA256.hash(data: zipBytes).map { String(format: "%02x", $0) }.joined()
+        let checksumsData = Data("\(zipSHA256)  CCX-0.5.0-macOS-universal.zip\n".utf8)
+        let rawSignature = try signingKey.signature(for: checksumsData)
+        let sigData = Data((rawSignature.base64EncodedString() + "\n").utf8)
+
+        // 1. Direct AppUpdateManifestVerifier tests
+        XCTAssertNoThrow(
+            try AppUpdateManifestVerifier.verifyDetachedSignature(
+                manifestData: checksumsData,
+                signatureData: sigData,
+                publicKeyBase64: publicKeyBase64
+            )
+        )
+
+        var tamperedManifest = checksumsData
+        tamperedManifest[0] ^= 0x01
+        XCTAssertThrowsError(
+            try AppUpdateManifestVerifier.verifyDetachedSignature(
+                manifestData: tamperedManifest,
+                signatureData: sigData,
+                publicKeyBase64: publicKeyBase64
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .manifestSignatureInvalid)
+        }
+
+        XCTAssertThrowsError(
+            try AppUpdateManifestVerifier.verifyDetachedSignature(
+                manifestData: checksumsData,
+                signatureData: sigData,
+                publicKeyBase64: otherPublicKeyBase64
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .manifestSignatureInvalid)
+        }
+
+        XCTAssertThrowsError(
+            try AppUpdateManifestVerifier.verifyDetachedSignature(
+                manifestData: checksumsData,
+                signatureData: Data("not-valid-base64!!!".utf8),
+                publicKeyBase64: publicKeyBase64
+            )
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .manifestSignatureInvalid)
+        }
+
+        // 2. GitHubReleaseParser exposes checksumsSignatureDownloadURL when SHA256SUMS.txt.sig asset exists
+        let sigAssetURL = "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/SHA256SUMS.txt.sig"
+        let releaseJSONWithSig = try makeReleaseJSON(assets: [
+            [
+                "name": "CCX-0.5.0-macOS-universal.zip",
+                "browser_download_url": "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/CCX-0.5.0-macOS-universal.zip",
+                "size": zipBytes.count,
+            ],
+            [
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/SHA256SUMS.txt",
+                "size": checksumsData.count,
+            ],
+            [
+                "name": "SHA256SUMS.txt.sig",
+                "browser_download_url": sigAssetURL,
+                "size": sigData.count,
+            ],
+        ])
+        let parsedWithSig = try GitHubReleaseParser.parseLatestRelease(
+            data: releaseJSONWithSig,
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4)
+        )
+        guard case .updateAvailable(let infoWithSig) = parsedWithSig else {
+            return XCTFail("Expected .updateAvailable")
+        }
+        XCTAssertEqual(infoWithSig.checksumsSignatureDownloadURL?.absoluteString, sigAssetURL)
+
+        let dir = try makeTempDirectory()
+        let fakeInstalledApp = dir.appendingPathComponent("CCX.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeInstalledApp, withIntermediateDirectories: true)
+
+        // 3. Configured key + valid signature -> downloads & verifies successfully
+        let validTransport = MockAppUpdateTransport()
+        validTransport.stubFetch(url: AppUpdateURLPolicy.latestReleaseAPIURL, outcome: .data(releaseJSONWithSig))
+        validTransport.stubFetch(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/SHA256SUMS.txt")!,
+            outcome: .data(checksumsData)
+        )
+        validTransport.stubFetch(url: URL(string: sigAssetURL)!, outcome: .data(sigData))
+        validTransport.stubDownload(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/CCX-0.5.0-macOS-universal.zip")!,
+            outcome: .data(zipBytes, progressSteps: [0.5])
+        )
+
+        let validManager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            manifestSigningPublicKeyBase64: publicKeyBase64,
+            transport: validTransport,
+            extractHandler: { _, destinationDir in
+                let extracted = destinationDir.appendingPathComponent("CCX.app", isDirectory: true)
+                try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: true)
+                return extracted
+            },
+            verifyHandler: { _, _, _, _ in },
+            canInstallSilentlyNow: { false }
+        )
+        validManager.checkForUpdates(userInitiated: true)
+        await validManager.waitForActiveTask()
+        guard case .readyToInstall = validManager.state else {
+            return XCTFail("Expected .readyToInstall with valid Ed25519 manifest signature, got \(validManager.state)")
+        }
+        XCTAssertEqual(validTransport.downloadCount, 1)
+
+        // 4. Configured key + tampered signature -> fails closed BEFORE downloading ZIP (downloadCount == 0)
+        var badSig = rawSignature
+        badSig[0] ^= 0xFF
+        let tamperedTransport = MockAppUpdateTransport()
+        tamperedTransport.stubFetch(url: AppUpdateURLPolicy.latestReleaseAPIURL, outcome: .data(releaseJSONWithSig))
+        tamperedTransport.stubFetch(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/SHA256SUMS.txt")!,
+            outcome: .data(checksumsData)
+        )
+        tamperedTransport.stubFetch(
+            url: URL(string: sigAssetURL)!,
+            outcome: .data(Data(badSig.base64EncodedString().utf8))
+        )
+        tamperedTransport.stubDownload(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/CCX-0.5.0-macOS-universal.zip")!,
+            outcome: .data(zipBytes, progressSteps: [])
+        )
+
+        let tamperedManager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            manifestSigningPublicKeyBase64: publicKeyBase64,
+            transport: tamperedTransport,
+            canInstallSilentlyNow: { false }
+        )
+        tamperedManager.checkForUpdates(userInitiated: true)
+        await tamperedManager.waitForActiveTask()
+        guard case .failed(let tamperedMsg, _) = tamperedManager.state else {
+            return XCTFail("Expected .failed on tampered Ed25519 signature, got \(tamperedManager.state)")
+        }
+        XCTAssertEqual(tamperedMsg, AppUpdateError.manifestSignatureInvalid.errorDescription)
+        XCTAssertEqual(tamperedTransport.downloadCount, 0)
+
+        // 5. Configured key + missing SHA256SUMS.txt.sig asset -> fails closed BEFORE downloading ZIP
+        let missingSigTransport = MockAppUpdateTransport()
+        missingSigTransport.stubFetch(
+            url: AppUpdateURLPolicy.latestReleaseAPIURL,
+            outcome: .data(try makeReleaseJSON(tagName: "v0.5.0"))
+        )
+        missingSigTransport.stubFetch(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/SHA256SUMS.txt")!,
+            outcome: .data(checksumsData)
+        )
+        missingSigTransport.stubDownload(
+            url: URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.5.0/CCX-0.5.0-macOS-universal.zip")!,
+            outcome: .data(zipBytes, progressSteps: [])
+        )
+
+        let missingSigManager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 4, patch: 4),
+            currentBundleID: "com.lizhichaox.ccx",
+            currentBundleURL: fakeInstalledApp,
+            currentTeamIDProvider: { "TESTTEAM01" },
+            manifestSigningPublicKeyBase64: publicKeyBase64,
+            transport: missingSigTransport,
+            canInstallSilentlyNow: { false }
+        )
+        missingSigManager.checkForUpdates(userInitiated: true)
+        await missingSigManager.waitForActiveTask()
+        guard case .failed(let missingSigMsg, _) = missingSigManager.state else {
+            return XCTFail("Expected .failed when SHA256SUMS.txt.sig is missing, got \(missingSigManager.state)")
+        }
+        XCTAssertEqual(missingSigMsg, AppUpdateError.manifestSignatureInvalid.errorDescription)
+        XCTAssertEqual(missingSigTransport.downloadCount, 0)
+    }
+
+    func testArchiveValidatorDeflateBombUnicodeNFCNFDDisjointSpansSlackAndExtraFields() throws {
+        let dir = try makeTempDirectory()
+
+        // 1. Valid DEFLATE entry matching declared uncompressed size passes
+        let legitPlaintext = Data(repeating: 0x41, count: 150_000)
+        let legitDeflated = try rawDeflateCompress(legitPlaintext)
+        let validDeflateZip = dir.appendingPathComponent("valid-deflate.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(name: "CCX.app/", unixMode: UInt16(S_IFDIR) | 0o755),
+            AdvancedZipEntry(
+                name: "CCX.app/Contents/MacOS/CCX",
+                payload: legitDeflated,
+                compressionMethod: 8,
+                uncompressedSize: UInt32(legitPlaintext.count),
+                compressedSize: UInt32(legitDeflated.count)
+            ),
+        ]).write(to: validDeflateZip)
+        XCTAssertNoThrow(try AppUpdateArchiveValidator.validateZipArchive(at: validDeflateZip))
+
+        // 2. Spoofed-header DEFLATE bomb (declares 64 bytes, actually inflates to 2 MB) -> rejected
+        let bombPlaintext = Data(repeating: 0x00, count: 2 * 1024 * 1024)
+        let bombDeflated = try rawDeflateCompress(bombPlaintext)
+        let deflateBombZip = dir.appendingPathComponent("deflate-bomb.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(
+                name: "CCX.app/Contents/MacOS/CCX",
+                payload: bombDeflated,
+                compressionMethod: 8,
+                uncompressedSize: 64,
+                compressedSize: UInt32(bombDeflated.count)
+            ),
+        ]).write(to: deflateBombZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: deflateBombZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // Same DEFLATE bomb against tight archive budget throws .responseTooLarge before finishing inflation
+        XCTAssertThrowsError(
+            try AppUpdateArchiveValidator.validateZipArchive(at: deflateBombZip, maxTotalUncompressedBytes: 32_768)
+        ) { error in
+            XCTAssertEqual(error as? AppUpdateError, .responseTooLarge)
+        }
+
+        // 3. APFS NFC vs NFD Unicode duplicate shadowing -> rejected
+        let unicodeShadowZip = dir.appendingPathComponent("unicode-shadow.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(name: "CCX.app/", unixMode: UInt16(S_IFDIR) | 0o755),
+            AdvancedZipEntry(name: "CCX.app/Contents/caf\u{00E9}.txt", payload: Data("nfc".utf8)),
+            AdvancedZipEntry(name: "CCX.app/Contents/cafe\u{0301}.txt", payload: Data("nfd".utf8)),
+        ]).write(to: unicodeShadowZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: unicodeShadowZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // 4. Overlapping LFH spans (two CD entries pointing at local offset 0) -> rejected
+        let overlapZip = dir.appendingPathComponent("overlap.zip")
+        try makeAdvancedSyntheticZipData(
+            entries: [
+                AdvancedZipEntry(name: "CCX.app/Contents/a.txt", payload: Data("hello".utf8)),
+                AdvancedZipEntry(name: "CCX.app/Contents/a.txt", payload: Data("hello".utf8)),
+            ],
+            overrideLocalOffsets: [1: 0]
+        ).write(to: overlapZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: overlapZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // Overlapping span with distinct names pointing inside first entry's payload -> rejected
+        var manualOverlap = makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(name: "CCX.app/Contents/first.txt", payload: Data(repeating: 0x58, count: 64)),
+            AdvancedZipEntry(name: "CCX.app/Contents/second.txt", payload: Data("ok".utf8)),
+        ])
+        // Patch entry 1's localHeaderOffset in CD to point inside entry 0 (offset 0) so spans overlap.
+        let cdSig: [UInt8] = [0x50, 0x4B, 0x01, 0x02]
+        var cdOffsets: [Int] = []
+        for idx in 0..<(manualOverlap.count - 4) {
+            if manualOverlap[idx] == cdSig[0]
+                && manualOverlap[idx + 1] == cdSig[1]
+                && manualOverlap[idx + 2] == cdSig[2]
+                && manualOverlap[idx + 3] == cdSig[3]
+            {
+                cdOffsets.append(idx)
+            }
+        }
+        XCTAssertEqual(cdOffsets.count, 2)
+        manualOverlap[cdOffsets[1] + 42] = 0
+        manualOverlap[cdOffsets[1] + 43] = 0
+        manualOverlap[cdOffsets[1] + 44] = 0
+        manualOverlap[cdOffsets[1] + 45] = 0
+        let manualOverlapZip = dir.appendingPathComponent("overlap-distinct.zip")
+        try manualOverlap.write(to: manualOverlapZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: manualOverlapZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // 5. Unvalidated slack bytes between CD and EOCD (cdEndOffset != foundEOCDOffset) -> rejected
+        let postCDSlackZip = dir.appendingPathComponent("post-cd-slack.zip")
+        try makeAdvancedSyntheticZipData(
+            entries: [AdvancedZipEntry(name: "CCX.app/Contents/Info.plist", payload: Data("ok".utf8))],
+            postCentralDirectorySlack: Data("SLACK".utf8)
+        ).write(to: postCDSlackZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: postCDSlackZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // Unvalidated slack bytes between LFH entries or before offset 0 -> rejected
+        let interSlackZip = dir.appendingPathComponent("inter-slack.zip")
+        try makeAdvancedSyntheticZipData(
+            entries: [
+                AdvancedZipEntry(name: "CCX.app/", unixMode: UInt16(S_IFDIR) | 0o755),
+                AdvancedZipEntry(name: "CCX.app/Contents/Info.plist", payload: Data("ok".utf8)),
+            ],
+            interEntrySlack: Data("GAP".utf8)
+        ).write(to: interSlackZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: interSlackZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        // 6. Info-ZIP Unicode Path extra field (0x7075) & unknown extra fields -> rejected; safe Unix fields -> accepted
+        let unicodeExtra = makeExtraField(headerID: 0x7075, body: [0x01, 0x00, 0x00, 0x00, 0x00, 0x41])
+        let unicodeExtraZip = dir.appendingPathComponent("unicode-extra.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(
+                name: "CCX.app/Contents/Info.plist",
+                payload: Data("ok".utf8),
+                cdExtra: unicodeExtra
+            ),
+        ]).write(to: unicodeExtraZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: unicodeExtraZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        let unknownExtra = makeExtraField(headerID: 0xBEEF, body: [0x01, 0x02])
+        let unknownExtraLFHZip = dir.appendingPathComponent("unknown-lfh-extra.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(
+                name: "CCX.app/Contents/Info.plist",
+                payload: Data("ok".utf8),
+                lfhExtra: unknownExtra
+            ),
+        ]).write(to: unknownExtraLFHZip)
+        XCTAssertThrowsError(try AppUpdateArchiveValidator.validateZipArchive(at: unknownExtraLFHZip)) { error in
+            XCTAssertEqual(error as? AppUpdateError, .extractionFailed)
+        }
+
+        let allowedExtra = makeExtraField(headerID: 0x5855, body: [0, 0, 0, 0, 0, 0, 0, 0])
+            + makeExtraField(headerID: 0x5455, body: [0x01, 0, 0, 0, 0])
+            + makeExtraField(headerID: 0x7875, body: [0x01, 0x01, 0x00, 0x01, 0x00])
+        let allowedExtraZip = dir.appendingPathComponent("allowed-extra.zip")
+        try makeAdvancedSyntheticZipData(entries: [
+            AdvancedZipEntry(
+                name: "CCX.app/Contents/Info.plist",
+                payload: Data("ok".utf8),
+                lfhExtra: allowedExtra,
+                cdExtra: allowedExtra
+            ),
+        ]).write(to: allowedExtraZip)
+        XCTAssertNoThrow(try AppUpdateArchiveValidator.validateZipArchive(at: allowedExtraZip))
+    }
+
+    func testSwapHelperRequirementArgAndCodesignGuard() async throws {
+        // Verify positional $7 requirement wiring and [ -O "$staged" ] + codesign -R guard in script
+        let req = try XCTUnwrap(
+            AppCodeSignatureVerifier.buildDeveloperIDRequirementString(
+                bundleID: "com.lizhichaox.ccx",
+                teamID: "AB12CD34EF"
+            )
+        )
+        let args = AppUpdateInstaller.buildAtomicReplaceHelperArguments(
+            currentPID: 12345,
+            stagedPath: "/Applications/.CCX-update-1.app",
+            targetPath: "/Applications/CCX.app",
+            backupPath: "/Applications/.CCX-backup-1.app",
+            cleanupPath: "/tmp/CCXUpdates/update-1",
+            relaunch: true,
+            designatedRequirement: req
+        )
+        XCTAssertEqual(args.count, 10)
+        XCTAssertEqual(args[0], "-c")
+        XCTAssertEqual(args[2], "ccx-updater")
+        XCTAssertEqual(args[9], req)
+        XCTAssertTrue(AppUpdateInstaller.atomicReplaceHelperScript.contains("req=$7"))
+        XCTAssertTrue(AppUpdateInstaller.atomicReplaceHelperScript.contains("[ ! -O \"$staged\" ]"))
+        XCTAssertTrue(AppUpdateInstaller.atomicReplaceHelperScript.contains("/usr/bin/codesign --verify --deep --strict -R \"=$req\" -- \"$staged\""))
+
+        // Reject invalid/empty non-nil designatedRequirement before spawning /bin/sh
+        let dir = try makeTempDirectory()
+        let targetApp = dir.appendingPathComponent("CCX.app", isDirectory: true)
+        let stagedApp = dir.appendingPathComponent(".CCX-update-badreq.app", isDirectory: true)
+        let cleanupDir = try AppUpdateInstaller.createPrivateStagingDirectory()
+        defer { AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir) }
+        try FileManager.default.createDirectory(at: targetApp, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: stagedApp, withIntermediateDirectories: true)
+
+        for badReq in ["", "   ", "=identifier \"com.lizhichaox.ccx\"", "invalid requirement syntax ???", "identifier \"x\"\nrm -rf /"] {
+            XCTAssertThrowsError(
+                try AppUpdateInstaller.launchAtomicReplaceAndRelaunch(
+                    stagedSiblingAppURL: stagedApp,
+                    targetAppURL: targetApp,
+                    cleanupDirectoryURL: cleanupDir,
+                    currentPID: ProcessInfo.processInfo.processIdentifier,
+                    relaunch: false,
+                    designatedRequirement: badReq
+                )
+            )
+        }
+
+        // End-to-end negative test: mismatched codesign requirement must ABORT swap, keep target intact, and clean staged/cleanup
+        let failDir = try makeTempDirectory()
+        let failTarget = failDir.appendingPathComponent("CCX.app", isDirectory: true)
+        let failStaged = failDir.appendingPathComponent(".CCX-update-mismatch.app", isDirectory: true)
+        let failCleanup = try AppUpdateInstaller.createPrivateStagingDirectory()
+        defer { AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: failCleanup) }
+
+        try FileManager.default.createDirectory(at: failTarget, withIntermediateDirectories: true)
+        try Data("original-v1".utf8).write(to: failTarget.appendingPathComponent("marker.txt"))
+        try makeAdHocSignedDummyApp(at: failStaged, bundleID: "com.example.staged-app")
+
+        let sleeper1 = Process()
+        sleeper1.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper1.arguments = ["0.1"]
+        try sleeper1.run()
+
+        try AppUpdateInstaller.launchAtomicReplaceAndRelaunch(
+            stagedSiblingAppURL: failStaged,
+            targetAppURL: failTarget,
+            cleanupDirectoryURL: failCleanup,
+            currentPID: sleeper1.processIdentifier,
+            relaunch: false,
+            designatedRequirement: "identifier \"com.example.different-app\""
+        )
+        sleeper1.waitUntilExit()
+
+        let failDeadline = Date().addingTimeInterval(3.0)
+        while Date() < failDeadline {
+            if !FileManager.default.fileExists(atPath: failStaged.path)
+                && !FileManager.default.fileExists(atPath: failCleanup.path)
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failStaged.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failCleanup.path))
+        XCTAssertEqual(
+            try Data(contentsOf: failTarget.appendingPathComponent("marker.txt")),
+            Data("original-v1".utf8)
+        )
+
+        // End-to-end positive test: matching ad-hoc codesign requirement passes and completes swap
+        let passDir = try makeTempDirectory()
+        let passTarget = passDir.appendingPathComponent("CCX.app", isDirectory: true)
+        let passStaged = passDir.appendingPathComponent(".CCX-update-match.app", isDirectory: true)
+        let passCleanup = try AppUpdateInstaller.createPrivateStagingDirectory()
+        defer { AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: passCleanup) }
+
+        try FileManager.default.createDirectory(at: passTarget, withIntermediateDirectories: true)
+        try Data("old-v1".utf8).write(to: passTarget.appendingPathComponent("marker.txt"))
+        try makeAdHocSignedDummyApp(at: passStaged, bundleID: "com.example.ccx-swap-pass")
+
+        let sleeper2 = Process()
+        sleeper2.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper2.arguments = ["0.1"]
+        try sleeper2.run()
+
+        try AppUpdateInstaller.launchAtomicReplaceAndRelaunch(
+            stagedSiblingAppURL: passStaged,
+            targetAppURL: passTarget,
+            cleanupDirectoryURL: passCleanup,
+            currentPID: sleeper2.processIdentifier,
+            relaunch: false,
+            designatedRequirement: "identifier \"com.example.ccx-swap-pass\""
+        )
+        sleeper2.waitUntilExit()
+
+        let passDeadline = Date().addingTimeInterval(3.0)
+        var swapped = false
+        while Date() < passDeadline {
+            if FileManager.default.fileExists(atPath: passTarget.appendingPathComponent("Contents/Info.plist").path)
+                && !FileManager.default.fileExists(atPath: passStaged.path)
+                && !FileManager.default.fileExists(atPath: passCleanup.path)
+            {
+                swapped = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(swapped, "Expected swap helper to succeed when codesign -R matches staged bundle")
+    }
+
+    @MainActor
+    func testUnparseableCurrentVersionFailsClosedAndSigningBundleIDPreferred() async throws {
+        let transport = MockAppUpdateTransport()
+        transport.stubFetch(
+            url: AppUpdateURLPolicy.latestReleaseAPIURL,
+            outcome: .data(try makeReleaseJSON(tagName: "v0.5.0"))
+        )
+
+        let reportedErrors = AtomicBox<[String]>([])
+        let manager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: nil,
+            currentVersionStringProvider: { "not-a-semver" },
+            currentBundleID: nil,
+            currentSigningBundleIDProvider: { "com.lizhichaox.ccx.signed" },
+            transport: transport,
+            onUserFacingError: { reportedErrors.value.append($0) }
+        )
+
+        XCTAssertFalse(manager.hasValidCurrentVersion)
+        XCTAssertEqual(manager.currentBundleID, "com.lizhichaox.ccx.signed")
+
+        // Background check must no-op with zero network traffic
+        manager.checkForUpdatesInBackgroundIfDue(now: Date())
+        await manager.waitForActiveTask()
+        XCTAssertEqual(transport.fetchCount, 0)
+        XCTAssertEqual(manager.state, .idle)
+
+        // Manual check must fail closed with zero network traffic
+        manager.checkForUpdates(userInitiated: true)
+        await manager.waitForActiveTask()
+        XCTAssertEqual(transport.fetchCount, 0)
+        guard case .failed(let message, let release) = manager.state else {
+            return XCTFail("Expected .failed when current version is unparseable, got \(manager.state)")
+        }
+        XCTAssertNil(release)
+        XCTAssertEqual(message, AppUpdateError.invalidBundleMetadata.errorDescription)
+        XCTAssertEqual(reportedErrors.value, [message])
+        XCTAssertFalse(manager.applyPreparedUpdateOnQuitIfReady())
+    }
+
+    func testSessionURLPolicyAndSanitizedProcessEnvironments() async {
+        // 1. Session delegate URL policy enforces isAllowedRepoReleaseURL on file downloads and checksum fetches
+        let apiURL = URL(string: "https://api.github.com/repos/lizhichaox/ccx/releases/latest")!
+        let repoReleaseURL = URL(string: "https://github.com/lizhichaox/ccx/releases/download/v0.13.0/SHA256SUMS.txt")!
+        let cdnAssetURL = URL(string: "https://objects.githubusercontent.com/github-production-release-asset/12345")!
+        let otherRepoURL = URL(string: "https://github.com/other/repo/releases/download/v0.13.0/evil.zip")!
+        let destURL = URL(fileURLWithPath: "/tmp/CCXUpdates/test.zip")
+
+        // File download (destinationURL != nil) forbids api.github.com and other repos
+        XCTAssertTrue(URLSessionAppUpdateTransport.isAllowedRequestURL(repoReleaseURL, destinationURL: destURL, allowGitHubAPIHost: false))
+        XCTAssertTrue(URLSessionAppUpdateTransport.isAllowedRequestURL(cdnAssetURL, destinationURL: destURL, allowGitHubAPIHost: false))
+        XCTAssertFalse(URLSessionAppUpdateTransport.isAllowedRequestURL(apiURL, destinationURL: destURL, allowGitHubAPIHost: false))
+        XCTAssertFalse(URLSessionAppUpdateTransport.isAllowedRequestURL(otherRepoURL, destinationURL: destURL, allowGitHubAPIHost: false))
+
+        // Checksums / .sig fetch (destinationURL == nil, allowGitHubAPIHost == false) forbids redirects to api.github.com
+        XCTAssertTrue(URLSessionAppUpdateTransport.isAllowedRequestURL(repoReleaseURL, destinationURL: nil, allowGitHubAPIHost: false))
+        XCTAssertTrue(URLSessionAppUpdateTransport.isAllowedRequestURL(cdnAssetURL, destinationURL: nil, allowGitHubAPIHost: false))
+        XCTAssertFalse(URLSessionAppUpdateTransport.isAllowedRequestURL(apiURL, destinationURL: nil, allowGitHubAPIHost: false))
+        XCTAssertFalse(URLSessionAppUpdateTransport.isAllowedRequestURL(otherRepoURL, destinationURL: nil, allowGitHubAPIHost: false))
+
+        // Release API fetch (destinationURL == nil, allowGitHubAPIHost == true) permits api.github.com
+        XCTAssertTrue(URLSessionAppUpdateTransport.isAllowedRequestURL(apiURL, destinationURL: nil, allowGitHubAPIHost: true))
+        XCTAssertFalse(URLSessionAppUpdateTransport.isAllowedRequestURL(otherRepoURL, destinationURL: nil, allowGitHubAPIHost: true))
+
+        // 2. Sanitized minimal Process.environment on updater helpers and PermissionManager
+        let expectedEnv = [
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "LC_ALL": "C",
+        ]
+        XCTAssertEqual(AppUpdateInstaller.sanitizedProcessEnvironment, expectedEnv)
+        XCTAssertEqual(PermissionManager.sanitizedProcessEnvironment, expectedEnv)
+
+        let envVerified = await PermissionManager.runProcess(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "test \"$PATH\" = '/usr/bin:/bin:/usr/sbin:/sbin' && test \"$LC_ALL\" = 'C' && test -z \"${HOME:-}\""]
+        )
+        XCTAssertTrue(envVerified, "Child process must inherit only sanitized PATH and LC_ALL environment variables")
+
+        // 3. Internal testable resetTCCPermission rejects invalid bundle IDs without launching tccutil
+        let badResetEmpty = await PermissionManager.resetTCCPermission(.screenCapture, bundleIdentifier: "")
+        let badResetFlag = await PermissionManager.resetTCCPermission(.screenCapture, bundleIdentifier: "-com.evil.app")
+        let badResetNil = await PermissionManager.resetTCCPermission(.accessibility, bundleIdentifier: nil)
+        XCTAssertFalse(badResetEmpty)
+        XCTAssertFalse(badResetFlag)
+        XCTAssertFalse(badResetNil)
     }
 }

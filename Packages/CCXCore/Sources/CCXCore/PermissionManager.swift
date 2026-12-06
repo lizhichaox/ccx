@@ -105,9 +105,16 @@ public enum PermissionManager {
     /// clearing stale code-signature records that cause the System Settings toggle to appear enabled
     /// while `ScreenCaptureKit` continues denying access after relaunch.
     @discardableResult
-    public static func resetTCCPermission(
+    public static func resetTCCPermission(_ service: CCXTCCService) async -> Bool {
+        await resetTCCPermission(service, bundleIdentifier: Bundle.main.bundleIdentifier)
+    }
+
+    /// Testable overload allowing unit tests to supply an explicit bundle identifier while keeping
+    /// the public API strictly scoped to `Bundle.main.bundleIdentifier`.
+    @discardableResult
+    internal static func resetTCCPermission(
         _ service: CCXTCCService,
-        bundleIdentifier: String? = Bundle.main.bundleIdentifier
+        bundleIdentifier: String?
     ) async -> Bool {
         guard let bundleIdentifier, isValidBundleIdentifier(bundleIdentifier) else {
             return false
@@ -118,6 +125,12 @@ public enum PermissionManager {
         }
         return succeeded
     }
+
+    /// Minimal sanitized environment passed to `/usr/bin/tccutil` and child helper processes.
+    internal nonisolated static let sanitizedProcessEnvironment: [String: String] = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+        "LC_ALL": "C",
+    ]
 
     private struct ProcessRunState: Sendable {
         var hasResumed = false
@@ -155,10 +168,7 @@ public enum PermissionManager {
                 let process = Process()
                 process.executableURL = executableURL
                 process.arguments = arguments
-                process.environment = [
-                    "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                    "LC_ALL": "C",
-                ]
+                process.environment = Self.sanitizedProcessEnvironment
                 process.standardInput = FileHandle.nullDevice
                 process.standardOutput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice

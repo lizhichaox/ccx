@@ -113,3 +113,73 @@ public enum AppUpdateChecksumVerifier {
         return diff == 0
     }
 }
+
+/// Verifies detached base64-encoded Ed25519 signatures (`SHA256SUMS.txt.sig`) over raw
+/// `SHA256SUMS.txt` bytes using `CryptoKit.Curve25519.Signing.PublicKey`.
+public enum AppUpdateManifestVerifier {
+    public static let maxSignatureBytes = 4_096
+    public static let expectedPublicKeyLength = 32
+    public static let expectedSignatureLength = 64
+
+    /// Decodes a base64-encoded 32-byte raw Ed25519 public key.
+    public static func decodePublicKey(base64: String) throws -> Curve25519.Signing.PublicKey {
+        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let rawKey = Data(base64Encoded: trimmed),
+              rawKey.count == expectedPublicKeyLength,
+              let publicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: rawKey)
+        else {
+            throw AppUpdateError.manifestSignatureInvalid
+        }
+        return publicKey
+    }
+
+    /// Decodes a base64-encoded 64-byte detached Ed25519 signature from `SHA256SUMS.txt.sig` bytes.
+    public static func decodeSignature(from signatureData: Data) throws -> Data {
+        guard !signatureData.isEmpty,
+              signatureData.count <= maxSignatureBytes,
+              let rawText = String(data: signatureData, encoding: .utf8)
+        else {
+            throw AppUpdateError.manifestSignatureInvalid
+        }
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let rawSignature = Data(base64Encoded: trimmed),
+              rawSignature.count == expectedSignatureLength
+        else {
+            throw AppUpdateError.manifestSignatureInvalid
+        }
+        return rawSignature
+    }
+
+    /// Verifies that `signatureData` (base64 Ed25519 signature) is valid for `manifestData`
+    /// under the configured base64 Ed25519 `publicKeyBase64`, failing closed on any mismatch or
+    /// malformed key/signature encoding.
+    public static func verifyDetachedSignature(
+        manifestData: Data,
+        signatureData: Data,
+        publicKeyBase64: String
+    ) throws {
+        guard !manifestData.isEmpty else {
+            throw AppUpdateError.manifestSignatureInvalid
+        }
+        let publicKey = try decodePublicKey(base64: publicKeyBase64)
+        let signature = try decodeSignature(from: signatureData)
+        guard publicKey.isValidSignature(signature, for: manifestData) else {
+            throw AppUpdateError.manifestSignatureInvalid
+        }
+    }
+
+    /// Convenience overload accepting a base64 signature string directly.
+    public static func verifyDetachedSignature(
+        manifestData: Data,
+        signatureBase64: String,
+        publicKeyBase64: String
+    ) throws {
+        try verifyDetachedSignature(
+            manifestData: manifestData,
+            signatureData: Data(signatureBase64.utf8),
+            publicKeyBase64: publicKeyBase64
+        )
+    }
+}

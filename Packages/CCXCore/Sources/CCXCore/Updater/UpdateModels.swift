@@ -74,6 +74,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
     public let zipDownloadURL: URL
     public let zipAssetSize: Int64
     public let checksumsDownloadURL: URL
+    public let checksumsSignatureDownloadURL: URL?
     public let dmgDownloadURL: URL?
     public let releaseNotes: String
     public let publishedAt: Date?
@@ -86,6 +87,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
         zipDownloadURL: URL,
         zipAssetSize: Int64,
         checksumsDownloadURL: URL,
+        checksumsSignatureDownloadURL: URL? = nil,
         dmgDownloadURL: URL?,
         releaseNotes: String,
         publishedAt: Date?
@@ -97,6 +99,7 @@ public struct AppReleaseInfo: Equatable, Sendable {
         self.zipDownloadURL = zipDownloadURL
         self.zipAssetSize = zipAssetSize
         self.checksumsDownloadURL = checksumsDownloadURL
+        self.checksumsSignatureDownloadURL = checksumsSignatureDownloadURL
         self.dmgDownloadURL = dmgDownloadURL
         let trimmedNotes = releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedNotes.count > Self.maxReleaseNotesLength {
@@ -118,6 +121,7 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
     case networkUnavailable
     case missingReleaseAssets
     case missingChecksumEntry
+    case manifestSignatureInvalid
     case checksumMismatch
     case extractionFailed
     case invalidBundleMetadata
@@ -145,6 +149,8 @@ public enum AppUpdateError: LocalizedError, Equatable, Sendable {
             return CCXL10n.text("Release assets or checksum missing.", zh: "该版本缺少安装包或校验文件")
         case .missingChecksumEntry:
             return CCXL10n.text("SHA-256 checksum missing.", zh: "未找到 SHA-256 校验值")
+        case .manifestSignatureInvalid:
+            return CCXL10n.text("Release manifest signature invalid.", zh: "版本校验清单签名无效")
         case .checksumMismatch:
             return CCXL10n.text("SHA-256 check failed.", zh: "SHA-256 完整性校验失败")
         case .extractionFailed:

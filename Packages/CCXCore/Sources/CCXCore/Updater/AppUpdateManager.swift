@@ -71,6 +71,10 @@ public final class AppUpdateManager: ObservableObject {
                 }
                 return
             }
+            guard hasValidCurrentVersion else {
+                cancelIdleInstallTask()
+                return
+            }
             switch state {
             case .readyToInstall:
                 scheduleSilentInstallIfIdle()
@@ -110,11 +114,17 @@ public final class AppUpdateManager: ObservableObject {
     /// the detached swap helper is spawned during quit via `applyPreparedUpdateOnQuitIfReady(relaunch:)`.
     public var terminateHandler: () -> Void
 
+    /// `false` when the host app's `CFBundleShortVersionString` could not be parsed as a valid
+    /// semantic version; in that case all automatic and manual updates fail closed rather than
+    /// falling back to `0.0.0`.
+    public let hasValidCurrentVersion: Bool
+
     internal let userDefaults: UserDefaults
     internal let currentVersion: AppSemanticVersion
     internal let currentBundleID: String
     internal let currentBundleURL: URL
     internal let currentTeamIDProvider: @Sendable () -> String?
+    internal let manifestSigningPublicKeyBase64: String?
     internal let transport: any AppUpdateTransport
     internal let checkInterval: TimeInterval
     internal let idleInstallDebounceInterval: TimeInterval
@@ -151,11 +161,18 @@ public final class AppUpdateManager: ObservableObject {
     public init(
         userDefaults: UserDefaults = .standard,
         currentVersion: AppSemanticVersion? = nil,
+        currentVersionStringProvider: () -> String? = {
+            Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+        },
         currentBundleID: String? = nil,
+        currentSigningBundleIDProvider: () -> String? = {
+            AppCodeSignatureVerifier.currentAppSigningIdentity()?.bundleID
+        },
         currentBundleURL: URL? = nil,
         currentTeamIDProvider: @escaping @Sendable () -> String? = {
             AppCodeSignatureVerifier.currentAppSigningIdentity()?.teamID
         },
+        manifestSigningPublicKeyBase64: String? = nil,
         transport: any AppUpdateTransport = URLSessionAppUpdateTransport(),
         checkInterval: TimeInterval = 86_400,
         idleInstallDebounceInterval: TimeInterval = 3.0,
@@ -173,23 +190,7 @@ public final class AppUpdateManager: ObservableObject {
                 expectedTeamID: teamID
             )
         },
-        installHandler: @escaping InstallPreparedAppHandler = { verifiedAppURL, targetAppURL, cleanupDirectoryURL, relaunch in
-            let stagedURL = try AppUpdateInstaller.stageSiblingApp(
-                from: verifiedAppURL,
-                nextTo: targetAppURL
-            )
-            do {
-                try AppUpdateInstaller.launchAtomicReplaceAndRelaunch(
-                    stagedSiblingAppURL: stagedURL,
-                    targetAppURL: targetAppURL,
-                    cleanupDirectoryURL: cleanupDirectoryURL,
-                    relaunch: relaunch
-                )
-            } catch {
-                try? FileManager.default.removeItem(at: stagedURL)
-                throw error
-            }
-        },
+        installHandler: InstallPreparedAppHandler? = nil,
         canTerminateNow: @escaping @MainActor () -> Bool = { true },
         canInstallSilentlyNow: @escaping @MainActor () -> Bool = { false },
         onBlockedByActiveSession: @escaping @MainActor () -> Void = {},
@@ -200,23 +201,56 @@ public final class AppUpdateManager: ObservableObject {
 
         if let currentVersion {
             self.currentVersion = currentVersion
-        } else if let raw = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+            self.hasValidCurrentVersion = true
+        } else if let raw = currentVersionStringProvider(),
                   let parsed = AppSemanticVersion(parsing: raw) {
             self.currentVersion = parsed
+            self.hasValidCurrentVersion = true
         } else {
             self.currentVersion = AppSemanticVersion(major: 0, minor: 0, patch: 0)
+            self.hasValidCurrentVersion = false
         }
 
-        self.currentBundleID = currentBundleID ?? Bundle.main.bundleIdentifier ?? "com.lizhichaox.ccx"
+        let resolvedBundleID = currentBundleID
+            ?? currentSigningBundleIDProvider()
+            ?? Bundle.main.bundleIdentifier
+            ?? "com.lizhichaox.ccx"
+        self.currentBundleID = resolvedBundleID
         self.currentBundleURL = currentBundleURL ?? Bundle.main.bundleURL
         self.currentTeamIDProvider = currentTeamIDProvider
+        self.manifestSigningPublicKeyBase64 = manifestSigningPublicKeyBase64
         self.transport = transport
         self.checkInterval = checkInterval
         self.idleInstallDebounceInterval = max(0, idleInstallDebounceInterval)
         self.installEligibilityProvider = installEligibilityProvider
         self.extractHandler = extractHandler
         self.verifyHandler = verifyHandler
-        self.installHandler = installHandler
+        self.installHandler = installHandler ?? { verifiedAppURL, targetAppURL, cleanupDirectoryURL, relaunch in
+            guard let teamID = currentTeamIDProvider(),
+                  let designatedRequirement = AppCodeSignatureVerifier.buildDeveloperIDRequirementString(
+                      bundleID: resolvedBundleID,
+                      teamID: teamID
+                  )
+            else {
+                throw AppUpdateError.unsignedCurrentApp
+            }
+            let stagedURL = try AppUpdateInstaller.stageSiblingApp(
+                from: verifiedAppURL,
+                nextTo: targetAppURL
+            )
+            do {
+                try AppUpdateInstaller.launchAtomicReplaceAndRelaunch(
+                    stagedSiblingAppURL: stagedURL,
+                    targetAppURL: targetAppURL,
+                    cleanupDirectoryURL: cleanupDirectoryURL,
+                    relaunch: relaunch,
+                    designatedRequirement: designatedRequirement
+                )
+            } catch {
+                try? FileManager.default.removeItem(at: stagedURL)
+                throw error
+            }
+        }
         self.canTerminateNow = canTerminateNow
         self.canInstallSilentlyNow = canInstallSilentlyNow
         self.onBlockedByActiveSession = onBlockedByActiveSession
@@ -295,7 +329,7 @@ public final class AppUpdateManager: ObservableObject {
     /// Runs a silent background check if automatic checks are enabled, no update is already
     /// prepared or in progress, and `checkInterval` has elapsed.
     public func checkForUpdatesInBackgroundIfDue(now: Date = Date()) {
-        guard automaticallyChecksForUpdates else { return }
+        guard hasValidCurrentVersion, automaticallyChecksForUpdates else { return }
         guard !isBusy, preparedUpdate == nil else { return }
         if let lastCheckDate, now.timeIntervalSince(lastCheckDate) < checkInterval {
             return
@@ -312,7 +346,7 @@ public final class AppUpdateManager: ObservableObject {
     /// (`.readyToInstall`), skips downloading, re-verifies the bundle signature off the main thread
     /// to prevent TOCTOU tampering, and relaunches immediately.
     public func installAvailableUpdate() {
-        guard !isBusy, let release = availableRelease else { return }
+        guard hasValidCurrentVersion, !isBusy, let release = availableRelease else { return }
         guard release.version > currentVersion else {
             clearPreparedUpdate()
             state = .upToDate(checkedAt: Date())
@@ -453,6 +487,10 @@ public final class AppUpdateManager: ObservableObject {
     /// app relaunch or a pending install-and-restart request).
     @discardableResult
     public func applyPreparedUpdateOnQuitIfReady(relaunch: Bool = false) -> Bool {
+        guard hasValidCurrentVersion else {
+            pendingInstallOnTerminate = nil
+            return false
+        }
         let pending = pendingInstallOnTerminate
         pendingInstallOnTerminate = nil
 

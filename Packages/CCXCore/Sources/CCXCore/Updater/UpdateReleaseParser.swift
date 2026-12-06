@@ -74,6 +74,7 @@ public enum GitHubReleaseParser {
         let assets = payload.assets ?? []
         let expectedZipName = "CCX-\(version.description)-macOS-universal.zip"
         let expectedChecksumsName = "SHA256SUMS.txt"
+        let expectedChecksumsSignatureName = "SHA256SUMS.txt.sig"
         let expectedDMGName = "CCX-\(version.description)-macOS-universal.dmg"
 
         guard let zipAsset = assets.first(where: { $0.name == expectedZipName }),
@@ -103,6 +104,24 @@ public enum GitHubReleaseParser {
             throw AppUpdateError.untrustedURL
         }
 
+        let checksumsSignatureDownloadURL: URL?
+        if let sigAsset = assets.first(where: { $0.name == expectedChecksumsSignatureName }) {
+            guard sigAsset.size > 0 else {
+                throw AppUpdateError.invalidResponse
+            }
+            guard sigAsset.size <= Int64(AppUpdateManifestVerifier.maxSignatureBytes) else {
+                throw AppUpdateError.responseTooLarge
+            }
+            guard let sigURL = URL(string: sigAsset.browserDownloadURL),
+                  AppUpdateURLPolicy.isAllowedRepoReleaseURL(sigURL, requireGitHubHost: false)
+            else {
+                throw AppUpdateError.untrustedURL
+            }
+            checksumsSignatureDownloadURL = sigURL
+        } else {
+            checksumsSignatureDownloadURL = nil
+        }
+
         let dmgDownloadURL: URL?
         if let dmgAsset = assets.first(where: { $0.name == expectedDMGName }) {
             guard let url = URL(string: dmgAsset.browserDownloadURL),
@@ -124,6 +143,7 @@ public enum GitHubReleaseParser {
             zipDownloadURL: zipDownloadURL,
             zipAssetSize: zipAsset.size,
             checksumsDownloadURL: checksumsDownloadURL,
+            checksumsSignatureDownloadURL: checksumsSignatureDownloadURL,
             dmgDownloadURL: dmgDownloadURL,
             releaseNotes: payload.body ?? "",
             publishedAt: publishedAt

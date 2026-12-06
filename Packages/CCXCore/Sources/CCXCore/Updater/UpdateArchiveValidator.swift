@@ -1,26 +1,54 @@
+import Compression
 import Darwin
 import Foundation
 
-/// Zero-dependency ZIP Central Directory validator invoked before `/usr/bin/ditto` to fail closed
-/// on decompression bombs, path traversal, symlinks/special files, setuid/setgid bits, and
-/// unexpected archive roots.
+/// Zero-dependency ZIP Central Directory and payload validator invoked before `/usr/bin/ditto`
+/// to fail closed on decompression bombs (declared and streaming DEFLATE), overlapping LFH spans
+/// or slack bytes, unknown/Unicode extra fields, APFS NFC/NFD or case-colliding duplicate paths,
+/// path traversal, symlinks/special files, setuid/setgid bits, and unexpected archive roots.
 public enum AppUpdateArchiveValidator {
     public static let maxZipEntries = 2_000
     public static let maxExtractedBytes: UInt64 = 250 * 1024 * 1024
+    public static let maxTotalUncompressedBytes: UInt64 = maxExtractedBytes
     public static let maxCentralDirectoryBytes: UInt64 = 4 * 1024 * 1024
+
+    /// Safe Unix / Extended Timestamp ZIP extra-field header IDs emitted by macOS `ditto` and
+    /// standard POSIX archivers. ZIP64 (`0x0001`), Info-ZIP Unicode Path (`0x7075`), and all
+    /// unknown extra fields are rejected fail-closed.
+    public static let allowedExtraFieldIDs: Set<UInt16> = [
+        0x5455, // Extended Timestamp ("UT")
+        0x5855, // Info-ZIP Unix ("UX", emitted by macOS ditto)
+        0x7855, // Info-ZIP Unix 2 ("Ux")
+        0x7875, // Info-ZIP New Unix ("ux")
+    ]
 
     private static let eocdSignature: UInt32 = 0x0605_4B50
     private static let centralDirSignature: UInt32 = 0x0201_4B50
     private static let localFileHeaderSignature: UInt32 = 0x0403_4B50
+    private static let dataDescriptorSignature: UInt32 = 0x0807_4B50
     private static let eocdMinSize = 22
     private static let maxEOCDSearchBytes: UInt64 = 65_557 // 22 + 65,535 max comment
     private static let centralDirHeaderMinSize = 46
     private static let localFileHeaderMinSize = 30
-    private static let zip64ExtraHeaderID: UInt16 = 0x0001
+    private static let deflateChunkSize = 64 * 1024
 
-    /// Validates the ZIP archive at `zipURL` via `O_NOFOLLOW`, `fstat`, and bounded `pread`
-    /// over its End of Central Directory and Central Directory File Headers.
-    public static func validateZipArchive(at zipURL: URL) throws {
+    private struct ValidatedEntrySpan {
+        let start: UInt64
+        let dataOffset: UInt64
+        let dataEnd: UInt64
+        let recordEnd: UInt64
+        let compressionMethod: UInt16
+        let compressedSize: UInt64
+        let uncompressedSize: UInt64
+    }
+
+    /// Validates the ZIP archive at `zipURL` via `O_NOFOLLOW`, `fstat`, bounded `pread` over EOCD,
+    /// Central Directory, and Local File Headers, strict span disjointness / zero-slack checks,
+    /// APFS NFC/NFD collision checks, and bounded 64 KB streaming DEFLATE inflation verification.
+    public static func validateZipArchive(
+        at zipURL: URL,
+        maxTotalUncompressedBytes: UInt64 = maxTotalUncompressedBytes
+    ) throws {
         let uid = Darwin.getuid()
         let path = PrivateFileSecurity.normalizedPath(zipURL.path)
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
@@ -97,7 +125,7 @@ public enum AppUpdateArchiveValidator {
         guard !cdOverflow,
               cdSize64 > 0,
               cdSize64 <= maxCentralDirectoryBytes,
-              cdEndOffset <= foundEOCDOffset,
+              cdEndOffset == foundEOCDOffset,
               cdSize64 <= UInt64(Int.max)
         else {
             throw AppUpdateError.extractionFailed
@@ -105,10 +133,15 @@ public enum AppUpdateArchiveValidator {
 
         let cdBytes = try readExact(from: fd, offset: cdOffset64, count: Int(cdSize64))
         var cursor = 0
-        var totalUncompressedBytes: UInt64 = 0
+        var totalDeclaredUncompressedBytes: UInt64 = 0
         var hasCCXAppEntry = false
-        var seenNormalizedPaths: Set<String> = []
-        seenNormalizedPaths.reserveCapacity(Int(totalEntries))
+        var seenNFCPaths: Set<String> = []
+        var seenNFDPaths: Set<String> = []
+        seenNFCPaths.reserveCapacity(Int(totalEntries))
+        seenNFDPaths.reserveCapacity(Int(totalEntries))
+
+        var entrySpans: [ValidatedEntrySpan] = []
+        entrySpans.reserveCapacity(Int(totalEntries))
 
         for _ in 0..<Int(totalEntries) {
             guard cdBytes.count - cursor >= centralDirHeaderMinSize else {
@@ -145,11 +178,11 @@ public enum AppUpdateArchiveValidator {
                 throw AppUpdateError.extractionFailed
             }
 
-            let (nextTotal, sizeOverflow) = totalUncompressedBytes.addingReportingOverflow(UInt64(uncompressedSize))
-            if sizeOverflow || nextTotal > maxExtractedBytes {
+            let (nextTotal, sizeOverflow) = totalDeclaredUncompressedBytes.addingReportingOverflow(UInt64(uncompressedSize))
+            if sizeOverflow || nextTotal > maxTotalUncompressedBytes {
                 throw AppUpdateError.responseTooLarge
             }
-            totalUncompressedBytes = nextTotal
+            totalDeclaredUncompressedBytes = nextTotal
 
             // Stored (uncompressed) entries must declare matching compressed and uncompressed byte lengths.
             if compressionMethod == 0 && compressedSize != uncompressedSize {
@@ -164,7 +197,7 @@ public enum AppUpdateArchiveValidator {
             let nameSlice = cdBytes[nameStart..<nameEnd]
             let extraStart = nameEnd
             let extraEnd = extraStart + extraLen
-            guard !containsZip64ExtraField(cdBytes[extraStart..<extraEnd]) else {
+            guard hasOnlyAllowedExtraFields(cdBytes[extraStart..<extraEnd]) else {
                 throw AppUpdateError.extractionFailed
             }
             guard !nameSlice.contains(0),
@@ -196,10 +229,14 @@ public enum AppUpdateArchiveValidator {
                 hasCCXAppEntry = true
             }
 
-            // Reject duplicate or case-colliding paths (macOS APFS is case-insensitive by default)
-            // to prevent ZIP entry shadowing / parser-differential overwrites.
-            let normalizedEntryKey = PrivateFileSecurity.normalizedPath(entryName).lowercased()
-            guard seenNormalizedPaths.insert(normalizedEntryKey).inserted else {
+            // Reject duplicate, case-colliding, or NFC/NFD Unicode-colliding paths (macOS APFS
+            // is case-insensitive and Unicode-normalizing by default) to prevent ZIP entry shadowing.
+            let cleanEntryPath = PrivateFileSecurity.normalizedPath(entryName)
+            let nfcKey = cleanEntryPath.precomposedStringWithCanonicalMapping.lowercased()
+            let nfdKey = cleanEntryPath.decomposedStringWithCanonicalMapping.lowercased()
+            guard seenNFCPaths.insert(nfcKey).inserted,
+                  seenNFDPaths.insert(nfdKey).inserted
+            else {
                 throw AppUpdateError.extractionFailed
             }
 
@@ -268,44 +305,249 @@ public enum AppUpdateArchiveValidator {
             let lfhNameSlice = lfhVarBytes[0..<lfhNameLen]
             let lfhExtraSlice = lfhVarBytes[lfhNameLen..<lfhVarLen]
             guard lfhNameSlice.elementsEqual(nameSlice),
-                  !containsZip64ExtraField(lfhExtraSlice)
+                  hasOnlyAllowedExtraFields(lfhExtraSlice)
             else {
                 throw AppUpdateError.extractionFailed
             }
 
+            let recordEnd: UInt64
+            if usesDataDescriptor {
+                recordEnd = try validateDataDescriptor(
+                    fd: fd,
+                    at: lfhDataEnd,
+                    cdOffset: cdOffset64,
+                    expectedCompressedSize: compressedSize,
+                    expectedUncompressedSize: uncompressedSize
+                )
+            } else {
+                recordEnd = lfhDataEnd
+            }
+
+            entrySpans.append(
+                ValidatedEntrySpan(
+                    start: localOffset64,
+                    dataOffset: lfhVarEnd,
+                    dataEnd: lfhDataEnd,
+                    recordEnd: recordEnd,
+                    compressionMethod: compressionMethod,
+                    compressedSize: UInt64(compressedSize),
+                    uncompressedSize: UInt64(uncompressedSize)
+                )
+            )
+
             cursor += entryHeaderTotal
         }
 
-        guard cursor == cdBytes.count, hasCCXAppEntry else {
+        guard cursor == cdBytes.count, hasCCXAppEntry, !entrySpans.isEmpty else {
             throw AppUpdateError.extractionFailed
         }
+
+        // Verify strict disjointness and zero unvalidated slack bytes across all LFH/data records.
+        entrySpans.sort { lhs, rhs in
+            if lhs.start != rhs.start {
+                return lhs.start < rhs.start
+            }
+            return lhs.recordEnd < rhs.recordEnd
+        }
+
+        guard entrySpans[0].start == 0 else {
+            throw AppUpdateError.extractionFailed
+        }
+        for index in 1..<entrySpans.count {
+            guard entrySpans[index - 1].dataEnd <= entrySpans[index].start,
+                  entrySpans[index - 1].recordEnd == entrySpans[index].start
+            else {
+                throw AppUpdateError.extractionFailed
+            }
+        }
+        guard entrySpans[entrySpans.count - 1].recordEnd == cdOffset64 else {
+            throw AppUpdateError.extractionFailed
+        }
+
+        // Bound actual inflated byte counts across all entries in 64 KB chunks to defeat
+        // spoofed-header DEFLATE decompression bombs prior to `/usr/bin/ditto`.
+        var cumulativeInflatedBytes: UInt64 = 0
+        for span in entrySpans {
+            let remainingBudget = maxTotalUncompressedBytes >= cumulativeInflatedBytes
+                ? maxTotalUncompressedBytes - cumulativeInflatedBytes
+                : 0
+            let actualBytes: UInt64
+            if span.compressionMethod == 0 {
+                actualBytes = span.uncompressedSize
+                if actualBytes > remainingBudget {
+                    throw AppUpdateError.responseTooLarge
+                }
+            } else {
+                actualBytes = try verifyDeflateEntry(
+                    fd: fd,
+                    dataOffset: span.dataOffset,
+                    compressedSize: span.compressedSize,
+                    declaredUncompressedSize: span.uncompressedSize,
+                    remainingArchiveBudget: remainingBudget
+                )
+            }
+            let (nextCumulative, overflow) = cumulativeInflatedBytes.addingReportingOverflow(actualBytes)
+            if overflow || nextCumulative > maxTotalUncompressedBytes {
+                throw AppUpdateError.responseTooLarge
+            }
+            cumulativeInflatedBytes = nextCumulative
+        }
     }
 
-    private static func containsZip64ExtraField(_ bytes: ArraySlice<UInt8>) -> Bool {
+    private static func hasOnlyAllowedExtraFields(_ bytes: ArraySlice<UInt8>) -> Bool {
         var idx = bytes.startIndex
         while idx < bytes.endIndex {
-            guard bytes.endIndex - idx >= 4 else { return true }
+            guard bytes.endIndex - idx >= 4 else { return false }
             let headerID = UInt16(bytes[idx]) | (UInt16(bytes[idx + 1]) << 8)
             let dataSize = Int(UInt16(bytes[idx + 2]) | (UInt16(bytes[idx + 3]) << 8))
-            if headerID == zip64ExtraHeaderID {
-                return true
+            guard allowedExtraFieldIDs.contains(headerID) else {
+                return false
             }
             let nextIdx = idx + 4 + dataSize
-            guard nextIdx <= bytes.endIndex else { return true }
+            guard nextIdx <= bytes.endIndex else { return false }
             idx = nextIdx
         }
-        return false
+        return true
     }
 
-    private static func readExact(from fd: Int32, offset: UInt64, count: Int) throws -> [UInt8] {
-        guard count >= 0 else {
+    private static func validateDataDescriptor(
+        fd: Int32,
+        at offset: UInt64,
+        cdOffset: UInt64,
+        expectedCompressedSize: UInt32,
+        expectedUncompressedSize: UInt32
+    ) throws -> UInt64 {
+        let (end16, overflow16) = offset.addingReportingOverflow(16)
+        if !overflow16 && end16 <= cdOffset {
+            let bytes = try readExact(from: fd, offset: offset, count: 16)
+            if readUInt32LE(bytes, at: 0) == dataDescriptorSignature {
+                let ddCompressed = readUInt32LE(bytes, at: 8)
+                let ddUncompressed = readUInt32LE(bytes, at: 12)
+                guard ddCompressed == expectedCompressedSize,
+                      ddUncompressed == expectedUncompressedSize
+                else {
+                    throw AppUpdateError.extractionFailed
+                }
+                return end16
+            }
+        }
+
+        let (end12, overflow12) = offset.addingReportingOverflow(12)
+        guard !overflow12, end12 <= cdOffset else {
+            throw AppUpdateError.extractionFailed
+        }
+        let bytes = try readExact(from: fd, offset: offset, count: 12)
+        let ddCompressed = readUInt32LE(bytes, at: 4)
+        let ddUncompressed = readUInt32LE(bytes, at: 8)
+        guard ddCompressed == expectedCompressedSize,
+              ddUncompressed == expectedUncompressedSize
+        else {
+            throw AppUpdateError.extractionFailed
+        }
+        return end12
+    }
+
+    private static func verifyDeflateEntry(
+        fd: Int32,
+        dataOffset: UInt64,
+        compressedSize: UInt64,
+        declaredUncompressedSize: UInt64,
+        remainingArchiveBudget: UInt64
+    ) throws -> UInt64 {
+        guard compressedSize > 0 else {
+            throw AppUpdateError.extractionFailed
+        }
+
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+
+        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw AppUpdateError.extractionFailed
+        }
+        defer { compression_stream_destroy(streamPtr) }
+
+        var inputBuffer = [UInt8](repeating: 0, count: deflateChunkSize)
+        var outputBuffer = [UInt8](repeating: 0, count: deflateChunkSize)
+
+        var fileCursor = dataOffset
+        var remainingInput = compressedSize
+        var inputOffset = 0
+        var inputCount = 0
+        var entryInflated: UInt64 = 0
+        var reachedEnd = false
+
+        while !reachedEnd {
+            if inputOffset == inputCount && remainingInput > 0 {
+                let toRead = Int(min(UInt64(deflateChunkSize), remainingInput))
+                try readExactInto(fd: fd, offset: fileCursor, count: toRead, buffer: &inputBuffer)
+                fileCursor += UInt64(toRead)
+                remainingInput -= UInt64(toRead)
+                inputOffset = 0
+                inputCount = toRead
+            }
+
+            let flags: Int32 = (remainingInput == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+            var produced = 0
+            var stepStatus = COMPRESSION_STATUS_ERROR
+
+            inputBuffer.withUnsafeBufferPointer { srcRaw in
+                outputBuffer.withUnsafeMutableBufferPointer { dstRaw in
+                    guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
+                        return
+                    }
+                    streamPtr.pointee.src_ptr = srcBase.advanced(by: inputOffset)
+                    streamPtr.pointee.src_size = inputCount - inputOffset
+                    streamPtr.pointee.dst_ptr = dstBase
+                    streamPtr.pointee.dst_size = deflateChunkSize
+
+                    stepStatus = compression_stream_process(streamPtr, flags)
+
+                    let consumed = (inputCount - inputOffset) - streamPtr.pointee.src_size
+                    inputOffset += consumed
+                    produced = deflateChunkSize - streamPtr.pointee.dst_size
+                }
+            }
+
+            if produced > 0 {
+                let (nextEntry, entryOverflow) = entryInflated.addingReportingOverflow(UInt64(produced))
+                if entryOverflow || nextEntry > remainingArchiveBudget {
+                    throw AppUpdateError.responseTooLarge
+                }
+                if nextEntry > declaredUncompressedSize {
+                    throw AppUpdateError.extractionFailed
+                }
+                entryInflated = nextEntry
+            }
+
+            switch stepStatus {
+            case COMPRESSION_STATUS_OK:
+                if produced == 0 && remainingInput == 0 && inputOffset == inputCount {
+                    throw AppUpdateError.extractionFailed
+                }
+            case COMPRESSION_STATUS_END:
+                reachedEnd = true
+            default:
+                throw AppUpdateError.extractionFailed
+            }
+        }
+
+        guard remainingInput == 0,
+              inputOffset == inputCount,
+              entryInflated == declaredUncompressedSize
+        else {
+            throw AppUpdateError.extractionFailed
+        }
+        return entryInflated
+    }
+
+    private static func readExactInto(fd: Int32, offset: UInt64, count: Int, buffer: inout [UInt8]) throws {
+        guard count >= 0, count <= buffer.count else {
             throw AppUpdateError.extractionFailed
         }
         let (endOffset, overflow) = offset.addingReportingOverflow(UInt64(count))
         guard !overflow, endOffset <= UInt64(Int64.max) else {
             throw AppUpdateError.extractionFailed
         }
-        var buffer = [UInt8](repeating: 0, count: count)
         var totalRead = 0
         while totalRead < count {
             let currentOffset = off_t(offset) + off_t(totalRead)
@@ -323,6 +565,14 @@ public enum AppUpdateArchiveValidator {
                 throw AppUpdateError.extractionFailed
             }
         }
+    }
+
+    private static func readExact(from fd: Int32, offset: UInt64, count: Int) throws -> [UInt8] {
+        guard count >= 0 else {
+            throw AppUpdateError.extractionFailed
+        }
+        var buffer = [UInt8](repeating: 0, count: count)
+        try readExactInto(fd: fd, offset: offset, count: count, buffer: &buffer)
         return buffer
     }
 
