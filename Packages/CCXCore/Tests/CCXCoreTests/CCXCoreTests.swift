@@ -2092,4 +2092,61 @@ final class TextRecognizerTests: XCTestCase {
             TextRecognitionResult(text: "https://a.example\nhttps://b.example", kind: .qrCode)
         )
     }
+
+    func testNormalizeRecognizedPunctuationFixesCodeAndMixedLinesWhilePreservingCJK() {
+        // Pure English / code lines convert full-width Vision punctuation back to ASCII.
+        XCTAssertEqual(
+            TextRecognizer.normalizeRecognizedPunctuation(
+                "let request = VNRecognizeTextRequest（）\n"
+                    + "if let url = URL（string：\"https://example.com:8080/api?k=1&v=2\"） ｛\n"
+                    + "    print（\"［INFO］ status：ok （200）\"）\n"
+                    + "｝"
+            ),
+            "let request = VNRecognizeTextRequest()\n"
+                + "if let url = URL(string:\"https://example.com:8080/api?k=1&v=2\") {\n"
+                + "    print(\"[INFO] status:ok (200)\")\n"
+                + "}"
+        )
+
+        // Mixed CJK + ASCII lines convert non-CJK bracketed spans & ASCII-flanked colons,
+        // while keeping genuine Chinese punctuation intact.
+        XCTAssertEqual(
+            TextRecognizer.normalizeRecognizedPunctuation(
+                "2026-12-06 ［INFO］ CCX （Control · Command · X）：启动本地（简体中文），端口：8080"
+            ),
+            "2026-12-06 [INFO] CCX (Control · Command · X)：启动本地（简体中文），端口：8080"
+        )
+        XCTAssertEqual(
+            TextRecognizer.normalizeRecognizedPunctuation(
+                "查看地址 https://a.example：8443/v1（macOS 27.3），确认无误！"
+            ),
+            "查看地址 https://a.example:8443/v1(macOS 27.3)，确认无误！"
+        )
+
+        // Pure CJK prose & Chinese punctuation remain completely untouched.
+        XCTAssertEqual(
+            TextRecognizer.normalizeRecognizedPunctuation("《截屏指南》「示例」：测试（含中文）、完成！"),
+            "《截屏指南》「示例」：测试（含中文）、完成！"
+        )
+    }
+
+    func testShouldBatchBarcodeDetectionSkipsUltraTallScrollCaptures() {
+        XCTAssertTrue(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 800, pixelHeight: 300))
+        XCTAssertTrue(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 3024, pixelHeight: 1964))
+        XCTAssertFalse(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 1400, pixelHeight: 5000))
+        XCTAssertFalse(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 3600, pixelHeight: 2000))
+        XCTAssertFalse(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 2000, pixelHeight: 500))
+        XCTAssertFalse(TextRecognizer.shouldBatchBarcodeDetection(pixelWidth: 0, pixelHeight: 100))
+    }
+
+    func testAssembleLayoutKeepsModerateGapsAsSpacesAndWideGapsAsTabs() {
+        // Horizontal gap ~1.8 * estCharW (common in badges/loose tracking) should stay a space,
+        // while genuine tabular columns (>= 2.5 * estCharW) remain tab-separated.
+        let blocks: [RecognizedTextBlock] = [
+            RecognizedTextBlock(text: "Hello", boundingBox: CGRect(x: 0.10, y: 0.50, width: 0.10, height: 0.04)), // charW=0.02, maxX=0.20
+            RecognizedTextBlock(text: "World", boundingBox: CGRect(x: 0.236, y: 0.50, width: 0.10, height: 0.04)), // gap=0.036 = 1.8*charW
+            RecognizedTextBlock(text: "Value", boundingBox: CGRect(x: 0.42, y: 0.50, width: 0.10, height: 0.04)), // gap=0.084 = 4.2*charW
+        ]
+        XCTAssertEqual(TextRecognizer.assembleLayout(from: blocks), "Hello World\tValue")
+    }
 }

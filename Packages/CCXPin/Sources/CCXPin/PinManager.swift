@@ -639,7 +639,6 @@ public final class PinManager {
 
     private func recognizeText(_ panel: PinPanel) {
         guard case .image = panel.content, let image = panel.exportImage() else { return }
-        panel.flashHUD(CCXL10n.text("OCR…", zh: "识别中…"))
         onRequestRecognizeText?(image)
     }
 
