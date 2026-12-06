@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 @testable import CCXCore
+import os
 import XCTest
 
 /// Builds an RGBA8 sRGB image whose pixel at (x, y) (top-left origin) comes from `pixel`.
@@ -1288,28 +1289,36 @@ final class ClipboardStoreTests: XCTestCase {
         XCTAssertFalse(store.concealFromClipboardManagers)
         store.copyText("visible-text")
         XCTAssertNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(pb.data(forType: ClipboardStore.concealedPasteboardType))
         store.copyImage(img, scale: 2)
         XCTAssertNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(pb.data(forType: ClipboardStore.concealedPasteboardType))
         _ = store.recordAndCopyImage(img, scale: 2, screenRect: .zero)
         XCTAssertNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(pb.data(forType: ClipboardStore.concealedPasteboardType))
         store.copyFileURL(fileURL)
         XCTAssertNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(pb.data(forType: ClipboardStore.concealedPasteboardType))
 
         store.concealFromClipboardManagers = true
 
         store.copyText("secret-text")
-        XCTAssertNotNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertEqual(pb.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(pb.data(forType: ClipboardStore.concealedPasteboardType), Data())
         XCTAssertEqual(pb.string(), "secret-text")
 
         store.copyImage(img, scale: 2)
-        XCTAssertNotNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertEqual(pb.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(pb.data(forType: ClipboardStore.concealedPasteboardType), Data())
         XCTAssertNotNil(pb.data(forType: .png))
 
         _ = store.recordAndCopyImage(img, scale: 2, screenRect: .zero)
-        XCTAssertNotNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertEqual(pb.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(pb.data(forType: ClipboardStore.concealedPasteboardType), Data())
 
         store.copyFileURL(fileURL)
-        XCTAssertNotNil(pb.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertEqual(pb.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(pb.data(forType: ClipboardStore.concealedPasteboardType), Data())
 
         // Preference persists in UserDefaults.
         let reloaded = ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: defaults)
@@ -1527,6 +1536,376 @@ final class ClipboardStoreTests: XCTestCase {
         pb.writeString("external-item-2")
         store.clearClipboard()
         XCTAssertNil(pb.string())
+    }
+
+    func testClearOnQuitIsStrictlyInMemoryWritesZeroDiskFilesAndPurgesPriorCache() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-clear-on-quit-ram-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.lizhichaox.ccx.tests.clearOnQuit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // 1. Fresh launch already configured for .clearOnQuit writes ZERO files and doesn't create RecentSnips.
+        defaults.set(SnipHistoryRetention.clearOnQuit.rawValue, forKey: "CCXSnipHistoryRetention")
+        let imgRed = makeTestImage(width: 24, height: 18) { _, _ in (220, 30, 40, 255) }
+        let imgGreen = makeTestImage(width: 24, height: 18) { _, _ in (30, 210, 50, 255) }
+
+        let ramStore = ClipboardStore(
+            maxHistoryCount: 10,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            userDefaults: defaults
+        )
+        XCTAssertEqual(ramStore.retentionPolicy, .clearOnQuit)
+        let e1 = try XCTUnwrap(ramStore.recordSnip(image: imgRed, scale: 2, screenRect: CGRect(x: 0, y: 0, width: 12, height: 9)))
+        let e2 = try XCTUnwrap(ramStore.recordAndCopyImage(imgGreen, scale: 2, screenRect: CGRect(x: 10, y: 10, width: 12, height: 9)))
+        ramStore.flushPendingPersistence()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(ramStore.history.map(\.id), [e2.id, e1.id])
+        XCTAssertTrue(ramStore.history.allSatisfy(\.hasInMemoryFullImageForTesting))
+        XCTAssertTrue(ramStore.history.allSatisfy { $0.backingFileURL == nil })
+        XCTAssertEqual(CCXColorSample.samplePixel(from: ramStore.history[0].image, pixelX: 4, pixelY: 4)?.green, 210)
+        XCTAssertEqual(CCXColorSample.samplePixel(from: ramStore.history[1].image, pixelX: 4, pixelY: 4)?.red, 220)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path), ".clearOnQuit must never create or write to RecentSnips")
+
+        // 2. RAM memory cap is enforced while strictly in-memory under .clearOnQuit.
+        let bigA = makeTestImage(width: 100, height: 100) { _, _ in (200, 10, 10, 255) }
+        let bigB = makeTestImage(width: 100, height: 100) { _, _ in (10, 200, 10, 255) }
+        let bigC = makeTestImage(width: 100, height: 100) { _, _ in (10, 10, 200, 255) }
+        let cappedStore = ClipboardStore(
+            maxHistoryCount: 10,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            maxHistoryMemoryBytes: 90_000,
+            userDefaults: defaults
+        )
+        _ = cappedStore.recordSnip(image: bigA, scale: 1, screenRect: .zero)
+        let keptB = try XCTUnwrap(cappedStore.recordSnip(image: bigB, scale: 1, screenRect: .zero))
+        let keptC = try XCTUnwrap(cappedStore.recordSnip(image: bigC, scale: 1, screenRect: .zero))
+        cappedStore.flushPendingPersistence()
+        XCTAssertEqual(cappedStore.history.map(\.id), [keptC.id, keptB.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+
+        // 3. Switching from .keep20 into .clearOnQuit hydrates disk-backed entries into RAM
+        //    and immediately purges RecentSnips on disk (zero residue even without graceful quit).
+        defaults.set(SnipHistoryRetention.keep20.rawValue, forKey: "CCXSnipHistoryRetention")
+        let diskStore = ClipboardStore(
+            maxHistoryCount: 10,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            userDefaults: defaults
+        )
+        let persisted1 = try XCTUnwrap(diskStore.recordSnip(image: imgRed, scale: 2, screenRect: .zero))
+        let persisted2 = try XCTUnwrap(diskStore.recordSnip(image: imgGreen, scale: 2, screenRect: .zero))
+        diskStore.flushPendingPersistence()
+        try await waitUntil {
+            diskStore.history.count == 2 && diskStore.history.allSatisfy { !$0.hasInMemoryFullImageForTesting }
+        }
+        let diskFilesBefore = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(diskFilesBefore.contains("index.json"))
+        XCTAssertEqual(diskFilesBefore.filter { $0.hasSuffix(".png") }.count, 2)
+
+        diskStore.retentionPolicy = .clearOnQuit
+        diskStore.flushPendingPersistence()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(diskStore.history.map(\.id), [persisted2.id, persisted1.id])
+        XCTAssertTrue(diskStore.history.allSatisfy(\.hasInMemoryFullImageForTesting))
+        XCTAssertTrue(diskStore.history.allSatisfy { $0.backingFileURL == nil })
+        XCTAssertEqual(CCXColorSample.samplePixel(from: diskStore.history[0].image, pixelX: 4, pixelY: 4)?.green, 210)
+        XCTAssertEqual(CCXColorSample.samplePixel(from: diskStore.history[1].image, pixelX: 4, pixelY: 4)?.red, 220)
+        XCTAssertTrue(
+            try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty,
+            "Switching into .clearOnQuit must immediately purge all files in RecentSnips"
+        )
+
+        // Recording new snips after switching into .clearOnQuit still writes ZERO files to disk.
+        let imgBlue = makeTestImage(width: 24, height: 18) { _, _ in (20, 40, 230, 255) }
+        let postSwitch = try XCTUnwrap(diskStore.recordAndCopyImage(imgBlue, scale: 2, screenRect: .zero))
+        diskStore.flushPendingPersistence()
+        XCTAssertEqual(diskStore.history.first?.id, postSwitch.id)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+
+        // 4. Switching back from .clearOnQuit to .keep20 persists in-memory snips to disk cleanly.
+        diskStore.retentionPolicy = .keep20
+        diskStore.flushPendingPersistence()
+        try await waitUntil {
+            diskStore.history.count == 3 && diskStore.history.allSatisfy { !$0.hasInMemoryFullImageForTesting }
+        }
+        let filesAfterKeep20 = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        XCTAssertTrue(filesAfterKeep20.contains("index.json"))
+        XCTAssertEqual(filesAfterKeep20.filter { $0.hasSuffix(".png") }.count, 3)
+
+        // 5. Launching fresh with .clearOnQuit immediately removes pre-existing disk files.
+        defaults.set(SnipHistoryRetention.clearOnQuit.rawValue, forKey: "CCXSnipHistoryRetention")
+        let launchClearStore = ClipboardStore(
+            maxHistoryCount: 10,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            userDefaults: defaults
+        )
+        launchClearStore.flushPendingPersistence()
+        XCTAssertTrue(launchClearStore.history.isEmpty)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+    }
+
+    func testClearAfter24HoursPeriodicTimerAutomaticallyPrunesWithoutManualTriggerAndCleansUp() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-24h-timer-\(UUID().uuidString)", isDirectory: true)
+        let suiteName = "com.lizhichaox.ccx.tests.timer24h.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            try? FileManager.default.removeItem(at: dir)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // 1. Default interval (3600s) and tolerance (600s), plus invalid interval fallback.
+        let defaultStore = ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: defaults)
+        XCTAssertEqual(defaultStore.expirationTimerInterval, 3_600)
+        XCTAssertNil(defaultStore.expirationTimerForTesting)
+        defaultStore.retentionPolicy = .clearAfter24Hours
+        let defaultTimer = try XCTUnwrap(defaultStore.expirationTimerForTesting)
+        XCTAssertTrue(defaultTimer.isValid)
+        XCTAssertEqual(defaultTimer.timeInterval, 3_600)
+        XCTAssertEqual(defaultTimer.tolerance, 600)
+
+        // Switching away cancels the timer cleanly.
+        defaultStore.retentionPolicy = .keep20
+        XCTAssertFalse(defaultTimer.isValid)
+        XCTAssertNil(defaultStore.expirationTimerForTesting)
+
+        let invalidIntervalStore = ClipboardStore(
+            pasteboard: InMemoryClipboardPasteboard(),
+            expirationTimerInterval: -5
+        )
+        XCTAssertEqual(invalidIntervalStore.expirationTimerInterval, ClipboardStore.defaultExpirationTimerInterval)
+
+        // 2. Launching with .clearAfter24Hours schedules timer immediately; deinit cancels it cleanly.
+        defaults.set(SnipHistoryRetention.clearAfter24Hours.rawValue, forKey: "CCXSnipHistoryRetention")
+        var deinitTimer: Timer?
+        do {
+            let scopedStore = ClipboardStore(
+                pasteboard: InMemoryClipboardPasteboard(),
+                userDefaults: defaults,
+                expirationTimerInterval: 3_600
+            )
+            deinitTimer = scopedStore.expirationTimerForTesting
+            XCTAssertNotNil(deinitTimer)
+            XCTAssertTrue(deinitTimer?.isValid == true)
+        }
+        XCTAssertFalse(deinitTimer?.isValid ?? true, "ClipboardStore deinit must invalidate the 24h expiration timer")
+
+        // 3. Deterministic periodic timer prunes expired entries automatically without manual trigger.
+        let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let clockLock = OSAllocatedUnfairLock(initialState: baseDate)
+
+        let store = ClipboardStore(
+            maxHistoryCount: 5,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            userDefaults: defaults,
+            expirationTimerInterval: 0.025
+        )
+        store.nowProvider = { clockLock.withLock { $0 } }
+
+        let imgOld = makeTestImage(width: 12, height: 10) { _, _ in (230, 40, 40, 255) }
+        let imgFresh = makeTestImage(width: 12, height: 10) { _, _ in (40, 180, 230, 255) }
+
+        let oldEntry = try XCTUnwrap(store.recordSnip(image: imgOld, scale: 2, screenRect: .zero))
+        clockLock.withLock { $0 = baseDate.addingTimeInterval(12 * 3_600) }
+        let freshEntry = try XCTUnwrap(store.recordSnip(image: imgFresh, scale: 2, screenRect: .zero))
+        store.flushPendingPersistence()
+        XCTAssertEqual(store.history.map(\.id), [freshEntry.id, oldEntry.id])
+
+        var changeCallbacks = 0
+        store.onHistoryChanged = { changeCallbacks += 1 }
+
+        // Advance clock past 24h for oldEntry only; do NOT call pruneExpiredHistoryIfNeeded() manually.
+        clockLock.withLock { $0 = baseDate.addingTimeInterval(ClipboardStore.retention24HoursInterval + 60) }
+        try await waitUntil(timeoutSeconds: 2) { store.history.count == 1 }
+        store.flushPendingPersistence()
+
+        XCTAssertEqual(store.history.map(\.id), [freshEntry.id])
+        XCTAssertGreaterThanOrEqual(changeCallbacks, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(oldEntry.id.uuidString).png").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(freshEntry.id.uuidString).png").path))
+
+        // Advance clock past 24h for freshEntry too; periodic timer clears remaining history and disk cache.
+        clockLock.withLock { $0 = baseDate.addingTimeInterval(36 * 3_600 + 60) }
+        try await waitUntil(timeoutSeconds: 2) { store.history.isEmpty }
+        store.flushPendingPersistence()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+
+        // Termination cancels timer cleanly.
+        let activeTimer = try XCTUnwrap(store.expirationTimerForTesting)
+        store.handleApplicationWillTerminate()
+        XCTAssertFalse(activeTimer.isValid)
+        XCTAssertNil(store.expirationTimerForTesting)
+
+        // 4. Real wall-clock Date() automatic expiration test for a nearly-expired persisted entry.
+        let nearExpiryID = UUID()
+        let pngData = try XCTUnwrap(ClipboardStore.encodePNG(imgOld, scale: 2))
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let pngURL = dir.appendingPathComponent("\(nearExpiryID.uuidString).png")
+        try pngData.write(to: pngURL)
+        _ = Darwin.chmod(pngURL.path, 0o600)
+        let nearExpiryRecord = SnipHistoryManifestRecord(
+            id: nearExpiryID,
+            timestamp: Date().addingTimeInterval(-(ClipboardStore.retention24HoursInterval - 0.12)),
+            scale: 2,
+            screenRect: .zero,
+            pixelWidth: 12,
+            pixelHeight: 10,
+            fingerprint: ImageFingerprint(image: imgOld)
+        )
+        let indexURL = dir.appendingPathComponent("index.json")
+        try JSONEncoder().encode([nearExpiryRecord]).write(to: indexURL)
+        _ = Darwin.chmod(indexURL.path, 0o600)
+
+        let wallClockStore = ClipboardStore(
+            maxHistoryCount: 5,
+            pasteboard: InMemoryClipboardPasteboard(),
+            historyDirectoryURL: dir,
+            userDefaults: defaults,
+            expirationTimerInterval: 0.025
+        )
+        try await waitUntil(timeoutSeconds: 2) { wallClockStore.history.count == 1 }
+        // Wait for real wall-clock 24h boundary to elapse and trigger automatic pruning without manual calls.
+        try await waitUntil(timeoutSeconds: 2) { wallClockStore.history.isEmpty }
+        wallClockStore.flushPendingPersistence()
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+        wallClockStore.handleApplicationWillTerminate()
+    }
+
+    func testPrivateClipboardWritesTransientAndConcealedTypesOnEveryItemAndFallback() async throws {
+        XCTAssertEqual(ClipboardStore.transientPasteboardType.rawValue, "org.nspasteboard.TransientType")
+        XCTAssertEqual(ClipboardStore.concealedPasteboardType.rawValue, "org.nspasteboard.ConcealedType")
+
+        let img = makeTestImage(width: 10, height: 8) { _, _ in (180, 90, 210, 255) }
+        let png = try XCTUnwrap(ClipboardStore.encodePNG(img, scale: 2))
+        let tiff = try XCTUnwrap(ClipboardStore.encode(img, type: .tiff, scale: 2))
+        let urls = [
+            URL(fileURLWithPath: "/tmp/first.png"),
+            URL(fileURLWithPath: "/tmp/second.mp4"),
+            URL(fileURLWithPath: "/tmp/third.mov"),
+        ]
+
+        // 1. TIFF fallback helper attaches BOTH markers when concealed, and neither when visible.
+        let concealedFallback = Dictionary(uniqueKeysWithValues: ClipboardStore.fallbackTIFFPasteboardItems(tiff: tiff, concealed: true))
+        XCTAssertEqual(concealedFallback[.tiff], tiff)
+        XCTAssertEqual(concealedFallback[ClipboardStore.transientPasteboardType], Data())
+        XCTAssertEqual(concealedFallback[ClipboardStore.concealedPasteboardType], Data())
+
+        let visibleFallback = Dictionary(uniqueKeysWithValues: ClipboardStore.fallbackTIFFPasteboardItems(tiff: tiff, concealed: false))
+        XCTAssertEqual(visibleFallback[.tiff], tiff)
+        XCTAssertNil(visibleFallback[ClipboardStore.transientPasteboardType])
+        XCTAssertNil(visibleFallback[ClipboardStore.concealedPasteboardType])
+
+        // 2. Multi-file URLs on InMemoryClipboardPasteboard tag EVERY item with BOTH markers.
+        let memPB = InMemoryClipboardPasteboard()
+        memPB.writeFileURLs(urls, concealed: true)
+        XCTAssertEqual(memPB.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(memPB.data(forType: ClipboardStore.concealedPasteboardType), Data())
+        XCTAssertEqual(memPB.writtenItemsForTesting.count, 3)
+        for itemMap in memPB.writtenItemsForTesting {
+            XCTAssertNotNil(itemMap[.fileURL])
+            XCTAssertEqual(itemMap[ClipboardStore.transientPasteboardType], Data())
+            XCTAssertEqual(itemMap[ClipboardStore.concealedPasteboardType], Data())
+        }
+
+        memPB.writeFileURLs(urls, concealed: false)
+        XCTAssertNil(memPB.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(memPB.data(forType: ClipboardStore.concealedPasteboardType))
+        XCTAssertEqual(memPB.writtenItemsForTesting.count, 3)
+        for itemMap in memPB.writtenItemsForTesting {
+            XCTAssertNil(itemMap[ClipboardStore.transientPasteboardType])
+            XCTAssertNil(itemMap[ClipboardStore.concealedPasteboardType])
+        }
+
+        // 3. SystemClipboardPasteboard item factories tag text, lazy image, and EVERY multi-file URL item.
+        let concealedTextItem = SystemClipboardPasteboard.makeStringPasteboardItem("secret", concealed: true)
+        XCTAssertEqual(concealedTextItem.string(forType: .string), "secret")
+        XCTAssertEqual(concealedTextItem.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(concealedTextItem.data(forType: ClipboardStore.concealedPasteboardType), Data())
+
+        let visibleTextItem = SystemClipboardPasteboard.makeStringPasteboardItem("public", concealed: false)
+        XCTAssertNil(visibleTextItem.data(forType: ClipboardStore.transientPasteboardType))
+        XCTAssertNil(visibleTextItem.data(forType: ClipboardStore.concealedPasteboardType))
+
+        let lazyProvider = LazyTIFFDataProvider { tiff }
+        let concealedImageItem = SystemClipboardPasteboard.makeLazyImagePasteboardItem(
+            png: png,
+            concealed: true,
+            provider: lazyProvider
+        )
+        XCTAssertEqual(concealedImageItem.data(forType: .png), png)
+        XCTAssertTrue(concealedImageItem.types.contains(.tiff))
+        XCTAssertEqual(concealedImageItem.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(concealedImageItem.data(forType: ClipboardStore.concealedPasteboardType), Data())
+
+        let concealedFileItems = SystemClipboardPasteboard.makeFileURLPasteboardItems(urls, concealed: true)
+        XCTAssertEqual(concealedFileItems.count, 3)
+        for (index, item) in concealedFileItems.enumerated() {
+            XCTAssertEqual(item.string(forType: .fileURL), urls[index].absoluteString)
+            XCTAssertEqual(
+                item.data(forType: ClipboardStore.transientPasteboardType),
+                Data(),
+                "Item \(index) in concealed writeFileURLs must carry TransientType"
+            )
+            XCTAssertEqual(
+                item.data(forType: ClipboardStore.concealedPasteboardType),
+                Data(),
+                "Item \(index) in concealed writeFileURLs must carry ConcealedType"
+            )
+        }
+
+        // 4. Disk-backed and in-memory copyHistoryEntry both write TransientType + ConcealedType when enabled.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ccx-conceal-history-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let historyPB = InMemoryClipboardPasteboard()
+        let historyStore = ClipboardStore(maxHistoryCount: 5, pasteboard: historyPB, historyDirectoryURL: dir)
+        historyStore.concealFromClipboardManagers = true
+        let entry = try XCTUnwrap(historyStore.recordSnip(image: img, scale: 2, screenRect: .zero))
+        historyStore.flushPendingPersistence()
+        try await waitUntil { historyStore.history.first?.hasInMemoryFullImageForTesting == false }
+
+        historyStore.copyHistoryEntry(try XCTUnwrap(historyStore.history.first))
+        XCTAssertEqual(historyStore.history.first?.id, entry.id)
+        XCTAssertEqual(historyPB.data(forType: ClipboardStore.transientPasteboardType), Data())
+        XCTAssertEqual(historyPB.data(forType: ClipboardStore.concealedPasteboardType), Data())
+
+        // 5. Real isolated NSPasteboard round-trip when pasteboard server is available in the test host.
+        let uniquePB = NSPasteboard.withUniqueName()
+        defer { uniquePB.releaseGlobally() }
+        let systemPB = SystemClipboardPasteboard(uniquePB)
+
+        systemPB.writeString("isolated-secret", concealed: true)
+        if let items = uniquePB.pasteboardItems, !items.isEmpty {
+            XCTAssertEqual(items.count, 1)
+            XCTAssertEqual(items[0].string(forType: .string), "isolated-secret")
+            XCTAssertEqual(items[0].data(forType: ClipboardStore.transientPasteboardType), Data())
+            XCTAssertEqual(items[0].data(forType: ClipboardStore.concealedPasteboardType), Data())
+
+            systemPB.writeLazyImage(png: png, concealed: true) { tiff }
+            let imgItems = try XCTUnwrap(uniquePB.pasteboardItems)
+            XCTAssertEqual(imgItems.count, 1)
+            XCTAssertEqual(imgItems[0].data(forType: ClipboardStore.transientPasteboardType), Data())
+            XCTAssertEqual(imgItems[0].data(forType: ClipboardStore.concealedPasteboardType), Data())
+
+            systemPB.writeFileURLs(urls, concealed: true)
+            let urlItems = try XCTUnwrap(uniquePB.pasteboardItems)
+            XCTAssertEqual(urlItems.count, 3)
+            for (index, item) in urlItems.enumerated() {
+                XCTAssertEqual(item.data(forType: ClipboardStore.transientPasteboardType), Data(), "Pasteboard item \(index) missing TransientType")
+                XCTAssertEqual(item.data(forType: ClipboardStore.concealedPasteboardType), Data(), "Pasteboard item \(index) missing ConcealedType")
+            }
+        }
     }
 }
 
