@@ -242,6 +242,32 @@ final class AppTerminationAndArbiterTests: XCTestCase {
         XCTAssertNil(AppRelauncher.validatedBundlePath(for: nonAppDir, pid: 1234))
     }
 
+    func testAppRelauncherSanitizesHelperProcessEnvironmentAndArguments() {
+        let bundlePath = "/Applications/CCX.app"
+        let process = AppRelauncher.makeRelaunchProcess(bundlePath: bundlePath, pid: 4242)
+
+        XCTAssertEqual(process.executableURL, URL(fileURLWithPath: "/bin/sh"))
+        XCTAssertEqual(
+            process.environment,
+            [
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                "LC_ALL": "C",
+            ]
+        )
+        XCTAssertNil(process.environment?["DYLD_INSERT_LIBRARIES"])
+        XCTAssertNil(process.environment?["ENV"])
+        XCTAssertNil(process.environment?["BASH_ENV"])
+        XCTAssertNil(process.environment?["HOME"])
+
+        let args = process.arguments ?? []
+        XCTAssertEqual(args.count, 5)
+        XCTAssertEqual(args[0], "-c")
+        XCTAssertFalse(args[1].contains(bundlePath), "Bundle path must be passed as positional arg $2, not interpolated")
+        XCTAssertEqual(args[2], "ccx-relaunch")
+        XCTAssertEqual(args[3], "4242")
+        XCTAssertEqual(args[4], bundlePath)
+    }
+
     // MARK: - PermissionStatusModel Refcounting & Task Cancellation
 
     func testPermissionStatusModelRefcountingAndCancelsAllFourAsyncTasksOnLastConsumerStop() async {

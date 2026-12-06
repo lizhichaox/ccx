@@ -129,6 +129,43 @@ extension AppDelegate {
         )
     }
 
+    static func makeResourceMetricsInput(
+        historyCount: Int,
+        maxHistoryCount: Int,
+        activePinCount: Int,
+        retentionPolicy: SnipHistoryRetention,
+        historyDirectoryURL: URL = ClipboardStore.defaultHistoryDirectoryURL(),
+        pasteboardDirectoryURL: URL = AppFileSaveCoordinator.defaultPasteboardRecordingsDirectoryURL(),
+        recordingStagingDirectoryURL: URL = RecordingCoordinator.stagingDirectoryURL()
+    ) -> SettingsResourceMetricsInput {
+        SettingsResourceMetricsInput(
+            historyCount: historyCount,
+            maxHistoryCount: maxHistoryCount,
+            activePinCount: activePinCount,
+            cacheDirectories: [historyDirectoryURL, pasteboardDirectoryURL, recordingStagingDirectoryURL],
+            retentionPolicy: retentionPolicy,
+            measureDiskCacheBytes: {
+                let historyAndStagingBytes = AppResourceMonitor.totalRegularFilesByteSize(
+                    in: [historyDirectoryURL, recordingStagingDirectoryURL]
+                )
+                let pasteboardBytes = AppFileSaveCoordinator.measurePasteboardCacheBytes(in: pasteboardDirectoryURL)
+                let (total, overflow) = historyAndStagingBytes.addingReportingOverflow(pasteboardBytes)
+                return overflow ? UInt64.max : total
+            }
+        )
+    }
+
+    func applyHistoryRetentionPolicy(_ policy: SnipHistoryRetention) {
+        clipboardStore.retentionPolicy = policy
+        fileSaveCoordinator.handleRetentionPolicyChanged(policy)
+        settingsController?.updateHistoryPrivacy(
+            retention: clipboardStore.retentionPolicy,
+            concealClipboard: clipboardStore.concealFromClipboardManagers
+        )
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+    }
+
     func showSettings(anchoredTo anchorRect: NSRect? = nil) {
         recordingCoordinator.cancelIfInReadyPhase()
         let hasClearable = hasClearableCCXHistory
@@ -149,19 +186,12 @@ extension AppDelegate {
                 concealClipboard: clipboardStore.concealFromClipboardManagers,
                 resourceMetricsProvider: { [weak self] in
                     guard let self else { return .empty }
-                    let historyDir = ClipboardStore.defaultHistoryDirectoryURL()
-                    let pasteboardDir = self.fileSaveCoordinator.pasteboardRecordingsDirectoryURL
-                    return SettingsResourceMetricsInput(
+                    return Self.makeResourceMetricsInput(
                         historyCount: self.clipboardStore.history.count,
                         maxHistoryCount: self.clipboardStore.maxHistoryCount,
                         activePinCount: self.pinManager.pinCount,
-                        cacheDirectories: [historyDir, pasteboardDir],
-                        measureDiskCacheBytes: {
-                            let historyBytes = AppResourceMonitor.totalRegularFilesByteSize(in: [historyDir])
-                            let pasteboardBytes = AppFileSaveCoordinator.measurePasteboardCacheBytes(in: pasteboardDir)
-                            let (total, overflow) = historyBytes.addingReportingOverflow(pasteboardBytes)
-                            return overflow ? UInt64.max : total
-                        }
+                        retentionPolicy: self.clipboardStore.retentionPolicy,
+                        pasteboardDirectoryURL: self.fileSaveCoordinator.pasteboardRecordingsDirectoryURL
                     )
                 },
                 onBeginShortcutRecording: { [weak self] in
@@ -217,10 +247,7 @@ extension AppDelegate {
                     )
                 },
                 onChangeHistoryRetention: { [weak self] policy in
-                    guard let self else { return }
-                    self.clipboardStore.retentionPolicy = policy
-                    self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
-                    self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+                    self?.applyHistoryRetentionPolicy(policy)
                 },
                 onToggleConcealClipboard: { [weak self] concealed in
                     self?.clipboardStore.concealFromClipboardManagers = concealed

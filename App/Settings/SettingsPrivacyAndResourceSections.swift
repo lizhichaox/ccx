@@ -17,20 +17,24 @@ extension SettingsWindowController {
                 historyCount: input.historyCount,
                 maxHistoryCount: input.maxHistoryCount,
                 activePinCount: input.activePinCount,
-                diskCacheBytes: resourceState.snapshot.diskCacheBytes
+                diskCacheBytes: resourceState.snapshot.diskCacheBytes,
+                retentionPolicy: input.retentionPolicy
             )
             applyResourceSnapshotIfDisplayChanged(collapsedSnapshot, isExpanded: false)
             return
         }
 
         let input = resourceMetricsProvider()
-        if resourceState.snapshot.physicalMemoryBytes == nil {
+        if resourceState.snapshot.physicalMemoryBytes == nil
+            || resourceState.snapshot.retentionPolicy != input.retentionPolicy
+        {
             let initialSnapshot = ResourceUsageSnapshot(
                 physicalMemoryBytes: AppResourceMonitor.currentPhysicalMemoryBytes(),
                 historyCount: input.historyCount,
                 maxHistoryCount: input.maxHistoryCount,
                 activePinCount: input.activePinCount,
-                diskCacheBytes: resourceState.snapshot.diskCacheBytes
+                diskCacheBytes: resourceState.snapshot.diskCacheBytes,
+                retentionPolicy: input.retentionPolicy
             )
             applyResourceSnapshotIfDisplayChanged(initialSnapshot, isExpanded: true)
         }
@@ -54,7 +58,8 @@ extension SettingsWindowController {
                     historyCount: latestInput.historyCount,
                     maxHistoryCount: latestInput.maxHistoryCount,
                     activePinCount: latestInput.activePinCount,
-                    diskCacheBytes: diskBytes
+                    diskCacheBytes: diskBytes,
+                    retentionPolicy: latestInput.retentionPolicy
                 )
                 self.applyResourceSnapshotIfDisplayChanged(updated, isExpanded: true)
             }
@@ -166,8 +171,10 @@ extension SettingsWindowController {
                 || current.historyCount != candidate.historyCount
                 || current.maxHistoryCount != candidate.maxHistoryCount
                 || current.activePinCount != candidate.activePinCount
+                || current.retentionPolicy != candidate.retentionPolicy
         } else {
             displayChanged = current.formattedMemory != candidate.formattedMemory
+                || current.retentionPolicy != candidate.retentionPolicy
         }
         if displayChanged {
             resourceState.snapshot = candidate

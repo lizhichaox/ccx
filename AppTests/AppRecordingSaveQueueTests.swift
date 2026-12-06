@@ -337,4 +337,138 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             XCTAssertTrue(permMsg.contains("permission"))
         }
     }
+
+    func testPasteboardRecordingsClearedOnRetentionSwitchAndTerminateForClearOnQuitAndDisabled() async throws {
+        let pasteboard = InMemoryClipboardPasteboard()
+        let clipboardStore = ClipboardStore(pasteboard: pasteboard, userDefaults: userDefaults)
+        let arbiter = ActivityArbiter()
+        let pasteDir = tempRoot.appendingPathComponent("RetentionPasteboard", isDirectory: true)
+
+        let coordinator = AppFileSaveCoordinator(
+            clipboardStore: clipboardStore,
+            activityArbiter: arbiter,
+            userDefaults: userDefaults,
+            pasteboardDirectoryProvider: { pasteDir }
+        )
+
+        func seedPasteboardRecording(name: String) throws -> URL {
+            XCTAssertTrue(AtomicFileWriter.ensurePrivateDirectory(at: pasteDir))
+            let url = pasteDir.appendingPathComponent(name)
+            try Data("RECORDING-BYTES".utf8).write(to: url)
+            PrivateFileSecurity.restrictRegularFilePermissions(at: url, mode: 0o600)
+            return url
+        }
+
+        // 1. Non-purging policies (.keep20, .clearAfter24Hours) preserve pasteboard files on switch & terminate.
+        let keptFile = try seedPasteboardRecording(name: "kept.mp4")
+        clipboardStore.retentionPolicy = .keep20
+        coordinator.handleRetentionPolicyChanged(.keep20)
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptFile.path))
+
+        clipboardStore.retentionPolicy = .clearAfter24Hours
+        coordinator.handleRetentionPolicyChanged(.clearAfter24Hours)
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptFile.path))
+
+        coordinator.clearPasteboardRecordingsIfNeededOnTerminate()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keptFile.path))
+
+        // 2. Switching to .clearOnQuit immediately clears pasteboard dir (while preserving symlink targets).
+        let externalVictim = tempRoot.appendingPathComponent("external-victim.dat")
+        try Data("PRESERVE".utf8).write(to: externalVictim)
+        let symlinkEntry = pasteDir.appendingPathComponent("symlink.mp4")
+        try FileManager.default.createSymbolicLink(at: symlinkEntry, withDestinationURL: externalVictim)
+
+        clipboardStore.retentionPolicy = .clearOnQuit
+        coordinator.handleRetentionPolicyChanged(.clearOnQuit)
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: keptFile.path))
+        XCTAssertEqual(try Data(contentsOf: externalVictim), Data("PRESERVE".utf8))
+
+        // 3. Terminate under .clearOnQuit clears synchronously (no flush needed before asserting).
+        let quitFile = try seedPasteboardRecording(name: "quit-clear.mp4")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: quitFile.path))
+        coordinator.clearPasteboardRecordingsIfNeededOnTerminate()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: quitFile.path))
+
+        // 4. Switching to .disabled clears immediately, and terminate under .disabled clears synchronously.
+        clipboardStore.retentionPolicy = .keep20
+        let disabledSwitchFile = try seedPasteboardRecording(name: "disabled-switch.mp4")
+        clipboardStore.retentionPolicy = .disabled
+        coordinator.handleRetentionPolicyChanged(.disabled)
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disabledSwitchFile.path))
+
+        let disabledQuitFile = try seedPasteboardRecording(name: "disabled-quit.mp4")
+        coordinator.clearPasteboardRecordingsIfNeededOnTerminate()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disabledQuitFile.path))
+    }
+
+    func testResourceMetricsInputIncludesRecordingStagingDirectoryAndRetentionPolicy() throws {
+        // Default wiring includes RecordingCoordinator.stagingDirectoryURL() and forwards retentionPolicy.
+        let defaultInput = AppDelegate.makeResourceMetricsInput(
+            historyCount: 3,
+            maxHistoryCount: 20,
+            activePinCount: 1,
+            retentionPolicy: .clearOnQuit
+        )
+        XCTAssertEqual(defaultInput.retentionPolicy, .clearOnQuit)
+        XCTAssertTrue(
+            defaultInput.cacheDirectories.contains(RecordingCoordinator.stagingDirectoryURL()),
+            "Settings Resource Usage cache directories must include RecordingCoordinator.stagingDirectoryURL()"
+        )
+
+        // Custom directories verify disk cache byte measurement sums history + pasteboard + recording staging.
+        let historyDir = tempRoot.appendingPathComponent("History", isDirectory: true)
+        let pasteDir = tempRoot.appendingPathComponent("Pasteboard", isDirectory: true)
+        let stagingDir = tempRoot.appendingPathComponent("Staging", isDirectory: true)
+        for dir in [historyDir, pasteDir, stagingDir] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        try Data(repeating: 0x01, count: 1_200).write(to: historyDir.appendingPathComponent("h.png"))
+        try Data(repeating: 0x02, count: 2_300).write(to: pasteDir.appendingPathComponent("p.mp4"))
+        try Data(repeating: 0x03, count: 3_500).write(to: stagingDir.appendingPathComponent("s.mp4"))
+
+        let customInput = AppDelegate.makeResourceMetricsInput(
+            historyCount: 2,
+            maxHistoryCount: 20,
+            activePinCount: 1,
+            retentionPolicy: .clearOnQuit,
+            historyDirectoryURL: historyDir,
+            pasteboardDirectoryURL: pasteDir,
+            recordingStagingDirectoryURL: stagingDir
+        )
+        XCTAssertEqual(customInput.cacheDirectories, [historyDir, pasteDir, stagingDir])
+        XCTAssertEqual(customInput.measureDiskCacheBytes?(), 7_000)
+
+        // SettingsWindowController propagates retentionPolicy into ResourceUsageSnapshot and retention-aware guide copy.
+        let controller = SettingsWindowController(
+            updateManager: AppUpdateManager(),
+            historyRetention: .clearOnQuit,
+            resourceMetricsProvider: { customInput }
+        )
+        XCTAssertEqual(controller.resourceState.snapshot.retentionPolicy, .clearOnQuit)
+        CCXL10n.withLanguageForTesting(.en) {
+            let items = Dictionary(
+                uniqueKeysWithValues: controller.resourceState.snapshot
+                    .guideItems(automaticallyChecksForUpdates: false)
+                    .map { ($0.kind, $0) }
+            )
+            XCTAssertTrue(items[.memory]?.detail.contains("RAM-only") == true)
+            XCTAssertTrue(items[.storage]?.detail.contains("skips disk cache") == true)
+        }
+
+        controller.updateHistoryPrivacy(retention: .disabled, concealClipboard: false)
+        XCTAssertEqual(controller.resourceState.snapshot.retentionPolicy, .disabled)
+        CCXL10n.withLanguageForTesting(.en) {
+            let items = Dictionary(
+                uniqueKeysWithValues: controller.resourceState.snapshot
+                    .guideItems(automaticallyChecksForUpdates: false)
+                    .map { ($0.kind, $0) }
+            )
+            XCTAssertTrue(items[.memory]?.detail.contains("History off") == true)
+            XCTAssertTrue(items[.storage]?.detail.contains("History disk cache off") == true)
+        }
+    }
 }

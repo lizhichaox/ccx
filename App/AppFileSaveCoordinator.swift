@@ -664,11 +664,36 @@ final class AppFileSaveCoordinator {
         }
     }
 
+    static func shouldClearPasteboardRecordings(for policy: SnipHistoryRetention) -> Bool {
+        policy == .clearOnQuit || policy == .disabled
+    }
+
     func scheduleClearPasteboardRecordings() {
         let dir = pasteboardDirectoryProvider()
         Self.pasteboardCleanupQueue.async {
             AtomicFileWriter.clearPrivateEntries(in: dir)
         }
+    }
+
+    func clearPasteboardRecordingsSynchronously() {
+        let dir = pasteboardDirectoryProvider()
+        Self.pasteboardCleanupQueue.sync {
+            AtomicFileWriter.clearPrivateEntries(in: dir)
+        }
+    }
+
+    func clearPasteboardRecordingsIfNeededOnTerminate() {
+        guard Self.shouldClearPasteboardRecordings(for: clipboardStore.retentionPolicy) else { return }
+        clearPasteboardRecordingsSynchronously()
+    }
+
+    func handleRetentionPolicyChanged(_ policy: SnipHistoryRetention) {
+        guard Self.shouldClearPasteboardRecordings(for: policy) else { return }
+        scheduleClearPasteboardRecordings()
+    }
+
+    func flushPasteboardCleanupForTesting() {
+        Self.pasteboardCleanupQueue.sync {}
     }
 
     nonisolated static func measurePasteboardCacheBytes(in directory: URL) -> UInt64 {

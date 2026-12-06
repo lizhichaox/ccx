@@ -232,6 +232,7 @@ struct SettingsResourceMetricsInput: Sendable {
     let maxHistoryCount: Int
     let activePinCount: Int
     let cacheDirectories: [URL]
+    let retentionPolicy: SnipHistoryRetention?
     let measureDiskCacheBytes: (@Sendable () -> UInt64)?
 
     init(
@@ -239,12 +240,14 @@ struct SettingsResourceMetricsInput: Sendable {
         maxHistoryCount: Int,
         activePinCount: Int,
         cacheDirectories: [URL],
+        retentionPolicy: SnipHistoryRetention? = nil,
         measureDiskCacheBytes: (@Sendable () -> UInt64)? = nil
     ) {
         self.historyCount = historyCount
         self.maxHistoryCount = maxHistoryCount
         self.activePinCount = activePinCount
         self.cacheDirectories = cacheDirectories
+        self.retentionPolicy = retentionPolicy
         self.measureDiskCacheBytes = measureDiskCacheBytes
     }
 
@@ -252,6 +255,7 @@ struct SettingsResourceMetricsInput: Sendable {
         historyCount: 0,
         maxHistoryCount: 20,
         activePinCount: 0,
-        cacheDirectories: []
+        cacheDirectories: [],
+        retentionPolicy: nil
     )
 }

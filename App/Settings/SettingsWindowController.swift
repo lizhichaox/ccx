@@ -20,7 +20,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let permissions: PermissionStatusModel
     let hotKeyState: SettingsHotKeyState
     let launchAtLoginState = SettingsLaunchAtLoginState()
-    let resourceState = SettingsResourceState()
+    let resourceState: SettingsResourceState
     let updateManager: AppUpdateManager
     let resourceMetricsProvider: () -> SettingsResourceMetricsInput
     let onBeginShortcutRecording: @MainActor () -> Void
@@ -94,6 +94,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             isCustomRecordingsFolder: isCustomRecordingsFolder,
             historyRetention: historyRetention,
             concealFromClipboardManagers: concealClipboard
+        )
+        self.resourceState = SettingsResourceState(
+            snapshot: ResourceUsageSnapshot(retentionPolicy: historyRetention)
         )
         self.resourceMetricsProvider = resourceMetricsProvider
         self.onBeginShortcutRecording = onBeginShortcutRecording
@@ -223,6 +226,17 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     func updateHistoryPrivacy(retention: SnipHistoryRetention, concealClipboard: Bool) {
         if hotKeyState.historyRetention != retention {
             hotKeyState.historyRetention = retention
+        }
+        if resourceState.snapshot.retentionPolicy != retention {
+            let current = resourceState.snapshot
+            resourceState.snapshot = ResourceUsageSnapshot(
+                physicalMemoryBytes: current.physicalMemoryBytes,
+                historyCount: current.historyCount,
+                maxHistoryCount: current.maxHistoryCount,
+                activePinCount: current.activePinCount,
+                diskCacheBytes: current.diskCacheBytes,
+                retentionPolicy: retention
+            )
         }
         if hotKeyState.concealFromClipboardManagers != concealClipboard {
             hotKeyState.concealFromClipboardManagers = concealClipboard

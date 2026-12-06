@@ -211,7 +211,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let snipHotKeyRegistered = hotKeyCoordinator.registerInitialBindings()
 
         RecordingCoordinator.cleanupTemporaryRecordings()
-        fileSaveCoordinator.scheduleStartupPasteboardCleanup()
+        if AppFileSaveCoordinator.shouldClearPasteboardRecordings(for: clipboardStore.retentionPolicy) {
+            fileSaveCoordinator.scheduleClearPasteboardRecordings()
+        } else {
+            fileSaveCoordinator.scheduleStartupPasteboardCleanup()
+        }
         DispatchQueue.global(qos: .utility).async {
             AppUpdateInstaller.cleanupStaleStagingDirectories()
         }
@@ -423,6 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recordingCoordinator.cancelActiveSession()
         hotKeyCoordinator.unregisterAll()
         clipboardStore.handleApplicationWillTerminate()
+        fileSaveCoordinator.clearPasteboardRecordingsIfNeededOnTerminate()
         if isRelaunching {
             if !updateManager.applyPreparedUpdateOnQuitIfReady(relaunch: true) {
                 _ = AppRelauncher.spawnRelaunchHelper()
