@@ -665,10 +665,11 @@ final class AppUpdaterTests: XCTestCase {
                 XCTAssertEqual(teamID, "TESTTEAM01")
                 verifiedBox.value = true
             },
-            installHandler: { _, targetURL, _, relaunch in
+            installHandler: { _, targetURL, cleanupDir, relaunch in
                 XCTAssertEqual(targetURL.path, fakeInstalledApp.path)
                 installedBox.value = true
                 relaunchBox.value = relaunch
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { canTerminateBox.value },
             onBlockedByActiveSession: { blockedCountBox.value += 1 },
@@ -1002,8 +1003,9 @@ final class AppUpdaterTests: XCTestCase {
             verifyHandler: { _, _, _, _ in
                 verifyCount.value += 1
             },
-            installHandler: { _, _, _, _ in
+            installHandler: { _, _, cleanupDir, _ in
                 installCount.value += 1
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { false },
@@ -1060,7 +1062,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in },
-            installHandler: { _, _, _, _ in installCount.value += 1 },
+            installHandler: { _, _, cleanupDir, _ in
+                installCount.value += 1
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
+            },
             canTerminateNow: { true },
             canInstallSilentlyNow: { false },
             terminateHandler: { terminateCount.value += 1 }
@@ -1106,9 +1111,10 @@ final class AppUpdaterTests: XCTestCase {
             verifyHandler: { _, _, _, _ in
                 verifyCount.value += 1
             },
-            installHandler: { _, targetURL, _, relaunch in
+            installHandler: { _, targetURL, cleanupDir, relaunch in
                 XCTAssertEqual(targetURL.path, fakeInstalledApp.path)
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { canInstallSilently.value },
@@ -1163,7 +1169,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in },
-            installHandler: { _, _, _, _ in installCount.value += 1 },
+            installHandler: { _, _, cleanupDir, _ in
+                installCount.value += 1
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
+            },
             canTerminateNow: { true },
             canInstallSilentlyNow: { canInstallSilently.value },
             terminateHandler: { terminateCount.value += 1 }
@@ -1211,9 +1220,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in verifyCount.value += 1 },
-            installHandler: { _, targetURL, _, relaunch in
+            installHandler: { _, targetURL, cleanupDir, relaunch in
                 XCTAssertEqual(targetURL.path, fakeInstalledApp.path)
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canInstallSilentlyNow: { false }
         )
@@ -1264,9 +1274,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in verifyCount.value += 1 },
-            installHandler: { _, targetURL, _, relaunch in
+            installHandler: { _, targetURL, cleanupDir, relaunch in
                 XCTAssertEqual(targetURL.path, fakeInstalledApp.path)
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { false },
@@ -1322,8 +1333,9 @@ final class AppUpdaterTests: XCTestCase {
                     throw AppUpdateError.invalidBundleMetadata
                 }
             },
-            installHandler: { _, _, _, relaunch in
+            installHandler: { _, _, cleanupDir, relaunch in
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { false },
@@ -1406,7 +1418,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in },
-            installHandler: { _, _, _, _ in installCount.value += 1 },
+            installHandler: { _, _, cleanupDir, _ in
+                installCount.value += 1
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
+            },
             canTerminateNow: { true },
             canInstallSilentlyNow: { true },
             terminateHandler: { terminateCount.value += 1 }
@@ -1920,8 +1935,9 @@ final class AppUpdaterTests: XCTestCase {
             verifyHandler: { _, _, _, _ in
                 verifyCount.value += 1
             },
-            installHandler: { _, _, _, relaunch in
+            installHandler: { _, _, cleanupDir, relaunch in
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { false },
@@ -2239,9 +2255,10 @@ final class AppUpdaterTests: XCTestCase {
                 return extracted
             },
             verifyHandler: { _, _, _, _ in },
-            installHandler: { _, _, _, relaunch in
+            installHandler: { _, _, cleanupDir, relaunch in
                 installCount.value += 1
                 relaunchFlags.value.append(relaunch)
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
             },
             canTerminateNow: { true },
             canInstallSilentlyNow: { canInstallSilently.value },
@@ -2330,7 +2347,10 @@ final class AppUpdaterTests: XCTestCase {
                     _ = releaseVerify.wait(timeout: .now() + 5)
                 }
             },
-            installHandler: { _, _, _, _ in installCount.value += 1 },
+            installHandler: { _, _, cleanupDir, _ in
+                installCount.value += 1
+                AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: cleanupDir)
+            },
             canTerminateNow: { canTerminate.value },
             canInstallSilentlyNow: { canInstallSilently.value },
             onBlockedByActiveSession: { blockedCount.value += 1 },
@@ -3388,5 +3408,34 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertFalse(badResetEmpty)
         XCTAssertFalse(badResetFlag)
         XCTAssertFalse(badResetNil)
+    }
+
+    @MainActor
+    func testInitDoesNotInvokeSigningIdentityProvidersSynchronously() async throws {
+        let bundleIDCalls = AtomicBox(0)
+        let teamIDCalls = AtomicBox(0)
+        let manager = AppUpdateManager(
+            userDefaults: makeTestUserDefaults(),
+            currentVersion: AppSemanticVersion(major: 0, minor: 11, patch: 0),
+            currentBundleID: nil,
+            currentSigningBundleIDProvider: {
+                bundleIDCalls.value += 1
+                return "com.lizhichaox.ccx"
+            },
+            currentTeamIDProvider: {
+                teamIDCalls.value += 1
+                return "TESTTEAM01"
+            },
+            transport: MockAppUpdateTransport()
+        )
+
+        // Launch initialization on @MainActor must never trigger synchronous Security signing IPC.
+        XCTAssertEqual(bundleIDCalls.value, 0)
+        XCTAssertEqual(teamIDCalls.value, 0)
+
+        // Lazy resolution invokes the provider once and caches the result.
+        XCTAssertEqual(manager.currentBundleID, "com.lizhichaox.ccx")
+        XCTAssertEqual(manager.currentBundleID, "com.lizhichaox.ccx")
+        XCTAssertEqual(bundleIDCalls.value, 1)
     }
 }

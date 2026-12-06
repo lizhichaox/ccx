@@ -1,9 +1,13 @@
 import Foundation
+import os
 import Security
 
 /// Cryptographically verifies extracted `.app` bundles against Apple's Developer ID chain,
 /// dynamically matching the currently running app's Bundle ID and Team ID.
 public enum AppCodeSignatureVerifier {
+    private static let cachedSelfIdentityLock = OSAllocatedUnfairLock<(resolved: Bool, identity: AppSigningIdentity?)>(
+        initialState: (false, nil)
+    )
     /// Returns `true` when `bundleID` contains only `[A-Za-z0-9.-]` with valid dot placement.
     public static func isValidBundleID(_ bundleID: String) -> Bool {
         guard !bundleID.isEmpty,
@@ -35,7 +39,27 @@ public enum AppCodeSignatureVerifier {
 
     /// Dynamically inspects the currently running application's code signature to read its
     /// Bundle ID and Team ID without hardcoding any identity values in source.
+    ///
+    /// Caches the resolved identity for the lifetime of the process since a running binary's
+    /// code signature is immutable, avoiding repeated `SecCodeCopySigningInformation` IPC.
     public static func currentAppSigningIdentity() -> AppSigningIdentity? {
+        if let cached = cachedSelfIdentityLock.withLock({ $0.resolved ? $0.identity : nil }) {
+            return cached
+        }
+        let alreadyResolved = cachedSelfIdentityLock.withLock(\.resolved)
+        if alreadyResolved {
+            return nil
+        }
+
+        let resolved = readCurrentAppSigningIdentity()
+        cachedSelfIdentityLock.withLock { state in
+            state.resolved = true
+            state.identity = resolved
+        }
+        return resolved
+    }
+
+    private static func readCurrentAppSigningIdentity() -> AppSigningIdentity? {
         var selfCode: SecCode?
         guard SecCodeCopySelf(SecCSFlags(), &selfCode) == errSecSuccess,
               let selfCode

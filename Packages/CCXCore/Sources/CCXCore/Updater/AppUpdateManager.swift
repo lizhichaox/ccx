@@ -121,7 +121,8 @@ public final class AppUpdateManager: ObservableObject {
 
     internal let userDefaults: UserDefaults
     internal let currentVersion: AppSemanticVersion
-    internal let currentBundleID: String
+    internal let resolveCurrentBundleID: @Sendable () -> String
+    internal var currentBundleID: String { resolveCurrentBundleID() }
     internal let currentBundleURL: URL
     internal let currentTeamIDProvider: @Sendable () -> String?
     internal let manifestSigningPublicKeyBase64: String?
@@ -165,7 +166,7 @@ public final class AppUpdateManager: ObservableObject {
             Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
         },
         currentBundleID: String? = nil,
-        currentSigningBundleIDProvider: () -> String? = {
+        currentSigningBundleIDProvider: @escaping @Sendable () -> String? = {
             AppCodeSignatureVerifier.currentAppSigningIdentity()?.bundleID
         },
         currentBundleURL: URL? = nil,
@@ -211,11 +212,17 @@ public final class AppUpdateManager: ObservableObject {
             self.hasValidCurrentVersion = false
         }
 
-        let resolvedBundleID = currentBundleID
-            ?? currentSigningBundleIDProvider()
-            ?? Bundle.main.bundleIdentifier
-            ?? "com.lizhichaox.ccx"
-        self.currentBundleID = resolvedBundleID
+        let bundleIDCache = OSAllocatedUnfairLock<String?>(initialState: currentBundleID)
+        let fallbackBundleID = Bundle.main.bundleIdentifier ?? "com.lizhichaox.ccx"
+        let resolveBundleID: @Sendable () -> String = {
+            if let cached = bundleIDCache.withLock({ $0 }) {
+                return cached
+            }
+            let resolved = currentSigningBundleIDProvider() ?? fallbackBundleID
+            bundleIDCache.withLock { $0 = resolved }
+            return resolved
+        }
+        self.resolveCurrentBundleID = resolveBundleID
         self.currentBundleURL = currentBundleURL ?? Bundle.main.bundleURL
         self.currentTeamIDProvider = currentTeamIDProvider
         self.manifestSigningPublicKeyBase64 = manifestSigningPublicKeyBase64
@@ -228,7 +235,7 @@ public final class AppUpdateManager: ObservableObject {
         self.installHandler = installHandler ?? { verifiedAppURL, targetAppURL, cleanupDirectoryURL, relaunch in
             guard let teamID = currentTeamIDProvider(),
                   let designatedRequirement = AppCodeSignatureVerifier.buildDeveloperIDRequirementString(
-                      bundleID: resolvedBundleID,
+                      bundleID: resolveBundleID(),
                       teamID: teamID
                   )
             else {
@@ -376,7 +383,7 @@ public final class AppUpdateManager: ObservableObject {
             activeTaskID = taskID
             state = .verifying(release)
 
-            let currentBundleID = self.currentBundleID
+            let resolveCurrentBundleID = self.resolveCurrentBundleID
             let currentTeamIDProvider = self.currentTeamIDProvider
             let verifyHandler = self.verifyHandler
 
@@ -393,8 +400,9 @@ public final class AppUpdateManager: ObservableObject {
                 do {
                     let verifyTask = Task.detached(priority: .userInitiated) {
                         try Task.checkCancellation()
+                        let expectedBundleID = resolveCurrentBundleID()
                         let expectedTeamID = currentTeamIDProvider()
-                        try verifyHandler(prepared.verifiedAppURL, currentBundleID, release.version, expectedTeamID)
+                        try verifyHandler(prepared.verifiedAppURL, expectedBundleID, release.version, expectedTeamID)
                     }
                     try await withTaskCancellationHandler {
                         try await verifyTask.value

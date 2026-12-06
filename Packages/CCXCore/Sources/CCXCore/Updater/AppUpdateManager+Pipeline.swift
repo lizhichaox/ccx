@@ -80,15 +80,16 @@ extension AppUpdateManager {
             return
         }
 
-        let currentBundleID = self.currentBundleID
+        let resolveCurrentBundleID = self.resolveCurrentBundleID
         let currentTeamIDProvider = self.currentTeamIDProvider
         let verifyHandler = self.verifyHandler
 
         do {
             let verifyTask = Task.detached(priority: .utility) {
                 try Task.checkCancellation()
+                let expectedBundleID = resolveCurrentBundleID()
                 let expectedTeamID = currentTeamIDProvider()
-                try verifyHandler(prepared.verifiedAppURL, currentBundleID, release.version, expectedTeamID)
+                try verifyHandler(prepared.verifiedAppURL, expectedBundleID, release.version, expectedTeamID)
             }
             try await withTaskCancellationHandler {
                 try await verifyTask.value
@@ -187,7 +188,7 @@ extension AppUpdateManager {
 
         let transport = self.transport
         let userAgent = self.userAgent
-        let currentBundleID = self.currentBundleID
+        let resolveCurrentBundleID = self.resolveCurrentBundleID
         let currentTeamIDProvider = self.currentTeamIDProvider
         let manifestSigningPublicKeyBase64 = self.manifestSigningPublicKeyBase64
         let extractHandler = self.extractHandler
@@ -287,8 +288,9 @@ extension AppUpdateManager {
                 let extractedAppURL = try extractHandler(zipFileURL, extractDirURL)
                 try Task.checkCancellation()
 
+                let expectedBundleID = resolveCurrentBundleID()
                 let expectedTeamID = currentTeamIDProvider()
-                try verifyHandler(extractedAppURL, currentBundleID, release.version, expectedTeamID)
+                try verifyHandler(extractedAppURL, expectedBundleID, release.version, expectedTeamID)
                 _ = PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: zipFileURL)
                 completedNormally = true
                 return extractedAppURL
