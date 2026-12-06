@@ -68,6 +68,8 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     internal var isCheatSheetVisibleForTesting: Bool { cheatSheetPanel != nil }
     internal var textSelectionViewForTesting: NSTextView? { pinView.textSelectionViewForTesting }
     internal var hoverToolbarButtonForTesting: NSButton? { pinView.hoverToolbarButton }
+    internal var imageLayerForTesting: CALayer { pinView.imageLayer }
+    internal var contentOpacityForTesting: CGFloat { pinView.contentOpacity }
     internal var borderLayerForTesting: CALayer { pinView.borderLayerForTesting }
     internal var annotationOverlayViewForTesting: NSView { pinView.annotationOverlayViewForTesting }
     internal var clickThroughBadgeForTesting: NSView { pinView.clickThroughBadgeForTesting }
@@ -199,17 +201,19 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     }
 
     private func applyState(from previous: PinState?, resizeKeeping anchor: CGPoint?) {
-        alphaValue = state.opacity
+        alphaValue = state.isClickThrough ? 1.0 : state.opacity
         hasShadow = state.showsShadow
         ignoresMouseEvents = state.isClickThrough
         if state.isClickThrough && isKeyWindow {
             resignKey()
         }
 
+        let opacityChanged = previous.map { abs($0.opacity - state.opacity) > 0.0001 } ?? false
         let needsContentRedraw = previous == nil
             || previous?.isThumbnail != state.isThumbnail
             || previous?.showsBorder != state.showsBorder
             || previous?.isClickThrough != state.isClickThrough
+            || (opacityChanged && state.isClickThrough)
             || previous?.rotationDegrees != state.rotationDegrees
             || previous?.isFlippedHorizontally != state.isFlippedHorizontally
             || previous?.isFlippedVertically != state.isFlippedVertically

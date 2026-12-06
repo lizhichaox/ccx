@@ -173,4 +173,115 @@ final class PinRefactorPrimitiveTests: XCTestCase {
 
         XCTAssertLessThanOrEqual(editor.stringValue.utf8.count, AnnotationItem.maxTextLength)
     }
+
+    private func centerPixelAlpha(of view: NSView) throws -> CGFloat {
+        let size = view.bounds.size
+        let width = max(1, Int(size.width.rounded()))
+        let height = max(1, Int(size.height.rounded()))
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let gfxContext = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: rep))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gfxContext
+        view.draw(view.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        let color = try XCTUnwrap(rep.colorAt(x: width / 2, y: height / 2))
+        return color.alphaComponent
+    }
+
+    func testClickThroughLowOpacityKeepsOutlineAndBadgeLegibleAndRestoresCleanly() throws {
+        // 1. Image pin: dimmed to 0.1 in normal mode vs click-through mode and restored cleanly.
+        let image = try makeSolidImage(width: 320, height: 180)
+        let imagePanel = PinPanel(
+            content: .image(image, scale: 2),
+            frame: CGRect(x: 100, y: 100, width: 160, height: 90)
+        )
+        defer { imagePanel.close() }
+
+        imagePanel.setOpacity(0.1)
+        XCTAssertEqual(imagePanel.alphaValue, 0.1, accuracy: 0.001)
+        XCTAssertEqual(imagePanel.contentOpacityForTesting, 1.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.imageLayerForTesting.opacity), 1.0, accuracy: 0.001)
+        XCTAssertTrue(imagePanel.clickThroughBadgeForTesting.isHidden)
+
+        imagePanel.setClickThrough(true)
+        XCTAssertEqual(imagePanel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(imagePanel.contentOpacityForTesting, 0.1, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.imageLayerForTesting.opacity), 0.1, accuracy: 0.001)
+        XCTAssertFalse(imagePanel.borderLayerForTesting.isHidden)
+        XCTAssertEqual(imagePanel.borderLayerForTesting.borderWidth, 3.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.borderLayerForTesting.opacity), 1.0, accuracy: 0.001)
+        XCTAssertFalse(imagePanel.clickThroughBadgeForTesting.isHidden)
+        XCTAssertEqual(imagePanel.clickThroughBadgeForTesting.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.clickThroughBadgeForTesting.layer?.opacity ?? 1.0), 1.0, accuracy: 0.001)
+
+        // Updating opacity while click-through keeps panel alphaValue at 1.0 and tracks content layer opacity.
+        imagePanel.setOpacity(0.35)
+        XCTAssertEqual(imagePanel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.imageLayerForTesting.opacity), 0.35, accuracy: 0.001)
+        imagePanel.setOpacity(0.1)
+        XCTAssertEqual(imagePanel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.imageLayerForTesting.opacity), 0.1, accuracy: 0.001)
+
+        // Turning click-through off restores normal window-level opacity cleanly.
+        imagePanel.setClickThrough(false)
+        XCTAssertEqual(imagePanel.alphaValue, 0.1, accuracy: 0.001)
+        XCTAssertEqual(imagePanel.contentOpacityForTesting, 1.0, accuracy: 0.001)
+        XCTAssertEqual(Double(imagePanel.imageLayerForTesting.opacity), 1.0, accuracy: 0.001)
+        XCTAssertTrue(imagePanel.clickThroughBadgeForTesting.isHidden)
+
+        // 2. Direct-drawn color & text pins: card content dims to ~0.1 while panel/border/badge stay at 1.0.
+        let colorPanel = PinPanel(
+            content: .color(CCXColorSample(red: 51, green: 153, blue: 230)),
+            frame: CGRect(x: 100, y: 100, width: 236, height: 88),
+            state: PinState(opacity: 0.1, isClickThrough: true)
+        )
+        defer { colorPanel.close() }
+        let colorView = try XCTUnwrap(colorPanel.contentView)
+
+        XCTAssertEqual(colorPanel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(colorPanel.contentOpacityForTesting, 0.1, accuracy: 0.001)
+        XCTAssertEqual(colorPanel.borderLayerForTesting.borderWidth, 3.0, accuracy: 0.001)
+        XCTAssertEqual(Double(colorPanel.borderLayerForTesting.opacity), 1.0, accuracy: 0.001)
+        XCTAssertFalse(colorPanel.clickThroughBadgeForTesting.isHidden)
+        XCTAssertEqual(colorPanel.clickThroughBadgeForTesting.alphaValue, 1.0, accuracy: 0.001)
+        let dimmedColorAlpha = try centerPixelAlpha(of: colorView)
+        XCTAssertEqual(dimmedColorAlpha, 0.1, accuracy: 0.08)
+
+        colorPanel.setClickThrough(false)
+        XCTAssertEqual(colorPanel.alphaValue, 0.1, accuracy: 0.001)
+        XCTAssertEqual(colorPanel.contentOpacityForTesting, 1.0, accuracy: 0.001)
+        let restoredColorAlpha = try centerPixelAlpha(of: colorView)
+        XCTAssertGreaterThan(restoredColorAlpha, 0.9)
+
+        let textPanel = PinPanel(
+            content: .text("Click-through opacity test"),
+            frame: CGRect(x: 100, y: 100, width: 200, height: 80)
+        )
+        defer { textPanel.close() }
+        let textView = try XCTUnwrap(textPanel.contentView)
+        textPanel.setOpacity(0.1)
+        textPanel.setClickThrough(true)
+        XCTAssertEqual(textPanel.alphaValue, 1.0, accuracy: 0.001)
+        XCTAssertEqual(textPanel.contentOpacityForTesting, 0.1, accuracy: 0.001)
+        XCTAssertFalse(textPanel.clickThroughBadgeForTesting.isHidden)
+        let dimmedTextAlpha = try centerPixelAlpha(of: textView)
+        XCTAssertEqual(dimmedTextAlpha, 0.1, accuracy: 0.08)
+
+        textPanel.setClickThrough(false)
+        XCTAssertEqual(textPanel.alphaValue, 0.1, accuracy: 0.001)
+        XCTAssertEqual(textPanel.contentOpacityForTesting, 1.0, accuracy: 0.001)
+        let restoredTextAlpha = try centerPixelAlpha(of: textView)
+        XCTAssertGreaterThan(restoredTextAlpha, 0.9)
+    }
 }

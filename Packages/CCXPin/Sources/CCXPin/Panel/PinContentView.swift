@@ -26,6 +26,10 @@ final class PinContentView: NSView {
     var clickThroughBadgeForTesting: NSView { clickThroughBadge }
     var hudViewForTesting: NSView { hudView }
     var hasTransparentCornersForTesting: Bool { cachedCornerAnalysis.hasTransparentCorners }
+    var contentOpacity: CGFloat {
+        guard let state = panel?.state else { return 1.0 }
+        return state.isClickThrough ? state.opacity : 1.0
+    }
 
     private let imageContainerLayer = CALayer()
     let imageLayer = CALayer()
@@ -292,6 +296,7 @@ final class PinContentView: NSView {
             imageContainerLayer.isHidden = false
             imageLayer.contents = cgImage
             imageLayer.contentsScale = scale
+            imageLayer.opacity = Float(contentOpacity)
             imageLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
 
             let rad = -CGFloat(state.rotationDegrees) * .pi / 180
@@ -334,9 +339,11 @@ final class PinContentView: NSView {
         } else {
             imageContainerLayer.isHidden = true
             imageLayer.contents = nil
+            imageLayer.opacity = 1.0
         }
 
         borderLayer.frame = bounds
+        borderLayer.opacity = 1.0
         borderLayer.cornerCurve = .continuous
         if state.isThumbnail {
             borderLayer.cornerRadius = PinLayout.thumbnailCornerRadius
@@ -482,6 +489,14 @@ final class PinContentView: NSView {
         let state = panel.state
         context.clear(bounds)
 
+        let opacity = contentOpacity
+        let usesContentAlphaLayer = opacity < 0.9999
+        if usesContentAlphaLayer {
+            context.saveGState()
+            context.setAlpha(opacity)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+        }
+
         if state.isThumbnail {
             let outline = NSBezierPath(
                 roundedRect: bounds,
@@ -491,6 +506,11 @@ final class PinContentView: NSView {
             drawThumbnail(panel: panel, clip: outline, context: context)
         } else {
             drawFull(panel: panel, context: context)
+        }
+
+        if usesContentAlphaLayer {
+            context.endTransparencyLayer()
+            context.restoreGState()
         }
     }
 
