@@ -28,6 +28,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
     private var isProgrammaticFrameUpdate = false
     private var lastRenderedSettings: RecordingSettings?
     private var lastRenderedTimerText = "00:00"
+    private var lastRenderedFinalizingPercent: Int?
     private var settings: RecordingSettings
     private var captureRect: CGRect
     private var visibleFrame: CGRect
@@ -94,6 +95,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
     var isMicLevelMeterVisible: Bool { !micLevelMeter.isHidden && activeRow === recordingRow }
     var micLevelForTesting: Float { micLevelMeter.level }
     var timerText: String { timerLabel.stringValue }
+    var finalizingTextForTesting: String { finalizingLabel.stringValue }
     var summaryText: String { summaryLabel.stringValue }
     var summaryToolTipForTesting: String? { summaryLabel.toolTip }
     var isRecordingPulseActiveForTesting: Bool {
@@ -225,6 +227,20 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         micLevelMeter.setLevel(level)
     }
 
+    func updateFinalizingProgress(_ progress: Double) {
+        guard renderedPhase == .finalizing, settings.format == .gif else { return }
+        let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+        let percent = Int((clamped * 100).rounded())
+        guard percent != lastRenderedFinalizingPercent else { return }
+        lastRenderedFinalizingPercent = percent
+        let formatted = CCXL10n.text("Encoding GIF \(percent)%...", zh: "正在生成 GIF \(percent)%…")
+        let lengthChanged = formatted.count != finalizingLabel.stringValue.count
+        finalizingLabel.stringValue = formatted
+        if lengthChanged {
+            resizeToFitActiveRow(recenter: false)
+        }
+    }
+
     func update(phase: RecordingPhase, settings: RecordingSettings, elapsedSeconds: TimeInterval) {
         self.settings = settings
         let phaseChanged = renderedPhase != phase
@@ -334,6 +350,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             mountActiveRow(finalizingRow)
             stopRecordingPulse()
             micLevelMeter.setLevel(0)
+            lastRenderedFinalizingPercent = nil
             finalizingLabel.stringValue = settings.format == .gif
                 ? CCXL10n.text("Encoding GIF...", zh: "正在生成 GIF…")
                 : CCXL10n.text("Saving \(settings.format.label)...", zh: "正在保存 \(settings.format.label)…")
@@ -652,7 +669,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         spinner.controlSize = .small
         spinner.isIndeterminate = true
 
-        finalizingLabel.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        finalizingLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
         finalizingLabel.textColor = .white
         finalizingLabel.setContentHuggingPriority(.required, for: .horizontal)
         finalizingLabel.setContentCompressionResistancePriority(.required, for: .horizontal)

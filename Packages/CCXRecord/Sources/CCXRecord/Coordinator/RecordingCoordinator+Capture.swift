@@ -184,6 +184,12 @@ extension RecordingCoordinator {
                 guard let self, self.isSessionActive, self.sessionGeneration == generation else { return }
                 self.controlPanel?.updateMicrophoneLevel(self.phase == .recording ? level : 0)
             }
+            newEngine.onFinalizeProgress = { [weak self] progress in
+                guard let self, self.isSessionActive, self.sessionGeneration == generation, case .finalizing = self.phase else {
+                    return
+                }
+                self.controlPanel?.updateFinalizingProgress(progress)
+            }
             newEngine.onLimitReached = { [weak self] in
                 guard let self, self.isSessionActive, self.sessionGeneration == generation, self.isRecordingOrPaused else { return }
                 self.onNotice?(

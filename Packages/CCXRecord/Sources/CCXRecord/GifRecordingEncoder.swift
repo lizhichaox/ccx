@@ -5,16 +5,14 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
-import ImageIO
 import os
-import UniformTypeIdentifiers
 
-/// Disk-spooled animated GIF encoder backed by ImageIO (`CGImageDestination`).
+/// Disk-spooled animated GIF encoder backed by the pure-Swift streaming `StreamingGifWriter`.
 ///
-/// Unique downscaled BGRA frames are fingerprinted directly from locked pixel buffers
-/// (both 1:1 and scaled paths) and streamed sequentially to an unlinked, `F_NOCACHE`,
-/// `0600` temporary spool file descriptor with O(1) resident memory, then assembled into
-/// the final GIF at `finish()`.
+/// Unique downscaled BGRA frames are fingerprinted directly from locked pixel buffers (both 1:1
+/// and scaled paths) and streamed sequentially to an unlinked, `F_NOCACHE`, `0600` temporary
+/// spool file descriptor. During `finish()`, frames are streamed one at a time through a single
+/// reused BGRA buffer into `StreamingGifWriter` with O(1) resident memory (< 20 MB peak).
 public final class GifRecordingEncoder: @unchecked Sendable {
     public static let defaultMaxFrameCount = 900
     /// 4 GiB disk spool budget (decoupled from process RAM so large screen areas keep full 900 frames).
@@ -26,22 +24,22 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     private static let maxFPS = 60
     private static let maxFrameDelay: TimeInterval = 4.0
     private static let minFrameDelay: TimeInterval = 0.02
-    private static let fingerprintGrid = 24
-    private static let identicalMeanChannelDelta: Double = 2.0
+    static let fingerprintGrid = 24
+    static let identicalMeanChannelDelta: Double = 2.0
     static let maxPendingVideoFrames = 2
     private static let maxPendingImageFrames = 64
 
-    private struct PendingVideoFrame: Sendable {
+    struct PendingVideoFrame: Sendable {
         let pixelBuffer: UncheckedSendableBox<CVPixelBuffer>
         let pts: CMTime
     }
 
-    private struct PendingImageFrame: Sendable {
+    struct PendingImageFrame: Sendable {
         let image: CGImage
         let pts: CMTime
     }
 
-    private enum PendingItem: Sendable {
+    enum PendingItem: Sendable {
         case video(PendingVideoFrame)
         case image(PendingImageFrame)
         case pause(CMTime)
@@ -58,7 +56,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         let startPTS: TimeInterval
     }
 
-    private struct GateState: Sendable {
+    struct GateState: Sendable {
         var items: [PendingItem] = []
         var pendingVideoCount = 0
         var pendingImageCount = 0
@@ -70,27 +68,30 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         var limitReached = false
         var droppedVideoFrames = 0
         var onLimitReached: (@Sendable () -> Void)?
+        var onFinalizeProgress: (@Sendable (Double) -> Void)?
+        var onBeforeEncodeFrameForTesting: (@Sendable (Int) -> Void)?
     }
 
     private let queue = DispatchQueue(label: "com.lizhichaox.ccx.gif-encoder", qos: .userInitiated)
-    private let gate: OSAllocatedUnfairLock<GateState>
+    let gate: OSAllocatedUnfairLock<GateState>
     private let outputURL: URL
     private let spoolURL: URL
-    private let targetWidth: Int
-    private let targetHeight: Int
-    private let frameByteCount: Int
+    let targetWidth: Int
+    let targetHeight: Int
+    let frameByteCount: Int
     private let minInterval: TimeInterval
     public let maxFrames: Int
 
-    private var spoolFD: Int32 = -1
-    private var nextSpoolOffset: Int64 = 0
-    private var spoolScratch: [UInt8] = []
+    var spoolFD: Int32 = -1
+    var nextSpoolOffset: Int64 = 0
+    var currentFrameBuffer: [UInt8] = []
+    private var drainScratch: [PendingItem] = []
     private var spooledFrames: [SpooledFrameMeta] = []
-    private var spoolWriteError: Error?
+    var spoolWriteError: Error?
 
-    private var destination: CGImageDestination?
-    private var lazyScaleContext: CGContext?
-    private let rgbColorSpace: CGColorSpace
+    private var activeWriter: StreamingGifWriter?
+    var lazyScaleContext: CGContext?
+    let rgbColorSpace: CGColorSpace
 
     private var timeline = RecordingTimeline()
     private var lastAcceptedPTS: TimeInterval?
@@ -110,6 +111,16 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         set { gate.withLock { $0.onLimitReached = newValue } }
     }
 
+    public var onFinalizeProgress: (@Sendable (Double) -> Void)? {
+        get { gate.withLock { $0.onFinalizeProgress } }
+        set { gate.withLock { $0.onFinalizeProgress = newValue } }
+    }
+
+    var onBeforeEncodeFrameForTesting: (@Sendable (Int) -> Void)? {
+        get { gate.withLock { $0.onBeforeEncodeFrameForTesting } }
+        set { gate.withLock { $0.onBeforeEncodeFrameForTesting = newValue } }
+    }
+
     var droppedVideoFrameCountForTesting: Int {
         gate.withLock { $0.droppedVideoFrames }
     }
@@ -122,7 +133,8 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         fps: Int = 15,
         maxFrameCount: Int = GifRecordingEncoder.defaultMaxFrameCount,
         maxBufferedBytes: Int = GifRecordingEncoder.defaultMaxBufferedBytes,
-        onLimitReached: (@Sendable () -> Void)? = nil
+        onLimitReached: (@Sendable () -> Void)? = nil,
+        onFinalizeProgress: (@Sendable (Double) -> Void)? = nil
     ) throws {
         guard pixelSize.width.isFinite, pixelSize.height.isFinite,
               pixelSize.width > 0, pixelSize.height > 0
@@ -154,13 +166,13 @@ public final class GifRecordingEncoder: @unchecked Sendable {
 
         let budgetFrames = max(1, max(1, maxBufferedBytes) / max(1, totalBytes))
         self.maxFrames = max(1, min(max(1, maxFrameCount), budgetFrames))
-        self.gate = OSAllocatedUnfairLock(initialState: GateState(onLimitReached: onLimitReached))
+        self.gate = OSAllocatedUnfairLock(
+            initialState: GateState(onLimitReached: onLimitReached, onFinalizeProgress: onFinalizeProgress)
+        )
         let fingerprintLength = Self.fingerprintGrid * Self.fingerprintGrid * 3
         self.pendingFingerprint = [UInt8](repeating: 0, count: fingerprintLength)
         self.scratchFingerprint = [UInt8](repeating: 0, count: fingerprintLength)
-
-        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-        self.rgbColorSpace = colorSpace
+        self.rgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
         try RecordingFileSecurity.validateOutputURLForWriting(outputURL)
         try RecordingFileSecurity.createRestrictedEmptyFile(at: outputURL)
@@ -230,9 +242,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            queue.async { [weak self] in self?.drainPending() }
         }
     }
 
@@ -261,9 +271,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            queue.async { [weak self] in self?.drainPending() }
         }
     }
 
@@ -286,9 +294,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            queue.async { [weak self] in self?.drainPending() }
         }
     }
 
@@ -303,9 +309,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            queue.async { [weak self] in self?.drainPending() }
         }
     }
 
@@ -320,150 +324,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
                     continuation.resume(throwing: RecordingError.noFramesCaptured)
                     return
                 }
-                if self.isFinished {
-                    if let error = self.finishedError {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume(returning: (self.finishedDuration, self.writtenFrames))
-                    }
-                    return
-                }
-                if self.gate.withLock({ $0.isCancelled }) {
-                    self.abortForCancellation()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-
-                self.drainPending()
-                if self.gate.withLock({ $0.isCancelled }) {
-                    self.abortForCancellation()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-
-                self.isFinished = true
-                self.timeline.finish(at: finishWallTime)
-
-                let rawFinalEnd = max(self.lastObservedPTS, self.timeline.recordedDurationSeconds)
-                let finalEnd = rawFinalEnd.isFinite ? max(0, rawFinalEnd) : 0
-                if let last = self.pendingFrame {
-                    let finalSpan = finalEnd - last.startPTS
-                    let delay = finalSpan >= Self.minFrameDelay ? finalSpan : self.minInterval
-                    if self.writtenFrames < self.maxFrames {
-                        self.commitPendingFrame(last, delay: delay)
-                    }
-                    self.pendingFrame = nil
-                }
-
-                if self.spooledFrames.isEmpty {
-                    let failure = self.spoolWriteError ?? RecordingError.noFramesCaptured
-                    self.cleanupFinalizeArtifacts(removeOutput: true)
-                    self.finishedError = failure
-                    continuation.resume(throwing: failure)
-                    return
-                }
-
-                if self.gate.withLock({ $0.isCancelled }) {
-                    self.abortForCancellation()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-
-                do {
-                    try RecordingFileSecurity.verifyOutputURLForFinalize(self.outputURL)
-                } catch {
-                    self.cleanupFinalizeArtifacts(removeOutput: true)
-                    self.finishedError = error
-                    continuation.resume(throwing: error)
-                    return
-                }
-
-                guard let dest = CGImageDestinationCreateWithURL(
-                    self.outputURL as CFURL,
-                    UTType.gif.identifier as CFString,
-                    self.spooledFrames.count,
-                    nil
-                ) else {
-                    let failure = self.spoolWriteError ?? RecordingError.encoderInitializationFailed
-                    self.cleanupFinalizeArtifacts(removeOutput: true)
-                    self.finishedError = failure
-                    continuation.resume(throwing: failure)
-                    return
-                }
-
-                let containerProperties: [CFString: Any] = [
-                    kCGImagePropertyGIFDictionary: [
-                        kCGImagePropertyGIFLoopCount: 0,
-                        kCGImagePropertyGIFHasGlobalColorMap: false,
-                    ],
-                ]
-                CGImageDestinationSetProperties(dest, containerProperties as CFDictionary)
-                self.destination = dest
-
-                let framesToEncode = self.spooledFrames
-                self.spooledFrames.removeAll(keepingCapacity: false)
-                self.spoolScratch.removeAll(keepingCapacity: false)
-
-                var streamError: Error?
-                for frame in framesToEncode {
-                    if self.gate.withLock({ $0.isCancelled }) {
-                        self.abortForCancellation()
-                        continuation.resume(throwing: CancellationError())
-                        return
-                    }
-                    autoreleasepool {
-                        guard let frameImage = self.readSpooledFrameImage(atOffset: frame.offset) else {
-                            if streamError == nil {
-                                streamError = self.spoolWriteError ?? RecordingError.encoderFinalizeFailed
-                            }
-                            return
-                        }
-                        let frameProps: [CFString: Any] = [
-                            kCGImagePropertyGIFDictionary: [
-                                kCGImagePropertyGIFUnclampedDelayTime: frame.delaySeconds,
-                                kCGImagePropertyGIFDelayTime: frame.delaySeconds,
-                            ],
-                        ]
-                        CGImageDestinationAddImage(dest, frameImage, frameProps as CFDictionary)
-                    }
-                    if streamError != nil {
-                        break
-                    }
-                }
-
-                self.closeSpool()
-                if let streamError {
-                    self.cleanupFinalizeArtifacts(removeOutput: true)
-                    self.finishedError = streamError
-                    continuation.resume(throwing: streamError)
-                    return
-                }
-
-                let finalized = autoreleasepool {
-                    CGImageDestinationFinalize(dest)
-                }
-                self.destination = nil
-                self.lazyScaleContext = nil
-
-                if self.gate.withLock({ $0.isCancelled }) {
-                    self.finishedError = CancellationError()
-                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-
-                guard self.spoolWriteError == nil, finalized else {
-                    let failure = self.spoolWriteError ?? RecordingError.encoderFinalizeFailed
-                    self.finishedError = failure
-                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                    continuation.resume(throwing: failure)
-                    return
-                }
-
-                RecordingFileSecurity.restrictFilePermissions(at: self.outputURL)
-                let duration = max(self.minInterval, finalEnd)
-                self.finishedDuration = duration
-                continuation.resume(returning: (duration, self.writtenFrames))
+                self.performFinishOnQueue(finishWallTime: finishWallTime, continuation: continuation)
             }
         }
     }
@@ -482,6 +343,189 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         }
     }
 
+    // MARK: - Streaming Finalization
+
+    private func performFinishOnQueue(
+        finishWallTime: CMTime,
+        continuation: CheckedContinuation<(duration: TimeInterval, frameCount: Int), Error>
+    ) {
+        if isFinished {
+            if let error = finishedError {
+                continuation.resume(throwing: error)
+            } else {
+                continuation.resume(returning: (finishedDuration, writtenFrames))
+            }
+            return
+        }
+        if gate.withLock({ $0.isCancelled }) {
+            abortForCancellation()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        drainPending()
+        if gate.withLock({ $0.isCancelled }) {
+            abortForCancellation()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        isFinished = true
+        timeline.finish(at: finishWallTime)
+
+        let rawFinalEnd = max(lastObservedPTS, timeline.recordedDurationSeconds)
+        let finalEnd = rawFinalEnd.isFinite ? max(0, rawFinalEnd) : 0
+        if let last = pendingFrame {
+            let finalSpan = finalEnd - last.startPTS
+            let delay = finalSpan >= Self.minFrameDelay ? finalSpan : minInterval
+            if writtenFrames < maxFrames {
+                commitPendingFrame(last, delay: delay)
+            }
+            pendingFrame = nil
+        }
+
+        if spooledFrames.isEmpty {
+            let failure = spoolWriteError ?? RecordingError.noFramesCaptured
+            cleanupFinalizeArtifacts(removeOutput: true)
+            finishedError = failure
+            continuation.resume(throwing: failure)
+            return
+        }
+
+        if gate.withLock({ $0.isCancelled }) {
+            abortForCancellation()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        let outputFD: Int32
+        do {
+            outputFD = try RecordingFileSecurity.openVerifiedOutputFileForFinalize(at: outputURL)
+        } catch {
+            cleanupFinalizeArtifacts(removeOutput: true)
+            finishedError = error
+            continuation.resume(throwing: error)
+            return
+        }
+
+        var closeOutputNeeded = true
+        defer {
+            if closeOutputNeeded {
+                _ = Darwin.close(outputFD)
+            }
+        }
+
+        let writer: StreamingGifWriter
+        do {
+            writer = try StreamingGifWriter(outputFD: outputFD, width: targetWidth, height: targetHeight, loopCount: 0)
+        } catch {
+            cleanupFinalizeArtifacts(removeOutput: true)
+            finishedError = error
+            continuation.resume(throwing: error)
+            return
+        }
+        activeWriter = writer
+
+        let framesToEncode = spooledFrames
+        spooledFrames.removeAll(keepingCapacity: false)
+        let totalFrames = framesToEncode.count
+        var lastReportedPercent = -1
+
+        guard ensureCurrentFrameBuffer() else {
+            let failure = RecordingError.encoderFinalizeFailed
+            cleanupFinalizeArtifacts(removeOutput: true)
+            finishedError = failure
+            continuation.resume(throwing: failure)
+            return
+        }
+
+        for (index, frame) in framesToEncode.enumerated() {
+            let hook = gate.withLock { $0.onBeforeEncodeFrameForTesting }
+            hook?(index)
+
+            if gate.withLock({ $0.isCancelled }) {
+                _ = Darwin.close(outputFD)
+                closeOutputNeeded = false
+                abortForCancellation()
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+
+            guard readSpooledFrameIntoCurrentBuffer(atOffset: frame.offset) else {
+                let failure = spoolWriteError ?? RecordingError.encoderFinalizeFailed
+                _ = Darwin.close(outputFD)
+                closeOutputNeeded = false
+                cleanupFinalizeArtifacts(removeOutput: true)
+                finishedError = failure
+                continuation.resume(throwing: failure)
+                return
+            }
+
+            do {
+                try writer.appendFrame(bgraBytes: currentFrameBuffer, delaySeconds: frame.delaySeconds)
+            } catch {
+                _ = Darwin.close(outputFD)
+                closeOutputNeeded = false
+                cleanupFinalizeArtifacts(removeOutput: true)
+                finishedError = error
+                continuation.resume(throwing: error)
+                return
+            }
+
+            let progress = Double(index + 1) / Double(totalFrames)
+            let percent = Int((progress * 100.0).rounded(.down))
+            if percent != lastReportedPercent || index + 1 == totalFrames {
+                lastReportedPercent = percent
+                let callback = gate.withLock { $0.onFinalizeProgress }
+                callback?(progress)
+            }
+        }
+
+        if gate.withLock({ $0.isCancelled }) {
+            _ = Darwin.close(outputFD)
+            closeOutputNeeded = false
+            abortForCancellation()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        do {
+            try writer.finish()
+        } catch {
+            _ = Darwin.close(outputFD)
+            closeOutputNeeded = false
+            cleanupFinalizeArtifacts(removeOutput: true)
+            finishedError = error
+            continuation.resume(throwing: error)
+            return
+        }
+
+        _ = Darwin.fchmod(outputFD, 0o600)
+        let closeResult = Darwin.close(outputFD)
+        closeOutputNeeded = false
+        cleanupFinalizeArtifacts(removeOutput: false)
+
+        if gate.withLock({ $0.isCancelled }) {
+            finishedError = CancellationError()
+            RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        guard spoolWriteError == nil, closeResult == 0 else {
+            let failure = spoolWriteError ?? RecordingError.encoderFinalizeFailed
+            finishedError = failure
+            RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+            continuation.resume(throwing: failure)
+            return
+        }
+
+        RecordingFileSecurity.restrictFilePermissions(at: outputURL)
+        let duration = max(minInterval, finalEnd)
+        finishedDuration = duration
+        continuation.resume(returning: (duration, writtenFrames))
+    }
+
     private func abortForCancellation() {
         isFinished = true
         finishedError = CancellationError()
@@ -491,8 +535,10 @@ public final class GifRecordingEncoder: @unchecked Sendable {
 
     private func cleanupFinalizeArtifacts(removeOutput: Bool) {
         spooledFrames.removeAll(keepingCapacity: false)
-        spoolScratch.removeAll(keepingCapacity: false)
-        destination = nil
+        currentFrameBuffer.removeAll(keepingCapacity: false)
+        drainScratch.removeAll(keepingCapacity: false)
+        activeWriter?.releaseBuffers()
+        activeWriter = nil
         lazyScaleContext = nil
         closeSpool()
         if removeOutput {
@@ -506,6 +552,8 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             spoolFD = -1
         }
     }
+
+    // MARK: - Testing Diagnostics
 
     func debugSpoolDescriptorInfo() async -> (isOpen: Bool, permissions: mode_t, linkCount: Int) {
         await withCheckedContinuation { continuation in
@@ -535,7 +583,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     func debugIsDestinationReleased() async -> Bool {
         await withCheckedContinuation { continuation in
             queue.async { [weak self] in
-                continuation.resume(returning: self?.destination == nil)
+                continuation.resume(returning: self?.activeWriter == nil && (self?.currentFrameBuffer.isEmpty ?? true))
             }
         }
     }
@@ -552,30 +600,30 @@ public final class GifRecordingEncoder: @unchecked Sendable {
 
     private func drainPending() {
         while true {
-            let items: [PendingItem] = gate.withLock { state in
+            drainScratch.removeAll(keepingCapacity: true)
+            gate.withLock { state in
                 if state.isCancelled {
                     state.items.removeAll()
                     state.pendingVideoCount = 0
                     state.pendingImageCount = 0
                     state.isDrainScheduled = false
-                    return []
+                    return
                 }
-                let batch = state.items
-                state.items.removeAll(keepingCapacity: true)
+                swap(&drainScratch, &state.items)
                 if state.pendingVideoCount > 0 {
                     state.hasPoppedFirstVideo = true
                 }
                 state.pendingVideoCount = 0
                 state.pendingImageCount = 0
-                if batch.isEmpty {
+                if drainScratch.isEmpty {
                     state.isDrainScheduled = false
                 }
-                return batch
             }
-            if items.isEmpty || isFinished {
+            if drainScratch.isEmpty || isFinished {
+                drainScratch.removeAll(keepingCapacity: false)
                 break
             }
-            for item in items {
+            for item in drainScratch {
                 if isFinished || gate.withLock({ $0.isCancelled }) {
                     break
                 }
@@ -594,6 +642,8 @@ public final class GifRecordingEncoder: @unchecked Sendable {
                     }
                 }
             }
+            // Drop pixel buffer / CGImage references immediately while retaining array capacity.
+            drainScratch.removeAll(keepingCapacity: true)
         }
     }
 
@@ -636,7 +686,6 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
         guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
 
-        // Fingerprint directly from locked BGRA memory BEFORE any copy or scale (both 1:1 and scaled paths).
         lastAcceptedPTS = seconds
         computeBGRAFingerprint(
             baseAddress: baseAddress,
@@ -658,23 +707,22 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             }
         }
 
-        let prepared: Bool
-        if srcWidth == targetWidth && srcHeight == targetHeight {
-            prepared = copyTightBGRAIntoScratch(
+        let prepared: Bool = if srcWidth == targetWidth && srcHeight == targetHeight {
+            copyTightBGRAIntoCurrentBuffer(
                 baseAddress: baseAddress,
                 width: targetWidth,
                 height: targetHeight,
                 srcBytesPerRow: bytesPerRow
             )
         } else {
-            prepared = scaleBGRAIntoScratch(
+            scaleBGRAIntoCurrentBuffer(
                 baseAddress: baseAddress,
                 srcWidth: srcWidth,
                 srcHeight: srcHeight,
                 srcBytesPerRow: bytesPerRow
             )
         }
-        guard prepared, let spooledOffset = writeScratchToSpool() else { return }
+        guard prepared, let spooledOffset = writeCurrentBufferToSpool() else { return }
         materializedFrameCount += 1
         swap(&pendingFingerprint, &scratchFingerprint)
         pendingFrame = PendingFrameMeta(offset: spooledOffset, startPTS: seconds)
@@ -691,13 +739,21 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             return
         }
         guard let context = ensureScaleContext() else { return }
-        drawIntoScaleContext(context, from: image)
-        acceptScaleContextFrame(context: context, seconds: seconds)
-    }
+        context.clear(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
 
-    private func acceptScaleContextFrame(context: CGContext, seconds: TimeInterval) {
         lastAcceptedPTS = seconds
-        guard computeScaleContextFingerprint(context: context, into: &scratchFingerprint) else { return }
+        guard let rawPtr = context.data,
+              context.bytesPerRow >= targetWidth * 4,
+              context.height >= targetHeight
+        else { return }
+        computeBGRAFingerprint(
+            baseAddress: rawPtr,
+            width: targetWidth,
+            height: targetHeight,
+            bytesPerRow: context.bytesPerRow,
+            into: &scratchFingerprint
+        )
 
         if let pending = pendingFrame {
             let elapsed = seconds - pending.startPTS
@@ -712,14 +768,13 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             }
         }
 
-        guard let rawPtr = context.data,
-              copyTightBGRAIntoScratch(
-                  baseAddress: rawPtr,
-                  width: targetWidth,
-                  height: targetHeight,
-                  srcBytesPerRow: context.bytesPerRow
-              ),
-              let spooledOffset = writeScratchToSpool()
+        guard copyTightBGRAIntoCurrentBuffer(
+            baseAddress: rawPtr,
+            width: targetWidth,
+            height: targetHeight,
+            srcBytesPerRow: context.bytesPerRow
+        ),
+            let spooledOffset = writeCurrentBufferToSpool()
         else { return }
         materializedFrameCount += 1
         swap(&pendingFingerprint, &scratchFingerprint)
@@ -735,239 +790,5 @@ public final class GifRecordingEncoder: @unchecked Sendable {
 
         spooledFrames.append(SpooledFrameMeta(offset: frame.offset, delaySeconds: actualDelay))
         writtenFrames += 1
-    }
-
-    private func ensureScaleContext() -> CGContext? {
-        if let lazyScaleContext {
-            return lazyScaleContext
-        }
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: targetWidth * 4,
-            space: rgbColorSpace,
-            bitmapInfo: bitmapInfo
-        ) else {
-            return nil
-        }
-        context.interpolationQuality = .high
-        lazyScaleContext = context
-        return context
-    }
-
-    private func ensureSpoolScratch() -> Bool {
-        if spoolScratch.count != frameByteCount {
-            spoolScratch = [UInt8](repeating: 0, count: frameByteCount)
-        }
-        return spoolScratch.count == frameByteCount
-    }
-
-    private func copyTightBGRAIntoScratch(
-        baseAddress: UnsafeMutableRawPointer,
-        width: Int,
-        height: Int,
-        srcBytesPerRow: Int
-    ) -> Bool {
-        let dstBytesPerRow = width * 4
-        guard ensureSpoolScratch(), srcBytesPerRow >= dstBytesPerRow else { return false }
-        let srcPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
-        return spoolScratch.withUnsafeMutableBytes { raw -> Bool in
-            guard let dstPtr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-            if srcBytesPerRow == dstBytesPerRow {
-                memcpy(dstPtr, srcPtr, frameByteCount)
-            } else {
-                for y in 0..<height {
-                    memcpy(dstPtr + y * dstBytesPerRow, srcPtr + y * srcBytesPerRow, dstBytesPerRow)
-                }
-            }
-            return true
-        }
-    }
-
-    private func scaleBGRAIntoScratch(
-        baseAddress: UnsafeMutableRawPointer,
-        srcWidth: Int,
-        srcHeight: Int,
-        srcBytesPerRow: Int
-    ) -> Bool {
-        let dstBytesPerRow = targetWidth * 4
-        guard ensureSpoolScratch() else { return false }
-        return spoolScratch.withUnsafeMutableBytes { raw -> Bool in
-            guard let dstPtr = raw.baseAddress else { return false }
-            var srcBuf = vImage_Buffer(
-                data: baseAddress,
-                height: vImagePixelCount(srcHeight),
-                width: vImagePixelCount(srcWidth),
-                rowBytes: srcBytesPerRow
-            )
-            var dstBuf = vImage_Buffer(
-                data: dstPtr,
-                height: vImagePixelCount(targetHeight),
-                width: vImagePixelCount(targetWidth),
-                rowBytes: dstBytesPerRow
-            )
-            let err = vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageHighQualityResampling))
-            return err == kvImageNoError
-        }
-    }
-
-    private func writeScratchToSpool() -> Int64? {
-        guard spoolFD >= 0, spoolScratch.count == frameByteCount else { return nil }
-        let startOffset = nextSpoolOffset
-        var totalWritten = 0
-        var writeErrno: Int32 = 0
-        let succeeded = spoolScratch.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while totalWritten < frameByteCount {
-                let remaining = frameByteCount - totalWritten
-                let n = Darwin.write(spoolFD, base.advanced(by: totalWritten), remaining)
-                if n > 0 {
-                    totalWritten += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    writeErrno = errno != 0 ? errno : EIO
-                    return false
-                }
-            }
-            return true
-        }
-        guard succeeded else {
-            spoolWriteError = NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
-            gate.withLock { state in
-                state.isAcceptingInput = false
-                state.items.removeAll { item in
-                    switch item {
-                    case .video, .image: true
-                    case .pause, .resume: false
-                    }
-                }
-                state.pendingVideoCount = 0
-                state.pendingImageCount = 0
-            }
-            return nil
-        }
-        nextSpoolOffset += Int64(frameByteCount)
-        return startOffset
-    }
-
-    private func readSpooledFrameImage(atOffset offset: Int64) -> CGImage? {
-        guard spoolFD >= 0,
-              let cfData = CFDataCreateMutable(kCFAllocatorDefault, frameByteCount)
-        else { return nil }
-        CFDataSetLength(cfData, frameByteCount)
-        guard let dstPtr = CFDataGetMutableBytePtr(cfData) else { return nil }
-
-        var totalRead = 0
-        while totalRead < frameByteCount {
-            let n = Darwin.pread(spoolFD, dstPtr.advanced(by: totalRead), frameByteCount - totalRead, offset + Int64(totalRead))
-            if n > 0 {
-                totalRead += n
-            } else if n < 0 && errno == EINTR {
-                continue
-            } else {
-                let readErrno: Int32 = n < 0 && errno != 0 ? errno : EIO
-                spoolWriteError = NSError(domain: NSPOSIXErrorDomain, code: Int(readErrno))
-                return nil
-            }
-        }
-        return wrapOpaqueBGRAImage(
-            data: cfData,
-            width: targetWidth,
-            height: targetHeight,
-            bytesPerRow: targetWidth * 4
-        )
-    }
-
-    private func wrapOpaqueBGRAImage(
-        data: CFMutableData,
-        width: Int,
-        height: Int,
-        bytesPerRow: Int
-    ) -> CGImage? {
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
-        // Screen captures are opaque; `noneSkipFirst` avoids ImageIO alpha overhead and preserves all 256 GIF palette slots.
-        let bitmapInfo = CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
-        return CGImage(
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: bytesPerRow,
-            space: rgbColorSpace,
-            bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        )
-    }
-
-    private func drawIntoScaleContext(_ context: CGContext, from sourceImage: CGImage) {
-        context.clear(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        context.draw(sourceImage, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-    }
-
-    private func computeBGRAFingerprint(
-        baseAddress: UnsafeMutableRawPointer,
-        width: Int,
-        height: Int,
-        bytesPerRow: Int,
-        into buffer: inout [UInt8]
-    ) {
-        let bytes = baseAddress.assumingMemoryBound(to: UInt8.self)
-        let grid = Self.fingerprintGrid
-        let expectedCount = grid * grid * 3
-        if buffer.count != expectedCount {
-            buffer = [UInt8](repeating: 0, count: expectedCount)
-        }
-        buffer.withUnsafeMutableBufferPointer { dst in
-            var writeIndex = 0
-            for gy in 0..<grid {
-                let y = min(height - 1, (gy * height) / grid)
-                let rowOffset = y * bytesPerRow
-                for gx in 0..<grid {
-                    let x = min(width - 1, (gx * width) / grid)
-                    let idx = rowOffset + x * 4
-                    dst[writeIndex] = bytes[idx + 2]     // R
-                    dst[writeIndex + 1] = bytes[idx + 1] // G
-                    dst[writeIndex + 2] = bytes[idx]     // B
-                    writeIndex += 3
-                }
-            }
-        }
-    }
-
-    @discardableResult
-    private func computeScaleContextFingerprint(context: CGContext, into buffer: inout [UInt8]) -> Bool {
-        guard let rawPtr = context.data else { return false }
-        let bytesPerRow = context.bytesPerRow
-        guard bytesPerRow >= targetWidth * 4, context.height >= targetHeight else { return false }
-        computeBGRAFingerprint(
-            baseAddress: rawPtr,
-            width: targetWidth,
-            height: targetHeight,
-            bytesPerRow: bytesPerRow,
-            into: &buffer
-        )
-        return true
-    }
-
-    private static func areFingerprintsNearlyIdentical(_ lhs: [UInt8], _ rhs: [UInt8]) -> Bool {
-        guard !lhs.isEmpty, lhs.count == rhs.count else { return false }
-        var totalDiff = 0
-        lhs.withUnsafeBufferPointer { lBuf in
-            rhs.withUnsafeBufferPointer { rBuf in
-                guard let lBase = lBuf.baseAddress, let rBase = rBuf.baseAddress else { return }
-                for idx in 0..<lBuf.count {
-                    totalDiff += abs(Int(lBase[idx]) - Int(rBase[idx]))
-                }
-            }
-        }
-        let meanDiff = Double(totalDiff) / Double(lhs.count)
-        return meanDiff <= identicalMeanChannelDelta
     }
 }

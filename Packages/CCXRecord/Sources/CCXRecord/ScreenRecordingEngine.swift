@@ -17,6 +17,7 @@ public final class ScreenRecordingEngine {
     public var onNotice: ((String, String) -> Void)?
     public var onLimitReached: (() -> Void)?
     public var onMicrophoneLevel: ((Float) -> Void)?
+    public var onFinalizeProgress: ((Double) -> Void)?
 
     public let region: RecordingRegion
     public let settings: RecordingSettings
@@ -253,8 +254,11 @@ public final class ScreenRecordingEngine {
         onNotice = nil
         onLimitReached = nil
         onMicrophoneLevel = nil
+        onFinalizeProgress = nil
         videoWriter?.onMicrophoneLevel = nil
         activeFinalizingWriter?.onMicrophoneLevel = nil
+        gifEncoder?.onFinalizeProgress = nil
+        activeFinalizingEncoder?.onFinalizeProgress = nil
     }
 
     private func scheduleStreamThrottleUpdate(paused: Bool) {
@@ -296,6 +300,12 @@ public final class ScreenRecordingEngine {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isStopped else { return }
                     self.onLimitReached?()
+                }
+            }
+            encoder.onFinalizeProgress = { [weak self] progress in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isCancelled, !self.didCompleteSuccessfully else { return }
+                    self.onFinalizeProgress?(progress)
                 }
             }
             gifEncoder = encoder
