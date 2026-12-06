@@ -13,6 +13,8 @@
 #   --notarize <keychain-profile>    Submit to Apple notary service and staple .app/.dmg
 #   --notarize-env                   Notarize and staple using credentials from a local .env file
 #   --env-file <path>                Env file path for --notarize-env (default: <repo-root>/.env)
+#   --sign-manifest-key <path>       Sign SHA256SUMS.txt with a local Ed25519 private key (0600/0400)
+#                                    and emit SHA256SUMS.txt.sig (or set CCX_MANIFEST_SIGNING_KEY)
 #   --out-dir <dir>                  Output directory for release artifacts (default: dist)
 #   --no-dmg                         Skip DMG creation
 #   --no-zip                         Skip ZIP creation
@@ -33,6 +35,8 @@ ADHOC=0
 NOTARIZE_PROFILE=""
 NOTARIZE_ENV=0
 ENV_FILE_OVERRIDE=""
+SIGN_MANIFEST_KEY="${CCX_MANIFEST_SIGNING_KEY:-}"
+SIGN_MANIFEST_KEY_FROM_CLI=0
 OUT_DIR="dist"
 BUILD_DMG=1
 BUILD_ZIP=1
@@ -77,6 +81,15 @@ while [[ $# -gt 0 ]]; do
         exit 2
       fi
       ENV_FILE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --sign-manifest-key)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --sign-manifest-key requires a private key file path" >&2
+        exit 2
+      fi
+      SIGN_MANIFEST_KEY="$2"
+      SIGN_MANIFEST_KEY_FROM_CLI=1
       shift 2
       ;;
     --out-dir)
@@ -192,7 +205,8 @@ load_notarize_env() {
 
   env_perms="$(stat -f '%Lp' "$env_file" 2>/dev/null || true)"
   if [[ "$env_perms" != "600" && "$env_perms" != "400" ]]; then
-    echo "warning: $env_file should be chmod 600" >&2
+    echo "error: $env_file permissions (${env_perms:-unknown}) are too permissive; run: chmod 600 \"$env_file\"" >&2
+    exit 1
   fi
 
   while IFS= read -r line || [[ -n "$line" ]]; do
@@ -258,6 +272,14 @@ load_notarize_env() {
       DEVELOPMENT_TEAM)
         ENV_DEVELOPMENT_TEAM="$val"
         ;;
+      CCX_MANIFEST_SIGNING_KEY)
+        if [[ "$SIGN_MANIFEST_KEY_FROM_CLI" -eq 0 && -z "$SIGN_MANIFEST_KEY" ]]; then
+          if [[ "$val" == "~/"* ]]; then
+            val="${HOME%/}/${val#"~/"}"
+          fi
+          SIGN_MANIFEST_KEY="$val"
+        fi
+        ;;
       *)
         ;;
     esac
@@ -293,7 +315,8 @@ resolve_notarization_config() {
     local key_perms
     key_perms="$(stat -f '%Lp' "$ENV_APPLE_API_KEY_PATH" 2>/dev/null || true)"
     if [[ "$key_perms" != "600" && "$key_perms" != "400" ]]; then
-      echo "warning: APPLE_API_KEY_PATH ($ENV_APPLE_API_KEY_PATH) should be chmod 600" >&2
+      echo "error: APPLE_API_KEY_PATH ($ENV_APPLE_API_KEY_PATH) permissions (${key_perms:-unknown}) are too permissive; run: chmod 600 \"$ENV_APPLE_API_KEY_PATH\"" >&2
+      exit 1
     fi
     NOTARIZE_MODE="api-key"
     NOTARIZE_MODE_LABEL="App Store Connect API Key"
@@ -363,6 +386,130 @@ if [[ "$NOTARIZE_ENV" -eq 1 ]]; then
 fi
 resolve_notarization_config
 
+validate_manifest_signing_key() {
+  local key_path="$1"
+  local key_perms
+
+  if [[ "$key_path" == "~/"* ]]; then
+    key_path="${HOME%/}/${key_path#"~/"}"
+  elif [[ "$key_path" != /* ]]; then
+    key_path="${ORIG_PWD}/${key_path}"
+  fi
+
+  if [[ -L "$key_path" ]]; then
+    echo "error: manifest signing key must not be a symlink: $key_path" >&2
+    exit 1
+  fi
+  if [[ ! -f "$key_path" || ! -r "$key_path" ]]; then
+    echo "error: manifest signing key does not exist, is not a regular file, or is not readable: $key_path" >&2
+    exit 1
+  fi
+  key_perms="$(stat -f '%Lp' "$key_path" 2>/dev/null || true)"
+  if [[ "$key_perms" != "600" && "$key_perms" != "400" ]]; then
+    echo "error: manifest signing key ($key_path) permissions (${key_perms:-unknown}) are too permissive; run: chmod 600 \"$key_path\"" >&2
+    exit 1
+  fi
+  SIGN_MANIFEST_KEY="$key_path"
+}
+
+if [[ -n "$SIGN_MANIFEST_KEY" ]]; then
+  validate_manifest_signing_key "$SIGN_MANIFEST_KEY"
+fi
+
+sign_checksums_manifest() {
+  local key_path="$1"
+  local sums_path="$2"
+  local sig_path="$3"
+  local tmp_sig
+
+  if [[ -L "$sig_path" ]]; then
+    echo "error: refusing to overwrite symlinked signature file: $sig_path" >&2
+    exit 1
+  fi
+  tmp_sig="$(mktemp "${OUT_DIR_ABS}/.SHA256SUMS.txt.sig.tmp.XXXXXX")"
+  CLEANUP_PATHS+=("$tmp_sig")
+
+  swift - "$key_path" "$sums_path" "$tmp_sig" <<'SWIFT_SIGN_EOF'
+import CryptoKit
+import Darwin
+import Foundation
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+    exit(1)
+}
+
+guard CommandLine.arguments.count == 4 else {
+    fail("usage: sign <key-path> <sums-path> <out-sig-path>")
+}
+let keyPath = CommandLine.arguments[1]
+let sumsPath = CommandLine.arguments[2]
+let outSigPath = CommandLine.arguments[3]
+
+let keyFD = Darwin.open(keyPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+guard keyFD >= 0 else { fail("unable to open manifest signing key without following symlinks") }
+defer { _ = Darwin.close(keyFD) }
+var keyStat = stat()
+guard Darwin.fstat(keyFD, &keyStat) == 0,
+      (keyStat.st_mode & S_IFMT) == S_IFREG,
+      (keyStat.st_mode & 0o077) == 0,
+      keyStat.st_size > 0,
+      keyStat.st_size <= 8192
+else {
+    fail("manifest signing key must be a regular 0600/0400 file")
+}
+
+let keyHandle = FileHandle(fileDescriptor: keyFD, closeOnDealloc: false)
+let keyData = (try? keyHandle.readToEnd()) ?? Data()
+
+func parseEd25519PrivateKey(_ raw: Data) throws -> Curve25519.Signing.PrivateKey {
+    if raw.count == 32 {
+        return try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+    }
+    if let text = String(data: raw, encoding: .utf8) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pemBeginHeader = "-----BEGIN " + "PRIVATE KEY-----"
+        if trimmed.contains(pemBeginHeader) {
+            let body = trimmed
+                .split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("-----") }
+                .joined()
+            if let der = Data(base64Encoded: body),
+               der.count == 48,
+               der.prefix(16) == Data([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
+            {
+                return try Curve25519.Signing.PrivateKey(rawRepresentation: der.suffix(32))
+            }
+        } else if let decoded = Data(base64Encoded: trimmed), decoded.count == 32 {
+            return try Curve25519.Signing.PrivateKey(rawRepresentation: decoded)
+        }
+    }
+    fail("unsupported Ed25519 private key format (expected 32-byte raw, base64 32-byte raw, or PKCS#8 PEM)")
+}
+
+guard let privateKey = try? parseEd25519PrivateKey(keyData) else {
+    fail("invalid Ed25519 private key")
+}
+guard let manifestData = try? Data(contentsOf: URL(fileURLWithPath: sumsPath)), !manifestData.isEmpty else {
+    fail("unable to read SHA256SUMS.txt for signing")
+}
+guard let signature = try? privateKey.signature(for: manifestData),
+      privateKey.publicKey.isValidSignature(signature, for: manifestData)
+else {
+    fail("failed to generate and verify Ed25519 manifest signature")
+}
+let encoded = signature.base64EncodedString() + "\n"
+do {
+    try Data(encoded.utf8).write(to: URL(fileURLWithPath: outSigPath), options: .atomic)
+} catch {
+    fail("failed to write SHA256SUMS.txt.sig")
+}
+SWIFT_SIGN_EOF
+
+  chmod 644 "$tmp_sig"
+  mv -- "$tmp_sig" "$sig_path"
+}
+
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 
 if ! command -v xcodegen >/dev/null 2>&1; then
@@ -394,8 +541,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Resolves a valid, unexpired codesigning identity matching $1 (prefix/substring or SHA-1 hash).
-# Sets global RESOLVED_SIGN_HASH, RESOLVED_SIGN_NAME, and RESOLVED_TEAM_ID.
+# Resolves a valid, unexpired codesigning identity matching $1 (exact SHA-1 hash or anchored
+# certificate name prefix). Sets global RESOLVED_SIGN_HASH, RESOLVED_SIGN_NAME, and RESOLVED_TEAM_ID.
 RESOLVED_SIGN_HASH=""
 RESOLVED_SIGN_NAME=""
 RESOLVED_TEAM_ID=""
@@ -421,7 +568,7 @@ resolve_codesign_identity() {
     [[ -n "$hash" && -n "$name" ]] || continue
 
     hash_upper="$(printf '%s' "$hash" | tr '[:lower:]' '[:upper:]')"
-    if [[ "$hash_upper" != "$query_upper" && "$name" != *"$query"* ]]; then
+    if [[ "$hash_upper" != "$query_upper" && "$name" != "$query"* ]]; then
       continue
     fi
 
@@ -569,7 +716,7 @@ notarize_artifact() {
     notary_stage="$(mktemp -d "${TMPDIR:-/tmp}/ccx-notary.XXXXXX")"
     CLEANUP_PATHS+=("$notary_stage")
     submit_target="${notary_stage}/${artifact_name%.app}.zip"
-    ditto -c -k --keepParent "$artifact" "$submit_target"
+    ditto -c -k --keepParent -- "$artifact" "$submit_target"
   fi
 
   submit_json="$(xcrun notarytool submit "$submit_target" "${NOTARY_ARGS[@]}" --wait --output-format json)" || submit_rc=$?
@@ -780,6 +927,8 @@ fi
 
 if [[ -n "$NOTARIZE_MODE" ]]; then
   notarize_artifact "$DIST_APP"
+  codesign --verify --deep --strict --verbose=2 "$DIST_APP"
+  echo "    [ok] Post-staple codesign --verify --deep --strict passed"
 fi
 
 ARTIFACT_BASENAMES=()
@@ -845,12 +994,22 @@ if [[ "${#ARTIFACT_BASENAMES[@]}" -gt 0 ]]; then
     exit 1
   fi
   mv -- "$TMP_SUMS" "$OUT_DIR_ABS/SHA256SUMS.txt"
+
+  if [[ -n "$SIGN_MANIFEST_KEY" ]]; then
+    echo "==> Signing SHA256SUMS.txt -> SHA256SUMS.txt.sig (Ed25519)"
+    sign_checksums_manifest "$SIGN_MANIFEST_KEY" "$OUT_DIR_ABS/SHA256SUMS.txt" "$OUT_DIR_ABS/SHA256SUMS.txt.sig"
+    echo "    [ok] SHA256SUMS.txt.sig generated and self-verified"
+  fi
 fi
 
 echo "==> Gatekeeper assessment (spctl)"
-spctl -a -t exec -vv "$DIST_APP" 2>&1 || true
-if [[ -n "$NOTARIZE_MODE" && "$BUILD_DMG" -eq 1 && -f "$DMG_PATH" ]]; then
-  spctl -a -t open --context context:primary-signature -vv "$DMG_PATH" 2>&1 || true
+if [[ -n "$NOTARIZE_MODE" ]]; then
+  spctl -a -t exec -vv "$DIST_APP"
+  if [[ "$BUILD_DMG" -eq 1 && -f "$DMG_PATH" ]]; then
+    spctl -a -t open --context context:primary-signature -vv "$DMG_PATH"
+  fi
+else
+  spctl -a -t exec -vv "$DIST_APP" 2>&1 || true
 fi
 
 echo ""

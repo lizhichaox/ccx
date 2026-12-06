@@ -49,6 +49,25 @@ done
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+CLEANUP_PATHS=()
+INSTALL_BACKUP_DIR=""
+INSTALL_TARGET_APP=""
+
+cleanup() {
+  if [[ -n "$INSTALL_BACKUP_DIR" && -d "$INSTALL_BACKUP_DIR/CCX.app" && -n "$INSTALL_TARGET_APP" && ! -e "$INSTALL_TARGET_APP" && ! -L "$INSTALL_TARGET_APP" ]]; then
+    mv -- "$INSTALL_BACKUP_DIR/CCX.app" "$INSTALL_TARGET_APP" >/dev/null 2>&1 || true
+  fi
+  local p
+  for p in ${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}; do
+    if [[ -n "$p" && ( -e "$p" || -L "$p" ) ]]; then
+      rm -rf -- "$p"
+    fi
+  done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
   HOOKS_PATH="$(git config --get core.hooksPath 2>/dev/null || true)"
   if [[ "$HOOKS_PATH" != ".githooks" ]]; then
@@ -103,14 +122,15 @@ resolve_valid_signing_identity() {
   RESOLVED_TEAM_ID=""
 
   identities_file="$(mktemp "${TMPDIR:-/tmp}/ccx-identities.XXXXXX")"
+  CLEANUP_PATHS+=("$identities_file")
   pem_file="$(mktemp "${TMPDIR:-/tmp}/ccx-certs.XXXXXX")"
-  trap 'rm -f -- "$identities_file" "$pem_file"' RETURN
+  CLEANUP_PATHS+=("$pem_file")
   security find-identity -v -p codesigning 2>/dev/null > "$identities_file" || return 1
 
   while IFS= read -r line; do
     hash="$(printf '%s\n' "$line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([A-Fa-f0-9]{40})[[:space:]]+"(.*)"$/\1/p')"
     name="$(printf '%s\n' "$line" | sed -nE 's/^[[:space:]]*[0-9]+\)[[:space:]]+([A-Fa-f0-9]{40})[[:space:]]+"(.*)"$/\2/p')"
-    [[ -n "$hash" && -n "$name" && "$name" == *"$query"* ]] || continue
+    [[ -n "$hash" && -n "$name" && "$name" == "$query"* ]] || continue
 
     : > "$pem_file"
     security find-certificate -c "$name" -a -p > "$pem_file" 2>/dev/null || continue
@@ -212,9 +232,7 @@ fi
 # Persist the bumped CURRENT_PROJECT_VERSION only after xcodebuild succeeds.
 if [[ "$BUMP_BUILD" -eq 1 ]]; then
   TMP_PROJECT_YML="$(mktemp "${ROOT_DIR}/project.yml.tmp.XXXXXX")"
-  trap 'rm -f -- "$TMP_PROJECT_YML"' EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
+  CLEANUP_PATHS+=("$TMP_PROJECT_YML")
   awk -v build="$TARGET_BUILD" '
     !done && /^[[:space:]]*CURRENT_PROJECT_VERSION:/ {
       sub(/:.*/, ": " build)
@@ -224,7 +242,6 @@ if [[ "$BUMP_BUILD" -eq 1 ]]; then
   ' project.yml > "$TMP_PROJECT_YML"
   chmod 644 "$TMP_PROJECT_YML"
   mv -- "$TMP_PROJECT_YML" project.yml
-  trap - EXIT INT TERM
   CURRENT_BUILD="$TARGET_BUILD"
   echo "==> Updated project.yml to build $CURRENT_BUILD"
 fi
@@ -276,16 +293,9 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
     exit 1
   fi
   STAGING_DIR="$(mktemp -d "$INSTALL_DIR/.CCX.app.staging.XXXXXX")"
+  CLEANUP_PATHS+=("$STAGING_DIR")
+  INSTALL_TARGET_APP="$INSTALLED_APP"
   BACKUP_DIR=""
-  cleanup_install() {
-    if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR/CCX.app" && ! -e "$INSTALLED_APP" && ! -L "$INSTALLED_APP" ]]; then
-      mv -- "$BACKUP_DIR/CCX.app" "$INSTALLED_APP" >/dev/null 2>&1 || true
-    fi
-    rm -rf -- "$STAGING_DIR" ${BACKUP_DIR:+"$BACKUP_DIR"}
-  }
-  trap cleanup_install EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
 
   STAGING_APP="$STAGING_DIR/CCX.app"
   echo "==> Installing to $INSTALLED_APP"
@@ -297,6 +307,8 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
       exit 1
     fi
     BACKUP_DIR="$(mktemp -d "$INSTALL_DIR/.CCX.app.backup.XXXXXX")"
+    INSTALL_BACKUP_DIR="$BACKUP_DIR"
+    CLEANUP_PATHS+=("$BACKUP_DIR")
     mv -- "$INSTALLED_APP" "$BACKUP_DIR/CCX.app"
   fi
   mv -- "$STAGING_APP" "$INSTALLED_APP"
@@ -304,9 +316,9 @@ if [[ "$INSTALL_APP" -eq 1 ]]; then
   if [[ -n "$BACKUP_DIR" ]]; then
     rm -rf -- "$BACKUP_DIR"
     BACKUP_DIR=""
+    INSTALL_BACKUP_DIR=""
   fi
   rm -rf -- "$STAGING_DIR"
-  trap - EXIT INT TERM
 
   if [[ -x "$LSREGISTER" ]]; then
     "$LSREGISTER" -u "$ROOT_DIR/$APP_PATH" >/dev/null 2>&1 || true

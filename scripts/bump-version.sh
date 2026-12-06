@@ -50,10 +50,11 @@ case "$1" in
     NEW_VERSION="$((10#$MAJOR + 1)).0.0"
     ;;
   *)
-    if [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+    if [[ "$1" =~ $SEMVER_RE ]]; then
       NEW_VERSION="$1"
     else
-      echo "error: expected patch, minor, major, or X.Y.Z (got '$1')" >&2
+      echo "error: expected patch, minor, major, or canonical X.Y.Z without leading zeros (got '$1')" >&2
       usage >&2
       exit 2
     fi
