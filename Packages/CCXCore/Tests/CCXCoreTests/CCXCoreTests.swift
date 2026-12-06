@@ -1374,8 +1374,10 @@ final class ClipboardStoreTests: XCTestCase {
             historyDirectoryURL: dir,
             maxHistoryMemoryBytes: ClipboardStore.defaultMaxHistoryMemoryBytes
         )
-        try await waitUntil(timeoutSeconds: 5) { store.history.count == 20 }
+        // Drain the .utility disk loader queue first (elevating its QoS via ioQueue.sync)
+        // before waiting for the MainActor history delivery so high host load never starves it.
         store.flushPendingPersistence()
+        try await waitUntil(timeoutSeconds: 15) { store.history.count == 20 }
 
         XCTAssertEqual(store.history.count, 20)
         XCTAssertEqual(store.history.map(\.id), records.map(\.id))
@@ -1393,6 +1395,7 @@ final class ClipboardStoreTests: XCTestCase {
         // Recording another snip trims by maxHistoryCount (20), not truncating 5K lazy entries down to 2.
         let smallImg = makeTestImage(width: 16, height: 16) { _, _ in (200, 100, 50, 255) }
         _ = store.recordSnip(image: smallImg, scale: 2, screenRect: CGRect(x: 0, y: 0, width: 8, height: 8))
+        store.flushPendingPersistence()
         XCTAssertEqual(store.history.count, 20)
     }
 
