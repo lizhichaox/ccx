@@ -15,6 +15,15 @@ class HUDHoverButton: NSButton {
     }
     private var hoverArea: NSTrackingArea?
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        focusRingType = .none
+        refusesFirstResponder = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
@@ -55,7 +64,7 @@ final class FormatSegmentedControl: NSView {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -133,15 +142,15 @@ private final class FormatSegmentButton: HUDHoverButton {
 
     override func updateAppearance() {
         setAccessibilityValue(isChosen ? 1 : 0)
-        let textColor: NSColor = isChosen ? .white : NSColor.white.withAlphaComponent(0.72)
+        let textColor: NSColor = isChosen ? .white : NSColor.white.withAlphaComponent(0.88)
         attributedTitle = NSAttributedString(
             string: format.label,
             attributes: [.font: NSFont.systemFont(ofSize: 11, weight: isChosen ? .bold : .semibold), .foregroundColor: textColor]
         )
         if isChosen {
-            layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.90).cgColor
+            layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.92).cgColor
         } else if isHovering {
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
         }
@@ -197,7 +206,7 @@ final class FPSPickerControl: NSView {
         let chevronConfig = NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)
         chevronView.image = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: frameRateTitle)?
             .withSymbolConfiguration(chevronConfig)
-        chevronView.contentTintColor = NSColor.white.withAlphaComponent(0.65)
+        chevronView.contentTintColor = NSColor.white.withAlphaComponent(0.84)
         chevronView.imageScaling = .scaleNone
         chevronView.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -285,9 +294,9 @@ final class FPSPickerControl: NSView {
     }
 
     private func updateAppearance() {
-        let bgAlpha: CGFloat = isMenuOpen ? 0.22 : (isHovering ? 0.16 : 0.08)
+        let bgAlpha: CGFloat = isMenuOpen ? 0.24 : (isHovering ? 0.18 : 0.12)
         layer?.backgroundColor = NSColor.white.withAlphaComponent(bgAlpha).cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(isMenuOpen || isHovering ? 0.20 : 0.10).cgColor
+        layer?.borderColor = NSColor.white.withAlphaComponent(isMenuOpen || isHovering ? 0.28 : 0.18).cgColor
     }
 }
 
@@ -371,16 +380,16 @@ final class HUDIconToggleButton: HUDHoverButton {
         setAccessibilityRole(.button)
         setAccessibilityLabel(toolTip)
         setAccessibilityValue(activeOn ? 1 : 0)
-        let fg: NSColor = activeOn ? activeTint : NSColor.white.withAlphaComponent(0.50)
+        let fg: NSColor = activeOn ? activeTint : NSColor.white.withAlphaComponent(0.76)
         contentTintColor = fg
-        alphaValue = isEnabled ? 1.0 : 0.30
+        alphaValue = isEnabled ? 1.0 : 0.35
         if activeOn {
-            let baseAlpha: CGFloat = activeTint == .white ? (isHovering ? 0.24 : 0.18) : (isHovering ? 0.30 : 0.20)
+            let baseAlpha: CGFloat = activeTint == .white ? (isHovering ? 0.28 : 0.22) : (isHovering ? 0.34 : 0.24)
             layer?.backgroundColor = activeTint.withAlphaComponent(baseAlpha).cgColor
         } else if isHovering && isEnabled {
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
         } else {
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
         }
     }
 }
@@ -475,7 +484,7 @@ final class HUDIconOnlyButton: HUDHoverButton {
     @objc private func pressed() { handler() }
 
     override func updateAppearance() {
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovering ? 0.20 : 0.08).cgColor
+        layer?.backgroundColor = NSColor.white.withAlphaComponent(isHovering ? 0.22 : 0.12).cgColor
     }
 }
 
@@ -488,7 +497,7 @@ final class CloseIconButton: HUDHoverButton {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
         image = NSImage(systemSymbolName: "xmark", accessibilityDescription: tooltip)?
             .withSymbolConfiguration(config)
-        contentTintColor = NSColor.white.withAlphaComponent(0.78)
+        contentTintColor = NSColor.white.withAlphaComponent(0.88)
         isBordered = false
         bezelStyle = .regularSquare
         imagePosition = .imageOnly
@@ -521,8 +530,8 @@ final class CloseIconButton: HUDHoverButton {
             contentTintColor = .systemRed
             layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.18).cgColor
         } else {
-            contentTintColor = NSColor.white.withAlphaComponent(0.78)
-            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+            contentTintColor = NSColor.white.withAlphaComponent(0.88)
+            layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
         }
     }
 }

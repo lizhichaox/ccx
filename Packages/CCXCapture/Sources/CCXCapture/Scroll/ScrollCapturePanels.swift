@@ -198,10 +198,16 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
         delegate = self
 
         setUpControls()
-        contentView = CCXLiquidGlassSurface.makeBackgroundView(
+        let surface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: Self.cornerRadius,
+            tintColor: NSColor(white: 0.09, alpha: 0.78),
             contentView: innerContainer
         )
+        surface.appearance = NSAppearance(named: .darkAqua)
+        surface.layer?.borderWidth = 0.75
+        surface.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        contentView = surface
+        initialFirstResponder = nil
 
         let maxDim = CGFloat(ScrollFrameBuffer.maxFrameDimension)
         let initialWidth = captureRect.width.isFinite

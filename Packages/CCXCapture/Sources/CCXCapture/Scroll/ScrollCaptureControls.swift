@@ -19,6 +19,8 @@ final class ScrollAutoPillButton: NSButton {
         super.init(frame: frameRect)
         bezelStyle = .regularSquare
         isBordered = false
+        focusRingType = .none
+        refusesFirstResponder = true
         imagePosition = .imageLeading
         imageScaling = .scaleNone
         wantsLayer = true
@@ -214,6 +216,8 @@ final class ScrollHUDIconButton: NSButton {
         imageScaling = .scaleNone
         isBordered = false
         bezelStyle = .regularSquare
+        focusRingType = .none
+        refusesFirstResponder = true
         imagePosition = .imageOnly
         contentTintColor = tint
         toolTip = tip

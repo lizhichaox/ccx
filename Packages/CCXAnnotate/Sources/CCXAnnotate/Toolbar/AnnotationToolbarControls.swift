@@ -12,6 +12,15 @@ internal class HoverButton: NSButton {
     }
     private var hoverArea: NSTrackingArea?
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        focusRingType = .none
+        refusesFirstResponder = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     // Keep button frames exact (30x30) regardless of SF Symbol vs custom image alignment insets
     // so selection/hover pills stay uniformly sized across all toolbar tools.

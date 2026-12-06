@@ -108,13 +108,21 @@ public final class AnnotationActionToolbar: NSView {
         self.primarySurface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: 12,
             blendingMode: preset == .pin ? .behindWindow : .withinWindow,
+            tintColor: NSColor(white: 0.09, alpha: 0.76),
             contentView: primaryContent
         )
+        self.primarySurface.appearance = NSAppearance(named: .darkAqua)
+        self.primarySurface.layer?.borderWidth = 0.75
+        self.primarySurface.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         self.styleSurface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: 10,
             blendingMode: preset == .pin ? .behindWindow : .withinWindow,
+            tintColor: NSColor(white: 0.09, alpha: 0.76),
             contentView: styleContent
         )
+        self.styleSurface.appearance = NSAppearance(named: .darkAqua)
+        self.styleSurface.layer?.borderWidth = 0.75
+        self.styleSurface.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         self.undoButton = ToolbarIconButton(
             symbol: "arrow.uturn.backward",
             tooltip: CCXL10n.text("Undo (⌘Z)", zh: "撤销 (⌘Z)"),

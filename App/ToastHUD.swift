@@ -12,13 +12,18 @@ final class ToastHUD {
     private static let extendedHoldDuration: TimeInterval = 2.30
     private static let fadeOutDuration: TimeInterval = 0.24
 
+    private static let surfaceTintColor = NSColor(white: 0.09, alpha: 0.82)
+    private static let surfaceBorderColor = NSColor.white.withAlphaComponent(0.18)
+
     private let panel: NSPanel
     private let surfaceView: NSView
     private let contentContainer: NSView
     private let iconView = NSImageView()
+    private let progressIndicator = NSProgressIndicator()
     private let label = NSTextField(labelWithString: "")
     private let hideTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     private let teardownBag = TeardownBag()
+    private var isShowingProgress = false
 
     init() {
         panel = NSPanel(
@@ -36,7 +41,7 @@ final class ToastHUD {
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.appearance = NSAppearance(named: .vibrantDark)
+        panel.appearance = NSAppearance(named: .darkAqua)
 
         let container = NSView()
         container.wantsLayer = true
@@ -47,10 +52,14 @@ final class ToastHUD {
             cornerRadius: 18,
             fallbackMaterial: .hudWindow,
             blendingMode: .behindWindow,
-            fallbackBorderColor: NSColor.white.withAlphaComponent(0.16),
-            fallbackBorderWidth: 1,
+            fallbackBorderColor: Self.surfaceBorderColor,
+            fallbackBorderWidth: 0.75,
+            tintColor: Self.surfaceTintColor,
             contentView: container
         )
+        hostSurface.wantsLayer = true
+        hostSurface.layer?.borderWidth = 0.75
+        hostSurface.layer?.borderColor = Self.surfaceBorderColor.cgColor
 
         self.surfaceView = hostSurface
         self.contentContainer = container
@@ -59,11 +68,18 @@ final class ToastHUD {
         iconView.imageScaling = .scaleProportionallyDown
         iconView.contentTintColor = .white
 
+        progressIndicator.style = .spinning
+        progressIndicator.controlSize = .small
+        progressIndicator.isIndeterminate = true
+        progressIndicator.isDisplayedWhenStopped = false
+        progressIndicator.isHidden = true
+
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.textColor = .white
-        label.lineBreakMode = .byTruncatingMiddle
+        label.lineBreakMode = .byTruncatingTail
 
         container.addSubview(iconView)
+        container.addSubview(progressIndicator)
         container.addSubview(label)
         panel.contentView = hostSurface
 
@@ -88,17 +104,57 @@ final class ToastHUD {
 
     func hide() {
         replaceHideTask(nil)
+        isShowingProgress = false
+        progressIndicator.stopAnimation(nil)
+        progressIndicator.isHidden = true
         panel.orderOut(nil)
         panel.alphaValue = 0
     }
 
+    /// Displays a persistent, non-auto-dismissing progress toast with a spinning indicator
+    /// until replaced by `show(_:symbolName:)` or dismissed via `hide()`.
+    func showProgress(_ message: String) {
+        replaceHideTask(nil)
+        isShowingProgress = true
+        iconView.isHidden = true
+        progressIndicator.isHidden = false
+        progressIndicator.startAnimation(nil)
+        present(message: message, isWarning: false)
+    }
+
     func show(_ message: String, symbolName: String = "checkmark.circle.fill") {
         replaceHideTask(nil)
-
-        label.stringValue = message
-        label.sizeToFit()
+        isShowingProgress = false
+        progressIndicator.stopAnimation(nil)
+        progressIndicator.isHidden = true
+        iconView.isHidden = false
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
         iconView.contentTintColor = Self.symbolTintColor(for: symbolName)
+
+        let isWarning = symbolName.hasPrefix("exclamationmark.")
+        present(message: message, isWarning: isWarning)
+
+        let holdDuration = Self.holdDuration(for: message, isWarning: isWarning)
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.fadeInDuration + holdDuration))
+            guard !Task.isCancelled, let self else { return }
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                self.panel.alphaValue = 0
+            } else {
+                await NSAnimationContext.runAnimationGroup { context in
+                    context.duration = Self.fadeOutDuration
+                    self.panel.animator().alphaValue = 0
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.panel.orderOut(nil)
+        }
+        replaceHideTask(task)
+    }
+
+    private func present(message: String, isWarning: Bool) {
+        label.stringValue = message
+        label.sizeToFit()
 
         let screen = WindowScreenLocator.activeCursorScreen()
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -111,7 +167,9 @@ final class ToastHUD {
         let labelWidth = min(ceil(label.frame.width), maxLabelWidth)
         let width = horizontalPadding * 2 + iconSize + spacing + labelWidth
 
-        iconView.frame = NSRect(x: horizontalPadding, y: (height - iconSize) / 2, width: iconSize, height: iconSize)
+        let leadingRect = NSRect(x: horizontalPadding, y: (height - iconSize) / 2, width: iconSize, height: iconSize)
+        iconView.frame = leadingRect
+        progressIndicator.frame = leadingRect
         label.frame = NSRect(
             x: horizontalPadding + iconSize + spacing,
             y: ((height - label.frame.height) / 2).rounded(),
@@ -152,7 +210,6 @@ final class ToastHUD {
             }
         }
 
-        let isWarning = symbolName.hasPrefix("exclamationmark.")
         let announcementPriority: NSAccessibilityPriorityLevel = isWarning ? .high : .medium
         NSAccessibility.post(
             element: NSApp as Any,
@@ -162,24 +219,9 @@ final class ToastHUD {
                 .priority: announcementPriority.rawValue,
             ]
         )
-
-        let holdDuration = Self.holdDuration(for: message, isWarning: isWarning)
-        let task = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(Self.fadeInDuration + holdDuration))
-            guard !Task.isCancelled, let self else { return }
-            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                self.panel.alphaValue = 0
-            } else {
-                await NSAnimationContext.runAnimationGroup { context in
-                    context.duration = Self.fadeOutDuration
-                    self.panel.animator().alphaValue = 0
-                }
-            }
-            guard !Task.isCancelled else { return }
-            self.panel.orderOut(nil)
-        }
-        replaceHideTask(task)
     }
+
+    var isShowingProgressForTesting: Bool { isShowingProgress }
 
     private static func holdDuration(for message: String, isWarning: Bool) -> TimeInterval {
         if isWarning || message.count >= 30 {
