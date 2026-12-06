@@ -17,14 +17,27 @@ extension ScrollImageStitcher {
         lockedTop: Int,
         lockedBottom: Int,
         fallbackBottomCap: Int,
-        maxAllowedMAD: Double
+        maxAllowedMAD: Double,
+        hasLockedSidebars: Bool = true,
+        shouldProbeDynamicRange: Bool = false,
+        onDynamicRangeProbe: (() -> Void)? = nil,
+        onColumnProfileRebuild: (() -> Void)? = nil
     ) -> PairEvaluationResult {
         func runMatch(in range: (minX: Int, maxX: Int)) -> PairEvaluationResult {
+            let defaultPrevRange = (previous.marginLeft, previous.width - previous.marginRight)
+            let defaultCurrRange = (current.marginLeft, current.width - current.marginRight)
+
             let prevProf: ColumnProfiles
             if let cached = cachedPrevProfile, cached.minX == range.minX, cached.maxX == range.maxX {
                 prevProf = cached
             } else {
+                if range.minX != defaultPrevRange.0 || range.maxX != defaultPrevRange.1 {
+                    onColumnProfileRebuild?()
+                }
                 prevProf = columnProfiles(for: previous, activeMinX: range.minX, activeMaxX: range.maxX)
+            }
+            if range.minX != defaultCurrRange.0 || range.maxX != defaultCurrRange.1 {
+                onColumnProfileRebuild?()
             }
             let currProf = columnProfiles(for: current, activeMinX: range.minX, activeMaxX: range.maxX)
 
@@ -61,21 +74,77 @@ extension ScrollImageStitcher {
             stickyLeft: stickyLeft,
             stickyRight: stickyRight
         )
-        if stickyLeft == 0 && stickyRight == 0 {
+        let baseResult = runMatch(in: baseRange)
+        guard stickyLeft == 0 && stickyRight == 0 else {
+            return baseResult
+        }
+
+        // Fast path: when no static sidebars are locked, reuse the precomputed default-margin
+        // column profiles on `baseRange` and skip `dynamicMatchingColumnRange` + profile rebuilds
+        // unless alignment confidence drops, alignment fails, or a periodic probe is due.
+        let confidentMAD = hasLockedSidebars
+            ? min(2.5, maxAllowedMAD * 0.35)
+            : min(1.0, maxAllowedMAD * 0.15)
+        switch baseResult {
+        case let .matched(_, baseMatch, _):
+            let confidenceDropped = baseMatch.mad > confidentMAD
+            let needsPeriodicProbe = shouldProbeDynamicRange && baseMatch.mad > 0.25
+            guard confidenceDropped || needsPeriodicProbe else {
+                return baseResult
+            }
+            onDynamicRangeProbe?()
             let dynamicRange = dynamicMatchingColumnRange(
                 previous: previous,
                 current: current,
                 minX: baseRange.minX,
                 maxX: baseRange.maxX
             )
-            if dynamicRange.minX != baseRange.minX || dynamicRange.maxX != baseRange.maxX {
-                let dynamicResult = runMatch(in: dynamicRange)
-                if case .matched = dynamicResult {
-                    return dynamicResult
-                }
+            guard dynamicRange.minX != baseRange.minX || dynamicRange.maxX != baseRange.maxX else {
+                return baseResult
             }
+            let dynamicResult = runMatch(in: dynamicRange)
+            if case let .matched(_, dynamicMatch, _) = dynamicResult, dynamicMatch.mad < baseMatch.mad {
+                return dynamicResult
+            }
+            return baseResult
+
+        case .misaligned:
+            onDynamicRangeProbe?()
+            let dynamicRange = dynamicMatchingColumnRange(
+                previous: previous,
+                current: current,
+                minX: baseRange.minX,
+                maxX: baseRange.maxX
+            )
+            guard dynamicRange.minX != baseRange.minX || dynamicRange.maxX != baseRange.maxX else {
+                return .misaligned
+            }
+            let dynamicResult = runMatch(in: dynamicRange)
+            if case .matched = dynamicResult {
+                return dynamicResult
+            }
+            return .misaligned
+
+        case .identical:
+            guard !hasLockedSidebars || shouldProbeDynamicRange else {
+                return .identical
+            }
+            onDynamicRangeProbe?()
+            let dynamicRange = dynamicMatchingColumnRange(
+                previous: previous,
+                current: current,
+                minX: baseRange.minX,
+                maxX: baseRange.maxX
+            )
+            guard dynamicRange.minX != baseRange.minX || dynamicRange.maxX != baseRange.maxX else {
+                return .identical
+            }
+            let dynamicResult = runMatch(in: dynamicRange)
+            if case .matched = dynamicResult {
+                return dynamicResult
+            }
+            return .identical
         }
-        return runMatch(in: baseRange)
     }
 
     @inline(__always)

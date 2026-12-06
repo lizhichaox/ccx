@@ -10,6 +10,7 @@ final class ScrollAutoPillButton: NSButton {
     private var isHovered = false
     private var isRunningState = false
     private var isLimitReached = false
+    private var needsAccessibilityState = false
     private var hasConfiguredState = false
 
     override var mouseDownCanMoveWindow: Bool { false }
@@ -26,6 +27,7 @@ final class ScrollAutoPillButton: NSButton {
         layer?.masksToBounds = true
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityRole(.button)
         setRunning(false)
     }
 
@@ -67,28 +69,10 @@ final class ScrollAutoPillButton: NSButton {
         guard !hasConfiguredState || isRunningState != running else { return }
         hasConfiguredState = true
         isRunningState = running
-        let symbol = running ? "pause.fill" : "arrow.down.circle.fill"
-        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        let rawImage = NSImage(systemSymbolName: symbol, accessibilityDescription: CCXL10n.text("Auto Scroll", zh: "自动滚动"))
-        image = rawImage?.withSymbolConfiguration(config) ?? rawImage
-        let title = running ? CCXL10n.text("Pause", zh: "暂停") : CCXL10n.text("Auto", zh: "自动滚动")
-        attributedTitle = NSAttributedString(
-            string: " \(title)",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
-                .foregroundColor: running ? NSColor.black : NSColor.white,
-            ]
-        )
-        toolTip = isLimitReached
-            ? CCXL10n.text("Maximum height reached", zh: "已达最大高度")
-            : (running
-                ? CCXL10n.text("Pause Auto-Scroll (Space)", zh: "暂停自动滚动 (Space)")
-                : CCXL10n.text("Auto-Scroll Down (Space)", zh: "向下自动滚动 (Space)"))
-        setAccessibilityLabel(running
-            ? CCXL10n.text("Pause Auto-Scroll", zh: "暂停自动滚动")
-            : CCXL10n.text("Auto-Scroll Down", zh: "向下自动滚动"))
-        applyAppearance()
-        invalidateIntrinsicContentSize()
+        if running {
+            needsAccessibilityState = false
+        }
+        refreshControlContent()
     }
 
     func setAtHeightLimit(_ reached: Bool) {
@@ -96,24 +80,99 @@ final class ScrollAutoPillButton: NSButton {
         isLimitReached = reached
         isEnabled = !reached
         if reached {
-            toolTip = CCXL10n.text("Maximum height reached", zh: "已达最大高度")
-        } else {
-            toolTip = isRunningState
-                ? CCXL10n.text("Pause Auto-Scroll (Space)", zh: "暂停自动滚动 (Space)")
-                : CCXL10n.text("Auto-Scroll Down (Space)", zh: "向下自动滚动 (Space)")
+            needsAccessibilityState = false
+        }
+        refreshControlContent()
+    }
+
+    func setNeedsAccessibility(_ needed: Bool) {
+        guard needsAccessibilityState != needed else { return }
+        needsAccessibilityState = needed
+        refreshControlContent()
+    }
+
+    func setFinalizingDisabled(_ disabled: Bool) {
+        isEnabled = !disabled && !isLimitReached
+        if disabled {
+            isHovered = false
         }
         applyAppearance()
+        if disabled {
+            setAccessibilityValue(CCXL10n.text("Stitching…", zh: "正在拼接…"))
+        } else {
+            refreshControlContent()
+        }
+    }
+
+    private func refreshControlContent() {
+        let symbol: String
+        let title: String
+        let titleColor: NSColor
+        let tip: String
+        let a11yLabel: String
+        let a11yValue: String
+
+        if isLimitReached {
+            symbol = "arrow.down.circle.fill"
+            title = CCXL10n.text("Auto", zh: "自动滚动")
+            titleColor = .white
+            tip = CCXL10n.text("Maximum height reached", zh: "已达最大高度")
+            a11yLabel = CCXL10n.text("Auto-Scroll", zh: "自动滚动")
+            a11yValue = CCXL10n.text("Maximum height reached", zh: "已达最大高度")
+        } else if isRunningState {
+            symbol = "pause.fill"
+            title = CCXL10n.text("Pause", zh: "暂停")
+            titleColor = .black
+            tip = CCXL10n.text("Pause Auto-Scroll (Space)", zh: "暂停自动滚动 (Space)")
+            a11yLabel = CCXL10n.text("Pause Auto-Scroll", zh: "暂停自动滚动")
+            a11yValue = CCXL10n.text("Running", zh: "运行中")
+        } else if needsAccessibilityState {
+            symbol = "gearshape.fill"
+            title = CCXL10n.text("Settings", zh: "去设置")
+            titleColor = .white
+            tip = CCXL10n.text("Open Accessibility Settings", zh: "打开辅助功能设置")
+            a11yLabel = CCXL10n.text("Open Accessibility Settings", zh: "打开辅助功能设置")
+            a11yValue = CCXL10n.text("Needs Accessibility", zh: "需要辅助功能")
+        } else {
+            symbol = "arrow.down.circle.fill"
+            title = CCXL10n.text("Auto", zh: "自动滚动")
+            titleColor = .white
+            tip = CCXL10n.text("Auto-Scroll Down (Space)", zh: "向下自动滚动 (Space)")
+            a11yLabel = CCXL10n.text("Auto-Scroll Down", zh: "向下自动滚动")
+            a11yValue = CCXL10n.text("Off", zh: "未开启")
+        }
+
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        let rawImage = NSImage(systemSymbolName: symbol, accessibilityDescription: a11yLabel)
+        image = rawImage?.withSymbolConfiguration(config) ?? rawImage
+        attributedTitle = NSAttributedString(
+            string: " \(title)",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: titleColor,
+            ]
+        )
+        toolTip = tip
+        setAccessibilityLabel(a11yLabel)
+        setAccessibilityValue(a11yValue)
+        setAccessibilityHelp(tip)
+        applyAppearance()
+        invalidateIntrinsicContentSize()
     }
 
     private func applyAppearance() {
-        alphaValue = isLimitReached ? 0.42 : 1.0
-        if isRunningState && !isLimitReached {
+        alphaValue = (!isEnabled || isLimitReached) ? 0.42 : 1.0
+        if isRunningState && !isLimitReached && isEnabled {
             contentTintColor = .black
             let alpha: CGFloat = isHovered ? 0.88 : 1.0
             layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(alpha).cgColor
+        } else if needsAccessibilityState && !isLimitReached && isEnabled {
+            contentTintColor = .white
+            let alpha: CGFloat = isHovered ? 0.36 : 0.24
+            layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(alpha).cgColor
         } else {
             contentTintColor = .white
-            let alpha: CGFloat = (!isLimitReached && isHovered) ? 0.24 : 0.14
+            let alpha: CGFloat = (isEnabled && !isLimitReached && isHovered) ? 0.24 : 0.14
             layer?.backgroundColor = NSColor.white.withAlphaComponent(alpha).cgColor
         }
     }
@@ -127,18 +186,30 @@ final class ScrollHUDIconButton: NSButton {
 
     override var mouseDownCanMoveWindow: Bool { false }
 
+    override var isEnabled: Bool {
+        didSet {
+            guard oldValue != isEnabled else { return }
+            if !isEnabled {
+                isHovered = false
+            }
+            updateVisualsAndAccessibility()
+        }
+    }
+
     init(
         symbol: String,
         tint: NSColor,
         hoverTint: NSColor = NSColor.white.withAlphaComponent(0.14),
         tip: String,
+        accessibilityLabel: String? = nil,
         target: AnyObject,
         action: Selector
     ) {
         self.hoverBackground = hoverTint
         super.init(frame: .zero)
+        let resolvedLabel = accessibilityLabel ?? tip
         let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
-        let rawImage = NSImage(systemSymbolName: symbol, accessibilityDescription: tip)
+        let rawImage = NSImage(systemSymbolName: symbol, accessibilityDescription: resolvedLabel)
         image = rawImage?.withSymbolConfiguration(config) ?? rawImage
         imageScaling = .scaleNone
         isBordered = false
@@ -146,6 +217,9 @@ final class ScrollHUDIconButton: NSButton {
         imagePosition = .imageOnly
         contentTintColor = tint
         toolTip = tip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(resolvedLabel)
+        setAccessibilityHelp(tip)
         self.target = target
         self.action = action
         wantsLayer = true
@@ -159,6 +233,7 @@ final class ScrollHUDIconButton: NSButton {
             widthAnchor.constraint(equalToConstant: Self.buttonSize),
             heightAnchor.constraint(equalToConstant: Self.buttonSize),
         ])
+        updateVisualsAndAccessibility()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -178,6 +253,7 @@ final class ScrollHUDIconButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        guard isEnabled else { return }
         isHovered = true
         layer?.backgroundColor = hoverBackground.cgColor
     }
@@ -185,5 +261,13 @@ final class ScrollHUDIconButton: NSButton {
     override func mouseExited(with event: NSEvent) {
         isHovered = false
         layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    private func updateVisualsAndAccessibility() {
+        alphaValue = isEnabled ? 1.0 : 0.36
+        layer?.backgroundColor = (isEnabled && isHovered) ? hoverBackground.cgColor : NSColor.clear.cgColor
+        setAccessibilityValue(isEnabled
+            ? CCXL10n.text("Available", zh: "可用")
+            : CCXL10n.text("Unavailable", zh: "不可用"))
     }
 }

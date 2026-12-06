@@ -34,8 +34,13 @@ public final class ScrollImageStitcher {
     private var rightSidebarFillStrip: CGImage?
     private var hasLockedSidebars: Bool = false
     private var cumulativeScrolledHeight: Int = 0
+    private var framesSinceLastDynamicProbe: Int = 0
+    private static let dynamicProbeInterval = 16
 
     internal var isRetainingInitialFrameForTesting: Bool { initialFrame != nil }
+    internal private(set) var dynamicColumnRangeProbeCountForTesting: Int = 0
+    internal private(set) var columnProfileRebuildCountForTesting: Int = 0
+    internal var onDidCompositeSliceForTesting: ((_ index: Int, _ remainingRetainedSlices: Int) -> Void)?
 
     public var effectiveMaxTotalHeight: Int {
         guard width > 0 else { return maxTotalHeight }
@@ -80,6 +85,9 @@ public final class ScrollImageStitcher {
         rightSidebarFillStrip = nil
         hasLockedSidebars = false
         cumulativeScrolledHeight = 0
+        framesSinceLastDynamicProbe = 0
+        dynamicColumnRangeProbeCountForTesting = 0
+        columnProfileRebuildCountForTesting = 0
         stitchedFrameCount = 0
         isAtHeightLimit = false
     }
@@ -102,6 +110,9 @@ public final class ScrollImageStitcher {
         rightSidebarFillStrip = nil
         hasLockedSidebars = false
         cumulativeScrolledHeight = 0
+        framesSinceLastDynamicProbe = 0
+        dynamicColumnRangeProbeCountForTesting = 0
+        columnProfileRebuildCountForTesting = 0
         stitchedFrameCount = 1
         isAtHeightLimit = frame.height >= effectiveMaxTotalHeight
     }
@@ -138,6 +149,8 @@ public final class ScrollImageStitcher {
 
         // Keep sidebars anchored at the locked column range and handle any sticky top/bottom
         // chrome during matching while anchoring slice joins at `lockedBottomCapHeight`.
+        let shouldProbeDynamic = framesSinceLastDynamicProbe >= Self.dynamicProbeInterval
+        var probedDynamicThisFrame = false
         var evaluated = Self.evaluateFramePair(
             previous: frontier,
             current: frame,
@@ -147,7 +160,16 @@ public final class ScrollImageStitcher {
             lockedTop: detectedStickyTop,
             lockedBottom: lockedBottomCapHeight,
             fallbackBottomCap: lockedBottomCapHeight,
-            maxAllowedMAD: maxAllowedMAD
+            maxAllowedMAD: maxAllowedMAD,
+            hasLockedSidebars: hasLockedSidebars,
+            shouldProbeDynamicRange: shouldProbeDynamic,
+            onDynamicRangeProbe: {
+                probedDynamicThisFrame = true
+                self.dynamicColumnRangeProbeCountForTesting += 1
+            },
+            onColumnProfileRebuild: {
+                self.columnProfileRebuildCountForTesting += 1
+            }
         )
         if case .matched = evaluated {
             // Keep locked-sidebar match.
@@ -161,9 +183,19 @@ public final class ScrollImageStitcher {
                 lockedTop: detectedStickyTop,
                 lockedBottom: lockedBottomCapHeight,
                 fallbackBottomCap: lockedBottomCapHeight,
-                maxAllowedMAD: maxAllowedMAD
+                maxAllowedMAD: maxAllowedMAD,
+                hasLockedSidebars: hasLockedSidebars,
+                shouldProbeDynamicRange: true,
+                onDynamicRangeProbe: {
+                    probedDynamicThisFrame = true
+                    self.dynamicColumnRangeProbeCountForTesting += 1
+                },
+                onColumnProfileRebuild: {
+                    self.columnProfileRebuildCountForTesting += 1
+                }
             )
         }
+        framesSinceLastDynamicProbe = probedDynamicThisFrame ? 0 : (framesSinceLastDynamicProbe + 1)
         let match: ScrollMatchResult
         let currentProfile: ColumnProfiles
         switch evaluated {
@@ -225,6 +257,7 @@ public final class ScrollImageStitcher {
         let tentativeSidebars = Self.detectStaticSidebars(previous: frontier, current: frame)
         var effectiveSidebars = tentativeSidebars
 
+        var probedDynamicThisFrame = false
         var evaluated = Self.evaluateFramePair(
             previous: frontier,
             current: frame,
@@ -234,7 +267,16 @@ public final class ScrollImageStitcher {
             lockedTop: 0,
             lockedBottom: 0,
             fallbackBottomCap: cornerCap,
-            maxAllowedMAD: maxAllowedMAD
+            maxAllowedMAD: maxAllowedMAD,
+            hasLockedSidebars: false,
+            shouldProbeDynamicRange: false,
+            onDynamicRangeProbe: {
+                probedDynamicThisFrame = true
+                self.dynamicColumnRangeProbeCountForTesting += 1
+            },
+            onColumnProfileRebuild: {
+                self.columnProfileRebuildCountForTesting += 1
+            }
         )
         if case .matched = evaluated {
             // Keep tentative sidebar match.
@@ -249,9 +291,19 @@ public final class ScrollImageStitcher {
                 lockedTop: 0,
                 lockedBottom: 0,
                 fallbackBottomCap: cornerCap,
-                maxAllowedMAD: maxAllowedMAD
+                maxAllowedMAD: maxAllowedMAD,
+                hasLockedSidebars: false,
+                shouldProbeDynamicRange: true,
+                onDynamicRangeProbe: {
+                    probedDynamicThisFrame = true
+                    self.dynamicColumnRangeProbeCountForTesting += 1
+                },
+                onColumnProfileRebuild: {
+                    self.columnProfileRebuildCountForTesting += 1
+                }
             )
         }
+        framesSinceLastDynamicProbe = probedDynamicThisFrame ? 0 : 1
         let sticky: ScrollStickyBounds
         let match: ScrollMatchResult
         let currentProfile: ColumnProfiles
@@ -424,12 +476,16 @@ public final class ScrollImageStitcher {
         return context.makeImage()
     }
 
-    /// Consumes retained frame buffers and releases slices incrementally as they are drawn so
-    /// peak RSS during final export avoids simultaneously retaining all raw frames, slices, and output.
+    /// Consumes retained frame buffers and releases slices progressively inside per-slice
+    /// autorelease pools as they are composited into the output context so peak RSS avoids
+    /// simultaneously retaining raw frames, all slice buffers, and the final composite image.
     func consumeAndBuildFinalImage() -> CGImage? {
         defer { clear() }
         if committedSlices.isEmpty {
             guard let initial = initialFrame else { return nil }
+            initialFrame = nil
+            frontierFrame = nil
+            cachedFrontierProfile = nil
             return initial.cropCGImage(yStart: 0, height: initial.height)
         }
 
@@ -439,18 +495,20 @@ public final class ScrollImageStitcher {
         let stickyBottom = detectedStickyBottom
         let stickyLeft = detectedStickyLeft
         let stickyRight = detectedStickyRight
-        let leftStrip = leftSidebarFillStrip
-        let rightStrip = rightSidebarFillStrip
-        let cap = latestBottomCap
+        var leftStrip = leftSidebarFillStrip
+        var rightStrip = rightSidebarFillStrip
+        var cap = latestBottomCap
         let slice0Height = committedSlices.first?.height
         var slices: [CGImage?] = committedSlices.map { $0 }
 
-        // Release raw BGRA frame buffers and references before allocating the large output context.
+        // Release raw BGRA frame buffers and stitcher-owned references before allocating the large output context.
         initialFrame = nil
         frontierFrame = nil
         cachedFrontierProfile = nil
-        committedSlices.removeAll()
+        committedSlices.removeAll(keepingCapacity: false)
         latestBottomCap = nil
+        leftSidebarFillStrip = nil
+        rightSidebarFillStrip = nil
 
         guard targetWidth > 0, totalHeight > 0 else { return nil }
         let (pixelCount, pixelOverflow) = targetWidth.multipliedReportingOverflow(by: totalHeight)
@@ -464,16 +522,28 @@ public final class ScrollImageStitcher {
         context.interpolationQuality = .none
 
         var cursorTopFromImageTop = 0
+        var remainingSlices = slices.count
         for index in slices.indices {
-            if let slice = slices[index] {
-                let cgY = totalHeight - cursorTopFromImageTop - slice.height
-                context.draw(slice, in: CGRect(x: 0, y: cgY, width: targetWidth, height: slice.height))
-                cursorTopFromImageTop += slice.height
+            autoreleasepool {
+                guard let slice = slices[index] else { return }
+                // Drop the array's strong reference before drawing so `slice` and its backing
+                // `CGDataProvider` buffer release immediately when this autorelease pool exits.
                 slices[index] = nil
+                remainingSlices -= 1
+                let sliceHeight = slice.height
+                let cgY = totalHeight - cursorTopFromImageTop - sliceHeight
+                context.draw(slice, in: CGRect(x: 0, y: cgY, width: targetWidth, height: sliceHeight))
+                cursorTopFromImageTop += sliceHeight
             }
+            onDidCompositeSliceForTesting?(index, remainingSlices)
         }
-        if let cap {
-            context.draw(cap, in: CGRect(x: 0, y: 0, width: targetWidth, height: cap.height))
+        slices.removeAll(keepingCapacity: false)
+
+        if let bottomCap = cap {
+            cap = nil
+            autoreleasepool {
+                context.draw(bottomCap, in: CGRect(x: 0, y: 0, width: targetWidth, height: bottomCap.height))
+            }
         }
 
         if let slice0Height {
@@ -481,17 +551,25 @@ public final class ScrollImageStitcher {
             let fillHeight = fillEndY - slice0Height
             if fillHeight > 0 {
                 let cgBottom = totalHeight - fillEndY
-                if let leftStrip, stickyLeft > 0 {
-                    context.draw(leftStrip, in: CGRect(x: 0, y: cgBottom, width: stickyLeft, height: fillHeight))
+                if let left = leftStrip, stickyLeft > 0 {
+                    leftStrip = nil
+                    autoreleasepool {
+                        context.draw(left, in: CGRect(x: 0, y: cgBottom, width: stickyLeft, height: fillHeight))
+                    }
                 }
-                if let rightStrip, stickyRight > 0 {
-                    context.draw(
-                        rightStrip,
-                        in: CGRect(x: targetWidth - stickyRight, y: cgBottom, width: stickyRight, height: fillHeight)
-                    )
+                if let right = rightStrip, stickyRight > 0 {
+                    rightStrip = nil
+                    autoreleasepool {
+                        context.draw(
+                            right,
+                            in: CGRect(x: targetWidth - stickyRight, y: cgBottom, width: stickyRight, height: fillHeight)
+                        )
+                    }
                 }
             }
         }
+        leftStrip = nil
+        rightStrip = nil
 
         return context.makeImage()
     }

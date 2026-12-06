@@ -399,6 +399,9 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
     private let onStreamError: @Sendable (Error) -> Void
     /// Serialized on `streamQueue`: only extract ICC/color-space metadata on the first stream frame.
     private var hasExtractedColorSpace = false
+    /// Serialized on `streamQueue`: pre-copy sampled-row fingerprint filter rejecting idle/blinking-cursor
+    /// frames directly on the locked `CVPixelBuffer` with zero BGRA allocation or copy.
+    private let fingerprintFilter = ScrollPixelBufferFingerprintFilter()
 
     init(
         worker: ScrollStitchWorker,
@@ -423,16 +426,20 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
         else { return }
 
         guard worker.tryReserveSlot() else { return }
-        let shouldExtractCS = !hasExtractedColorSpace
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let frame = ScrollFrameBuffer(pixelBuffer: pixelBuffer, extractColorSpace: shouldExtractCS)
-        else {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             worker.releaseReservedSlot()
             return
         }
-        hasExtractedColorSpace = true
-
-        worker.enqueueReserved(frame, onUpdate: onProgress)
+        switch fingerprintFilter.copyFrameIfChanged(
+            pixelBuffer: pixelBuffer,
+            extractColorSpace: !hasExtractedColorSpace
+        ) {
+        case let .copied(frame):
+            hasExtractedColorSpace = true
+            worker.enqueueReserved(frame, onUpdate: onProgress)
+        case .unchanged, .invalid:
+            worker.releaseReservedSlot()
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
@@ -478,6 +485,10 @@ public final class AutoScrollDriver {
 
     internal var activeLoopTaskForTesting: Task<Void, Never>? {
         loopTaskLock.withLock { $0?.task }
+    }
+
+    internal var isAccessibilityTrusted: Bool {
+        trustChecker()
     }
 
     public init(

@@ -132,6 +132,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
     private var lastAccent: ScrollCaptureVisualAccent?
     private var lastIsRunning: Bool?
     private var lastIsAtHeightLimit: Bool?
+    private var lastNeedsAccessibility: Bool?
     private var lastSizeTextLength = 0
 
     private let innerContainer = NSView()
@@ -142,6 +143,8 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
     private let textStack = NSStackView()
     private let autoButton = ScrollAutoPillButton()
     private let divider = CCXLiquidGlassSurface.makeHairlineDivider(height: 18, wrapperWidth: 1, wrapperHeight: 18)
+    private var finishActionButtons: [ScrollHUDIconButton] = []
+    private var iconButtonsForTesting: [ScrollHUDIconButton] = []
     private var controlViewsForTesting: [NSView] = []
 
     override var canBecomeKey: Bool { true }
@@ -249,10 +252,12 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
         isAtHeightLimit: Bool = false,
         forceLayout: Bool = false
     ) {
+        let needsAccessibility = !isRunning && !isAtHeightLimit && Self.isNeedsAccessibilityStatus(status)
         let statusChanged = lastStatusText != status
         let accentChanged = lastAccent != accent
         let runningChanged = lastIsRunning != isRunning
         let limitChanged = lastIsAtHeightLimit != isAtHeightLimit
+        let needsAccessibilityChanged = lastNeedsAccessibility != needsAccessibility
 
         if accentChanged {
             lastAccent = accent
@@ -270,6 +275,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             lastStatusText = status
             statusLabel.stringValue = status
             statusLabel.toolTip = Self.statusTooltip(for: status)
+            statusLabel.setAccessibilityValue(status)
         }
         if runningChanged {
             lastIsRunning = isRunning
@@ -279,17 +285,42 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             lastIsAtHeightLimit = isAtHeightLimit
             autoButton.setAtHeightLimit(isAtHeightLimit)
         }
-        if forceLayout || statusChanged || runningChanged {
+        if needsAccessibilityChanged {
+            lastNeedsAccessibility = needsAccessibility
+            autoButton.setNeedsAccessibility(needsAccessibility)
+        }
+        if forceLayout || statusChanged || runningChanged || needsAccessibilityChanged {
             resizeToFit()
+        }
+    }
+
+    func showFinalizing(status: String) {
+        updateAutoScroll(
+            isRunning: false,
+            status: status,
+            accent: .active,
+            isAtHeightLimit: false,
+            forceLayout: true
+        )
+        autoButton.setFinalizingDisabled(true)
+        for button in finishActionButtons {
+            button.isEnabled = false
         }
     }
 
     internal var isAutoScrollButtonEnabledForTesting: Bool { autoButton.isEnabled }
     internal var statusLabelToolTipForTesting: String? { statusLabel.toolTip }
+    internal var statusLabelTextForTesting: String { statusLabel.stringValue }
+    internal var autoButtonForTesting: ScrollAutoPillButton { autoButton }
+    internal var actionButtonsForTesting: [ScrollHUDIconButton] { iconButtonsForTesting }
+
+    private static func isNeedsAccessibilityStatus(_ status: String) -> Bool {
+        let needsAXStatus = CCXL10n.text("Needs Accessibility", zh: "需要辅助功能")
+        return status == needsAXStatus || status == "Needs Accessibility" || status == "需要辅助功能"
+    }
 
     private static func statusTooltip(for status: String) -> String? {
-        let needsAXStatus = CCXL10n.text("Needs Accessibility", zh: "需要辅助功能")
-        if status == needsAXStatus || status == "Needs Accessibility" {
+        if isNeedsAccessibilityStatus(status) {
             return CCXL10n.text(
                 "Enable Accessibility for CCX in System Settings to use Auto-Scroll, or scroll manually.",
                 zh: "请在系统设置中为 CCX 开启辅助功能以使用自动滚动，或手动滚动。"
@@ -330,9 +361,14 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
         let targetFrame = CGRect(origin: origin, size: targetSize)
 
         guard targetFrame != frame else { return }
+        let previousSize = frame.size
         isProgrammaticFrameUpdate = true
         setFrame(targetFrame, display: true)
-        invalidateShadow()
+        let updatedSize = frame.size
+        if abs(updatedSize.width - previousSize.width) >= 0.5
+            || abs(updatedSize.height - previousSize.height) >= 0.5 {
+            invalidateShadow()
+        }
         isProgrammaticFrameUpdate = false
         contentView?.frame = CGRect(origin: .zero, size: targetSize)
         innerContainer.frame = CGRect(origin: .zero, size: targetSize)
@@ -426,6 +462,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             symbol: "text.viewfinder",
             tint: .systemCyan,
             tip: CCXL10n.text("Copy Text (OCR) (T)", zh: "识别文字 (OCR) (T)"),
+            accessibilityLabel: CCXL10n.text("Copy Text (OCR)", zh: "识别文字 (OCR)"),
             target: self,
             action: #selector(ocrPressed)
         )
@@ -433,6 +470,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             symbol: "pin",
             tint: .systemGreen,
             tip: CCXL10n.text("Pin (Return)", zh: "贴图 (Return)"),
+            accessibilityLabel: CCXL10n.text("Pin", zh: "贴图"),
             target: self,
             action: #selector(pinPressed)
         )
@@ -440,6 +478,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             symbol: "doc.on.doc",
             tint: .white,
             tip: CCXL10n.text("Copy (⌘C)", zh: "拷贝 (⌘C)"),
+            accessibilityLabel: CCXL10n.text("Copy", zh: "拷贝"),
             target: self,
             action: #selector(copyPressed)
         )
@@ -447,6 +486,7 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             symbol: "square.and.arrow.down",
             tint: .white,
             tip: CCXL10n.text("Save PNG (⌘S)", zh: "保存 PNG (⌘S)"),
+            accessibilityLabel: CCXL10n.text("Save PNG", zh: "保存 PNG"),
             target: self,
             action: #selector(savePressed)
         )
@@ -455,9 +495,13 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             tint: .systemRed,
             hoverTint: NSColor.systemRed.withAlphaComponent(0.22),
             tip: CCXL10n.text("Cancel (Esc)", zh: "取消 (Esc)"),
+            accessibilityLabel: CCXL10n.text("Cancel", zh: "取消"),
             target: self,
             action: #selector(cancelPressed)
         )
+
+        finishActionButtons = [ocrBtn, pinBtn, saveBtn, copyBtn]
+        iconButtonsForTesting = [ocrBtn, pinBtn, saveBtn, copyBtn, cancelBtn]
 
         let controls: [NSView] = [
             dotView,
@@ -560,6 +604,8 @@ final class ScrollCapturePreviewPanel: NSPanel {
 
     private let anchorMaxY: CGFloat
     private let minVisibleY: CGFloat
+    private var lastShadowSize: CGSize
+    internal private(set) var shadowInvalidationCountForTesting = 0
 
     private init(
         frame: CGRect,
@@ -570,6 +616,7 @@ final class ScrollCapturePreviewPanel: NSPanel {
         self.maxPanelHeight = maxPanelHeight
         self.anchorMaxY = anchorMaxY
         self.minVisibleY = minVisibleY
+        self.lastShadowSize = frame.size
         super.init(
             contentRect: frame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -600,6 +647,12 @@ final class ScrollCapturePreviewPanel: NSPanel {
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.imageAlignment = .alignBottom
         imageView.translatesAutoresizingMaskIntoConstraints = false
+        // Prevent tall preview bitmaps' intrinsic image size from overriding the panel's maxPanelHeight
+        // constraint and forcing frame resize + shadow invalidation thrashing at 12 Hz.
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        imageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        imageView.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        imageView.setContentHuggingPriority(.defaultLow, for: .vertical)
         container.addSubview(imageView)
 
         badgeLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
@@ -627,6 +680,12 @@ final class ScrollCapturePreviewPanel: NSPanel {
 
         contentView = container
         setFrame(frame, display: true)
+        lastShadowSize = self.frame.size
+    }
+
+    override func invalidateShadow() {
+        shadowInvalidationCountForTesting += 1
+        super.invalidateShadow()
     }
 
     func clearImage() {
@@ -645,8 +704,16 @@ final class ScrollCapturePreviewPanel: NSPanel {
         let current = frame
         if desiredHeight.isFinite, abs(current.height - desiredHeight) >= 2 {
             let newY = max(minVisibleY, anchorMaxY - desiredHeight)
+            let previousSize = current.size
             setFrame(CGRect(x: current.minX, y: newY, width: Self.panelWidth, height: desiredHeight), display: true)
-            invalidateShadow()
+            let updatedSize = frame.size
+            if abs(updatedSize.width - previousSize.width) >= 0.5
+                || abs(updatedSize.height - previousSize.height) >= 0.5
+                || abs(updatedSize.width - lastShadowSize.width) >= 0.5
+                || abs(updatedSize.height - lastShadowSize.height) >= 0.5 {
+                lastShadowSize = updatedSize
+                invalidateShadow()
+            }
         }
     }
 }

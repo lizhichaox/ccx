@@ -207,4 +207,221 @@ struct ScrollLifecycleTeardownTests {
         trackingCenter.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
         #expect(finishOutcomes.isEmpty)
     }
+
+    @Test func previewPanelGatesShadowInvalidationToActualFrameSizeChanges() throws {
+        // Use a 420pt tall capture rect so maxPanelHeight == 420 and preview height grows across updates.
+        let captureRect = CGRect(x: 120, y: 200, width: 420, height: 420)
+        let visibleFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let preview = try #require(ScrollCapturePreviewPanel.makeIfRoom(
+            captureRect: captureRect,
+            visibleFrame: visibleFrame,
+            scale: 2
+        ))
+        defer {
+            preview.clearImage()
+            preview.close()
+        }
+
+        // 1. First update sets preview height to 200pt; repeated 12 Hz updates with same aspect never invalidate shadow.
+        let initialImg = try makeSolidImage(width: 124, height: 192)
+        preview.update(image: initialImg, heightRatio: 1.0)
+        #expect(abs(preview.frame.height - 200) < 1)
+        let baselineInvalidations = preview.shadowInvalidationCountForTesting
+        for step in 1...10 {
+            preview.update(image: initialImg, heightRatio: 1.0 + CGFloat(step) * 0.05)
+        }
+        #expect(preview.shadowInvalidationCountForTesting == baselineInvalidations)
+
+        // 2. Growing height (200pt -> 308pt) triggers exactly one shadow invalidation when frame size actually changes.
+        let tallerImg = try makeSolidImage(width: 124, height: 300)
+        preview.update(image: tallerImg, heightRatio: 1.6)
+        #expect(abs(preview.frame.height - 308) < 1)
+        #expect(preview.shadowInvalidationCountForTesting == baselineInvalidations + 1)
+
+        // 3. Subsequent updates at the same taller size do not invalidate shadow again.
+        for _ in 0..<5 {
+            preview.update(image: tallerImg, heightRatio: 1.7)
+        }
+        #expect(preview.shadowInvalidationCountForTesting == baselineInvalidations + 1)
+
+        // 4. Growing to maxPanelHeight (420pt) invalidates once, and further capped tall previews never invalidate again.
+        let cappedImgA = try makeSolidImage(width: 124, height: 700)
+        preview.update(image: cappedImgA, heightRatio: 3.5)
+        #expect(abs(preview.frame.height - 420) < 1)
+        let afterCappedInvalidations = preview.shadowInvalidationCountForTesting
+        #expect(afterCappedInvalidations == baselineInvalidations + 2)
+
+        let cappedImgB = try makeSolidImage(width: 124, height: 1200)
+        for step in 0..<12 {
+            preview.update(image: cappedImgB, heightRatio: 4.0 + CGFloat(step) * 0.2)
+        }
+        #expect(preview.shadowInvalidationCountForTesting == afterCappedInvalidations)
+    }
+
+    @Test func scrollControllerShowsStitchingFeedbackBeforeTeardownAndAccessibilityPillOpensSettings() async throws {
+        let initial = try makeSolidImage(width: 240, height: 180)
+        let stitched = try makeSolidImage(width: 240, height: 540)
+        let request = ScrollCaptureRequest(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            screenRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            scale: 1,
+            initialImage: initial
+        )
+
+        var openSettingsCalls = 0
+        var outcomes: [SnipOutcome] = []
+        var finishEntered = false
+        var releaseFinish: CheckedContinuation<CGImage?, Never>?
+
+        let untrustedAutoScroll = AutoScrollDriver(
+            trustChecker: { false },
+            pointerLocationProvider: { CGPoint(x: 240, y: 250) },
+            pointerWarper: { _ in },
+            scrollPoster: { _, _ in },
+            startDelay: 0,
+            tickInterval: 60
+        )
+
+        let controller = ScrollCaptureController(
+            request: request,
+            autoScroll: untrustedAutoScroll,
+            openAccessibilitySettings: { openSettingsCalls += 1 },
+            engineStarterForTesting: { _ in },
+            engineFinisherForTesting: {
+                await withCheckedContinuation { continuation in
+                    finishEntered = true
+                    releaseFinish = continuation
+                }
+            },
+            onFinish: { outcomes.append($0) }
+        )
+
+        controller.start(presentPanels: false)
+        // Let startTask mark `isStreamReady = true`.
+        for _ in 0..<20 {
+            await Task.yield()
+        }
+
+        let hud = try #require(controller.hudPanelForTesting)
+
+        // 1. First Auto click without Accessibility surfaces "Needs Accessibility" / "需要辅助功能".
+        hud.onToggleAutoScroll?()
+        let expectedNeedsAX = CCXL10n.text("Needs Accessibility", zh: "需要辅助功能")
+        #expect(hud.statusLabelTextForTesting == expectedNeedsAX)
+        #expect(openSettingsCalls == 0)
+        #expect(hud.autoButtonForTesting.accessibilityLabel() == CCXL10n.text("Open Accessibility Settings", zh: "打开辅助功能设置"))
+        #expect(hud.autoButtonForTesting.accessibilityValue() as? String == expectedNeedsAX)
+
+        // 2. Clicking the Auto pill while showing "Needs Accessibility" opens Accessibility System Settings directly.
+        hud.onToggleAutoScroll?()
+        #expect(openSettingsCalls == 1)
+
+        // 3. Finishing displays explicit "Stitching…" / "正在拼接…" on the HUD BEFORE tearing down panels.
+        hud.onPin?()
+        let expectedFinalizing = CCXL10n.text("Stitching…", zh: "正在拼接…")
+        #expect(hud.statusLabelTextForTesting == expectedFinalizing)
+        #expect(controller.hudPanelForTesting != nil)
+        #expect(controller.borderPanelForTesting != nil)
+        #expect(!hud.autoButtonForTesting.isEnabled)
+        let unavailable = CCXL10n.text("Unavailable", zh: "不可用")
+        let available = CCXL10n.text("Available", zh: "可用")
+        // First 4 icon buttons (OCR, Pin, Save, Copy) disable during finalizing; Cancel remains available.
+        #expect(hud.actionButtonsForTesting.count == 5)
+        for finishBtn in hud.actionButtonsForTesting.prefix(4) {
+            #expect(!finishBtn.isEnabled)
+            #expect(finishBtn.accessibilityValue() as? String == unavailable)
+        }
+        #expect(hud.actionButtonsForTesting[4].isEnabled)
+        #expect(hud.actionButtonsForTesting[4].accessibilityValue() as? String == available)
+
+        for _ in 0..<40 where !finishEntered {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(finishEntered)
+        #expect(outcomes.isEmpty)
+
+        // 4. Completing stitching tears down panels and delivers the stitched outcome.
+        releaseFinish?.resume(returning: stitched)
+        for _ in 0..<40 where outcomes.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(outcomes.count == 1)
+        if case let .pin(result)? = outcomes.first {
+            #expect(result.image.height == 540)
+        } else {
+            Issue.record("Expected .pin outcome")
+        }
+        #expect(controller.hudPanelForTesting == nil)
+        #expect(controller.borderPanelForTesting == nil)
+        #expect(controller.previewPanelForTesting == nil)
+    }
+
+    @Test func scrollHUDButtonsExposeVoiceOverLabelsAndValuesAcrossStatesAndLanguages() {
+        let visibleFrame = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        for language in CCXLanguage.allCases {
+            CCXL10n.withLanguageForTesting(language) {
+                let hud = ScrollCaptureHUDPanel(
+                    captureRect: CGRect(x: 200, y: 240, width: 480, height: 420),
+                    visibleFrame: visibleFrame
+                )
+                defer { hud.close() }
+
+                let available = language == .zhHans ? "可用" : "Available"
+                let unavailable = language == .zhHans ? "不可用" : "Unavailable"
+
+                // Icon buttons expose localized label, help tooltip, and availability value.
+                #expect(hud.actionButtonsForTesting.count == 5)
+                for button in hud.actionButtonsForTesting {
+                    #expect(button.accessibilityRole() == .button)
+                    #expect(button.accessibilityLabel()?.isEmpty == false)
+                    #expect(button.accessibilityHelp()?.isEmpty == false)
+                    #expect(button.accessibilityValue() as? String == available)
+                }
+                hud.actionButtonsForTesting[0].isEnabled = false
+                #expect(hud.actionButtonsForTesting[0].accessibilityValue() as? String == unavailable)
+                hud.actionButtonsForTesting[0].isEnabled = true
+                #expect(hud.actionButtonsForTesting[0].accessibilityValue() as? String == available)
+
+                // Auto pill updates VoiceOver label and value across idle, running, needs-AX, and limit states.
+                let pill = hud.autoButtonForTesting
+                #expect(pill.accessibilityRole() == .button)
+                #expect(pill.accessibilityLabel() == (language == .zhHans ? "向下自动滚动" : "Auto-Scroll Down"))
+                #expect(pill.accessibilityValue() as? String == (language == .zhHans ? "未开启" : "Off"))
+
+                hud.updateAutoScroll(
+                    isRunning: true,
+                    status: CCXL10n.text("Auto-scrolling", zh: "滚动中…"),
+                    accent: .autoScroll
+                )
+                #expect(pill.accessibilityLabel() == (language == .zhHans ? "暂停自动滚动" : "Pause Auto-Scroll"))
+                #expect(pill.accessibilityValue() as? String == (language == .zhHans ? "运行中" : "Running"))
+
+                hud.updateAutoScroll(
+                    isRunning: false,
+                    status: CCXL10n.text("Needs Accessibility", zh: "需要辅助功能"),
+                    accent: .warning
+                )
+                #expect(pill.accessibilityLabel() == (language == .zhHans ? "打开辅助功能设置" : "Open Accessibility Settings"))
+                #expect(pill.accessibilityValue() as? String == (language == .zhHans ? "需要辅助功能" : "Needs Accessibility"))
+
+                hud.updateAutoScroll(
+                    isRunning: false,
+                    status: CCXL10n.text("Max height", zh: "已达最大高度"),
+                    accent: .warning,
+                    isAtHeightLimit: true
+                )
+                #expect(pill.accessibilityLabel() == (language == .zhHans ? "自动滚动" : "Auto-Scroll"))
+                #expect(pill.accessibilityValue() as? String == (language == .zhHans ? "已达最大高度" : "Maximum height reached"))
+
+                // Finalizing status fits without overlap inside HUD bounds.
+                hud.showFinalizing(status: CCXL10n.text("Stitching…", zh: "正在拼接…"))
+                #expect(hud.statusLabelTextForTesting == (language == .zhHans ? "正在拼接…" : "Stitching…"))
+                let frames = hud.hudControlFrames
+                #expect(frames.count == 9)
+                #expect(frames.allSatisfy { hud.hudContentBounds.contains($0) })
+            }
+        }
+    }
 }

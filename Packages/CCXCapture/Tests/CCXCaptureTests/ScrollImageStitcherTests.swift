@@ -1013,4 +1013,168 @@ struct ScrollImageStitcherTests {
         )
         #expect(validMatch?.dy == 90)
     }
+
+    @Test func lockedPixelBufferFingerprintFilterDropsIdenticalAndBlinkingCursorAndDetectsSmallScroll() throws {
+        let width = 640
+        let height = 480
+        let doc = try renderSyntheticDocument(width: width, height: height + 120)
+
+        func makePaddedPixelBuffer(from image: CGImage) throws -> CVPixelBuffer {
+            let source = try #require(ScrollFrameBuffer(cgImage: image))
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [kCVPixelBufferBytesPerRowAlignmentKey as String: 256]
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                source.width,
+                source.height,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+            let dstBase = try #require(CVPixelBufferGetBaseAddress(pixelBuffer)).assumingMemoryBound(to: UInt8.self)
+            let dstBPR = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            source.bgraData.withUnsafeBytes { raw in
+                guard let srcBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for y in 0..<source.height {
+                    dstBase.advanced(by: y * dstBPR)
+                        .update(from: srcBase.advanced(by: y * source.bytesPerRow), count: source.bytesPerRow)
+                }
+            }
+            return pixelBuffer
+        }
+
+        let filter = ScrollPixelBufferFingerprintFilter()
+        let pb0 = try makePaddedPixelBuffer(from: try renderViewport(from: doc, scrollY: 0, viewportHeight: height))
+
+        // 1. First stream frame is always copied.
+        guard case let .copied(frame0) = filter.copyFrameIfChanged(pixelBuffer: pb0, extractColorSpace: true) else {
+            Issue.record("Expected first pixel buffer to be copied")
+            return
+        }
+        #expect(frame0.width == width && frame0.height == height)
+        #expect(filter.copiedFrameCount == 1 && filter.unchangedDropCount == 0)
+
+        // 2. Identical frame drops directly from locked CVPixelBuffer with zero copy.
+        guard case .unchanged = filter.copyFrameIfChanged(pixelBuffer: pb0, extractColorSpace: false) else {
+            Issue.record("Expected identical pixel buffer to drop pre-copy")
+            return
+        }
+        #expect(filter.copiedFrameCount == 1 && filter.unchangedDropCount == 1)
+
+        // 3. Localized blinking text caret (2x18px) inside interior still drops with zero copy.
+        CVPixelBufferLockBaseAddress(pb0, [])
+        if let base = CVPixelBufferGetBaseAddress(pb0)?.assumingMemoryBound(to: UInt8.self) {
+            let bpr = CVPixelBufferGetBytesPerRow(pb0)
+            for y in 120..<138 {
+                for x in 200..<202 {
+                    let px = y * bpr + x * 4
+                    base[px] ^= 0xFF
+                    base[px + 1] ^= 0xFF
+                    base[px + 2] ^= 0xFF
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb0, [])
+        guard case .unchanged = filter.copyFrameIfChanged(pixelBuffer: pb0, extractColorSpace: false) else {
+            Issue.record("Expected blinking caret toggle to drop pre-copy")
+            return
+        }
+        #expect(filter.copiedFrameCount == 1 && filter.unchangedDropCount == 2)
+
+        // 4. Right-edge overlay scrollbar fade (inside excluded marginRight) also drops with zero copy.
+        CVPixelBufferLockBaseAddress(pb0, [])
+        if let base = CVPixelBufferGetBaseAddress(pb0)?.assumingMemoryBound(to: UInt8.self) {
+            let bpr = CVPixelBufferGetBytesPerRow(pb0)
+            for y in 40..<360 {
+                for x in (width - 10)..<(width - 2) {
+                    let px = y * bpr + x * 4
+                    base[px] = 200; base[px + 1] = 200; base[px + 2] = 200
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb0, [])
+        guard case .unchanged = filter.copyFrameIfChanged(pixelBuffer: pb0, extractColorSpace: false) else {
+            Issue.record("Expected edge overlay scrollbar change to drop pre-copy")
+            return
+        }
+        #expect(filter.copiedFrameCount == 1 && filter.unchangedDropCount == 3)
+
+        // 5. Real 4px vertical scroll is detected immediately and copied.
+        let pbScrolled = try makePaddedPixelBuffer(from: try renderViewport(from: doc, scrollY: 4, viewportHeight: height))
+        guard case let .copied(frame1) = filter.copyFrameIfChanged(pixelBuffer: pbScrolled, extractColorSpace: false) else {
+            Issue.record("Expected 4px vertical scroll to be copied")
+            return
+        }
+        #expect(frame1.width == width && frame1.height == height)
+        #expect(filter.copiedFrameCount == 2 && filter.unchangedDropCount == 3)
+
+        // 6. Invalid planar NV12 buffer returns `.invalid` without corrupting reference fingerprint.
+        var planarPB: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            nil,
+            &planarPB
+        ) == kCVReturnSuccess)
+        guard case .invalid = filter.copyFrameIfChanged(pixelBuffer: try #require(planarPB), extractColorSpace: false) else {
+            Issue.record("Expected planar buffer to be rejected as invalid")
+            return
+        }
+        guard case .unchanged = filter.copyFrameIfChanged(pixelBuffer: pbScrolled, extractColorSpace: false) else {
+            Issue.record("Expected repeated scrolled buffer to still match reference after invalid buffer")
+            return
+        }
+        #expect(filter.unchangedDropCount == 4)
+
+        // 7. Dimension change forces a copy and updates the reference.
+        let smallDoc = try renderSyntheticDocument(width: 320, height: 240)
+        let pbSmall = try makePaddedPixelBuffer(from: smallDoc)
+        guard case let .copied(smallFrame) = filter.copyFrameIfChanged(pixelBuffer: pbSmall, extractColorSpace: false) else {
+            Issue.record("Expected dimension change to be copied")
+            return
+        }
+        #expect(smallFrame.width == 320 && smallFrame.height == 240)
+        #expect(filter.copiedFrameCount == 3)
+    }
+
+    @Test func stitcherSkipsDynamicRangeAndProfileRebuildsWithoutSidebarsAndReleasesSlicesProgressively() throws {
+        let width = 420
+        let viewportH = 300
+        let shifts = [0, 60, 120, 180, 240, 300, 360, 420, 480, 540, 600, 660]
+        let docHeight = shifts.last! + viewportH
+        let doc = try renderSyntheticDocument(width: width, height: docHeight)
+
+        let stitcher = ScrollImageStitcher(scale: 2)
+        for offset in shifts {
+            let img = try renderViewport(from: doc, scrollY: offset, viewportHeight: viewportH)
+            #expect(stitcher.append(try #require(ScrollFrameBuffer(cgImage: img))))
+        }
+
+        // Clean full-width scrolling without sidebars skips dynamicMatchingColumnRange and column profile rebuilds.
+        #expect(stitcher.detectedStickyLeft == 0 && stitcher.detectedStickyRight == 0)
+        #expect(stitcher.dynamicColumnRangeProbeCountForTesting == 0)
+        #expect(stitcher.columnProfileRebuildCountForTesting == 0)
+        #expect(stitcher.totalStitchedHeight == docHeight)
+
+        // consumeAndBuildFinalImage releases slice buffers progressively one by one during compositing.
+        var releaseTrace: [(index: Int, remaining: Int)] = []
+        stitcher.onDidCompositeSliceForTesting = { index, remaining in
+            releaseTrace.append((index, remaining))
+        }
+        let final = try #require(stitcher.consumeAndBuildFinalImage())
+        #expect(try maxPixelChannelDiff(final, doc) == 0)
+        #expect(releaseTrace.count >= shifts.count)
+        #expect(releaseTrace.first?.index == 0)
+        #expect(releaseTrace.last?.remaining == 0)
+        for pair in zip(releaseTrace, releaseTrace.dropFirst()) {
+            #expect(pair.1.index == pair.0.index + 1)
+            #expect(pair.1.remaining == pair.0.remaining - 1)
+        }
+        #expect(stitcher.stitchedFrameCount == 0 && stitcher.totalStitchedHeight == 0)
+    }
 }

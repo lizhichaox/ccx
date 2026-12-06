@@ -59,66 +59,125 @@ public struct ScrollFrameBuffer: Sendable {
     }
 
     init?(pixelBuffer: CVPixelBuffer, extractColorSpace: Bool) {
-        guard !CVPixelBufferIsPlanar(pixelBuffer) else { return nil }
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        guard let layout = Self.checkedFrameByteLayout(width: width, height: height) else { return nil }
-        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
-
+        guard let locked = Self.validatedPixelBuffer(pixelBuffer) else { return nil }
         let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         guard lockResult == kCVReturnSuccess, let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
             return nil
         }
-        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
+        let copied: (data: Data, colorSpaceName: String?, iccProfileData: Data?)?
+        if Self.validateLockedBackingStore(
+            pixelBuffer: pixelBuffer,
+            height: locked.height,
+            dstBytesPerRow: locked.bytesPerRow
+        ) != nil {
+            let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            let data = Self.copyLockedBGRA(
+                baseAddress: baseAddress,
+                height: locked.height,
+                srcBytesPerRow: srcBytesPerRow,
+                dstBytesPerRow: locked.bytesPerRow,
+                byteCount: locked.byteCount
+            )
+            let (colorSpaceName, iccProfileData) = Self.extractColorSpaceMetadata(
+                from: pixelBuffer,
+                extractColorSpace: extractColorSpace
+            )
+            copied = (data, colorSpaceName, iccProfileData)
+        } else {
+            copied = nil
+        }
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+
+        guard let copied else { return nil }
+        self.init(
+            width: locked.width,
+            height: locked.height,
+            bytesPerRow: locked.bytesPerRow,
+            bgraData: copied.data,
+            colorSpaceName: copied.colorSpaceName,
+            iccProfileData: copied.iccProfileData
+        )
+    }
+
+    static func validatedPixelBuffer(
+        _ pixelBuffer: CVPixelBuffer
+    ) -> (width: Int, height: Int, bytesPerRow: Int, byteCount: Int)? {
+        guard !CVPixelBufferIsPlanar(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        guard let layout = checkedFrameByteLayout(width: width, height: height) else { return nil }
+        guard CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA else { return nil }
+        return (width, height, layout.bytesPerRow, layout.byteCount)
+    }
+
+    static func validateLockedBackingStore(
+        pixelBuffer: CVPixelBuffer,
+        height: Int,
+        dstBytesPerRow: Int
+    ) -> Int? {
         let srcBytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        let dstBytesPerRow = layout.bytesPerRow
         guard srcBytesPerRow >= dstBytesPerRow else { return nil }
-
         // Validate that reading all rows stays strictly inside the backing allocation.
         let dataSize = CVPixelBufferGetDataSize(pixelBuffer)
         let (leadingRowsBytes, leadingOverflow) = srcBytesPerRow.multipliedReportingOverflow(by: height - 1)
         guard !leadingOverflow else { return nil }
         let (requiredSrcBytes, totalOverflow) = leadingRowsBytes.addingReportingOverflow(dstBytesPerRow)
         guard !totalOverflow, requiredSrcBytes <= dataSize else { return nil }
+        return srcBytesPerRow
+    }
 
+    static func copyLockedBGRA(
+        baseAddress: UnsafeMutableRawPointer,
+        height: Int,
+        srcBytesPerRow: Int,
+        dstBytesPerRow: Int,
+        byteCount: Int
+    ) -> Data {
         // Avoid zero-filling 10–25 MB before immediately overwriting every byte at 20 Hz.
-        let data: Data
         if srcBytesPerRow == dstBytesPerRow {
-            data = Data(bytes: baseAddress, count: layout.byteCount)
-        } else {
-            let rawStorage = UnsafeMutableRawPointer.allocate(byteCount: layout.byteCount, alignment: 16)
-            let dstPtr = rawStorage.assumingMemoryBound(to: UInt8.self)
-            let srcPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
-            for y in 0..<height {
-                dstPtr.advanced(by: y * dstBytesPerRow)
-                    .initialize(from: srcPtr.advanced(by: y * srcBytesPerRow), count: dstBytesPerRow)
-            }
-            data = Data(bytesNoCopy: rawStorage, count: layout.byteCount, deallocator: .custom { ptr, _ in
-                ptr.deallocate()
-            })
+            return Data(bytes: baseAddress, count: byteCount)
         }
-
-        let colorSpaceName: String?
-        let iccProfileData: Data?
-        if extractColorSpace {
-            let attachedCS = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferCGColorSpaceKey, nil)
-            let rawCGCS: CGColorSpace? = attachedCS.flatMap { raw in
-                CFGetTypeID(raw) == CGColorSpace.typeID ? unsafeDowncast(raw, to: CGColorSpace.self) : nil
-            }
-            let cgCS = rawCGCS.map { Self.resolvedOutputRGBColorSpace(for: $0) }
-            colorSpaceName = cgCS?.name as String?
-            iccProfileData = cgCS?.name == nil ? (cgCS?.copyICCData() as Data?) : nil
-        } else {
-            colorSpaceName = nil
-            iccProfileData = nil
+        let rawStorage = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        let dstPtr = rawStorage.assumingMemoryBound(to: UInt8.self)
+        let srcPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<height {
+            dstPtr.advanced(by: y * dstBytesPerRow)
+                .initialize(from: srcPtr.advanced(by: y * srcBytesPerRow), count: dstBytesPerRow)
         }
+        return Data(bytesNoCopy: rawStorage, count: byteCount, deallocator: .custom { ptr, _ in
+            ptr.deallocate()
+        })
+    }
 
-        self.init(
+    static func extractColorSpaceMetadata(
+        from pixelBuffer: CVPixelBuffer,
+        extractColorSpace: Bool
+    ) -> (colorSpaceName: String?, iccProfileData: Data?) {
+        guard extractColorSpace else { return (nil, nil) }
+        let attachedCS = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferCGColorSpaceKey, nil)
+        let rawCGCS: CGColorSpace? = attachedCS.flatMap { raw in
+            CFGetTypeID(raw) == CGColorSpace.typeID ? unsafeDowncast(raw, to: CGColorSpace.self) : nil
+        }
+        let cgCS = rawCGCS.map { resolvedOutputRGBColorSpace(for: $0) }
+        let colorSpaceName = cgCS?.name as String?
+        let iccProfileData = cgCS?.name == nil ? (cgCS?.copyICCData() as Data?) : nil
+        return (colorSpaceName, iccProfileData)
+    }
+
+    static func makeFromCopiedBGRA(
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        bgraData: Data,
+        colorSpaceName: String?,
+        iccProfileData: Data?
+    ) -> ScrollFrameBuffer {
+        ScrollFrameBuffer(
             width: width,
             height: height,
-            bytesPerRow: dstBytesPerRow,
-            bgraData: data,
+            bytesPerRow: bytesPerRow,
+            bgraData: bgraData,
             colorSpaceName: colorSpaceName,
             iccProfileData: iccProfileData
         )
@@ -329,4 +388,178 @@ public enum ScrollAppendResult: Equatable, Sendable {
     case misaligned
     case atHeightLimit
     case dimensionMismatch
+}
+
+/// Zero-allocation pre-copy change filter operating directly on a locked `CVPixelBuffer` base
+/// address on `streamQueue`.
+///
+/// Computes a compact sampled-row RGB fingerprint across the interior content columns and rejects
+/// identical frames or tiny localized blinking-cursor toggles BEFORE allocating and copying a full
+/// 10–25 MB `ScrollFrameBuffer`.
+internal final class ScrollPixelBufferFingerprintFilter {
+    enum CopyDecision {
+        case copied(ScrollFrameBuffer)
+        case unchanged
+        case invalid
+    }
+
+    private static let maxSampleRows = 64
+    private static let maxSampleCols = 32
+    /// Per-channel delta (0...255) above which a sampled pixel counts as visually changed.
+    private static let sampleChangeThreshold = 10
+    /// Tolerate at most a tiny localized toggle (such as a blinking text caret spanning 1–2 rows × 1–2 cols).
+    private static let maxLocalizedChangedRows = 2
+    private static let maxLocalizedChangedColsPerRow = 2
+    private static let maxLocalizedTotalChangedSamples = 4
+    private static let maxLocalizedMeanChannelDiff: Double = 1.0
+
+    private var hasReference = false
+    private var referenceWidth = 0
+    private var referenceHeight = 0
+    private var referenceSampleRows = 0
+    private var referenceSampleCols = 0
+    private var referenceBytes: [UInt8] = []
+    private var scratchBytes: [UInt8] = []
+
+    internal private(set) var unchangedDropCount = 0
+    internal private(set) var copiedFrameCount = 0
+
+    func copyFrameIfChanged(
+        pixelBuffer: CVPixelBuffer,
+        extractColorSpace: Bool
+    ) -> CopyDecision {
+        guard let layout = ScrollFrameBuffer.validatedPixelBuffer(pixelBuffer) else {
+            return .invalid
+        }
+        let lockResult = CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        guard lockResult == kCVReturnSuccess, let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else {
+            return .invalid
+        }
+
+        let width = layout.width
+        let height = layout.height
+        guard let srcBytesPerRow = ScrollFrameBuffer.validateLockedBackingStore(
+            pixelBuffer: pixelBuffer,
+            height: height,
+            dstBytesPerRow: layout.bytesPerRow
+        ) else {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            return .invalid
+        }
+
+        // Sample interior content columns so fading overlay scrollbars near window edges do not
+        // defeat idle frame rejection while real scrolling across the viewport is detected immediately.
+        let mLeft = width >= 120 ? min(24, width / 12) : 0
+        let mRight = width >= 120 ? min(36, width / 8) : 0
+        let interiorWidth = max(1, width - mLeft - mRight)
+        let sampleRows = min(Self.maxSampleRows, height)
+        let sampleCols = min(Self.maxSampleCols, interiorWidth)
+        let expectedCount = sampleRows * sampleCols * 3
+        if scratchBytes.count != expectedCount {
+            scratchBytes = [UInt8](repeating: 0, count: expectedCount)
+        }
+
+        let srcPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
+        scratchBytes.withUnsafeMutableBufferPointer { dst in
+            guard let dstPtr = dst.baseAddress else { return }
+            var writeIdx = 0
+            for ry in 0..<sampleRows {
+                let y = (ry * height) / sampleRows
+                let rowBase = y * srcBytesPerRow
+                for cx in 0..<sampleCols {
+                    let x = min(mLeft + (cx * interiorWidth) / sampleCols, width - 1)
+                    let px = rowBase + x * 4
+                    dstPtr[writeIdx] = srcPtr[px]
+                    dstPtr[writeIdx + 1] = srcPtr[px + 1]
+                    dstPtr[writeIdx + 2] = srcPtr[px + 2]
+                    writeIdx += 3
+                }
+            }
+        }
+
+        if hasReference,
+           referenceWidth == width,
+           referenceHeight == height,
+           referenceSampleRows == sampleRows,
+           referenceSampleCols == sampleCols,
+           referenceBytes.count == expectedCount,
+           isUnchangedComparedToReference(sampleRows: sampleRows, sampleCols: sampleCols) {
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+            unchangedDropCount += 1
+            return .unchanged
+        }
+
+        let copiedData = ScrollFrameBuffer.copyLockedBGRA(
+            baseAddress: baseAddress,
+            height: height,
+            srcBytesPerRow: srcBytesPerRow,
+            dstBytesPerRow: layout.bytesPerRow,
+            byteCount: layout.byteCount
+        )
+        let (colorSpaceName, iccProfileData) = ScrollFrameBuffer.extractColorSpaceMetadata(
+            from: pixelBuffer,
+            extractColorSpace: extractColorSpace
+        )
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly)
+
+        swap(&referenceBytes, &scratchBytes)
+        hasReference = true
+        referenceWidth = width
+        referenceHeight = height
+        referenceSampleRows = sampleRows
+        referenceSampleCols = sampleCols
+        copiedFrameCount += 1
+
+        let frame = ScrollFrameBuffer.makeFromCopiedBGRA(
+            width: width,
+            height: height,
+            bytesPerRow: layout.bytesPerRow,
+            bgraData: copiedData,
+            colorSpaceName: colorSpaceName,
+            iccProfileData: iccProfileData
+        )
+        return .copied(frame)
+    }
+
+    private func isUnchangedComparedToReference(sampleRows: Int, sampleCols: Int) -> Bool {
+        var changedRows = 0
+        var totalChangedSamples = 0
+        var totalChannelDiff = 0
+        var isChanged = false
+
+        referenceBytes.withUnsafeBufferPointer { refBuf in
+            scratchBytes.withUnsafeBufferPointer { curBuf in
+                guard let refPtr = refBuf.baseAddress, let curPtr = curBuf.baseAddress else { return }
+                var idx = 0
+                for _ in 0..<sampleRows {
+                    var rowChangedCols = 0
+                    for _ in 0..<sampleCols {
+                        let db = abs(Int(refPtr[idx]) - Int(curPtr[idx]))
+                        let dg = abs(Int(refPtr[idx + 1]) - Int(curPtr[idx + 1]))
+                        let dr = abs(Int(refPtr[idx + 2]) - Int(curPtr[idx + 2]))
+                        let maxDiff = max(db, max(dg, dr))
+                        totalChannelDiff += db + dg + dr
+                        if maxDiff > Self.sampleChangeThreshold {
+                            rowChangedCols += 1
+                            totalChangedSamples += 1
+                        }
+                        idx += 3
+                    }
+                    if rowChangedCols > 0 {
+                        changedRows += 1
+                        if rowChangedCols > Self.maxLocalizedChangedColsPerRow
+                            || changedRows > Self.maxLocalizedChangedRows
+                            || totalChangedSamples > Self.maxLocalizedTotalChangedSamples {
+                            isChanged = true
+                            return
+                        }
+                    }
+                }
+            }
+        }
+
+        if isChanged { return false }
+        let meanChannelDiff = Double(totalChannelDiff) / Double(max(1, referenceBytes.count))
+        return meanChannelDiff <= Self.maxLocalizedMeanChannelDiff
+    }
 }

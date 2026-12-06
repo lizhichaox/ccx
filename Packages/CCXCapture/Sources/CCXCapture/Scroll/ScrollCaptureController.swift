@@ -73,6 +73,7 @@ final class ScrollCaptureController {
     private enum ScrollStatus: Equatable {
         case scrollDown
         case stitching
+        case finalizing
         case scrollSlower
         case starting
         case autoScrolling
@@ -84,6 +85,7 @@ final class ScrollCaptureController {
             switch self {
             case .scrollDown: CCXL10n.text("Scroll down", zh: "向下滚动")
             case .stitching: CCXL10n.text("Stitching", zh: "拼接中")
+            case .finalizing: CCXL10n.text("Stitching…", zh: "正在拼接…")
             case .scrollSlower: CCXL10n.text("Scroll slower", zh: "请放慢滚动")
             case .starting: CCXL10n.text("Starting...", zh: "正在启动…")
             case .autoScrolling: CCXL10n.text("Auto-scrolling", zh: "滚动中…")
@@ -99,7 +101,9 @@ final class ScrollCaptureController {
     private let engine: ScrollCaptureEngine
     private let autoScroll: AutoScrollDriver
     private let notificationCenter: NotificationCenter
+    private let openAccessibilitySettings: @MainActor () -> Void
     private let engineStarterForTesting: ((Set<CGWindowID>) async throws -> Void)?
+    private let engineFinisherForTesting: (() async -> CGImage?)?
     private let teardownState = OSAllocatedUnfairLock<TeardownState>(initialState: TeardownState())
 
     private var isFinishing = false
@@ -175,14 +179,18 @@ final class ScrollCaptureController {
         request: ScrollCaptureRequest,
         notificationCenter: NotificationCenter = .default,
         autoScroll: AutoScrollDriver = AutoScrollDriver(),
+        openAccessibilitySettings: @escaping @MainActor () -> Void = { PermissionManager.openAccessibilitySettings() },
         engineStarterForTesting: ((Set<CGWindowID>) async throws -> Void)? = nil,
+        engineFinisherForTesting: (() async -> CGImage?)? = nil,
         onFinish: @escaping (SnipOutcome) -> Void
     ) {
         self.request = request
         self.onFinish = onFinish
         self.notificationCenter = notificationCenter
         self.autoScroll = autoScroll
+        self.openAccessibilitySettings = openAccessibilitySettings
         self.engineStarterForTesting = engineStarterForTesting
+        self.engineFinisherForTesting = engineFinisherForTesting
         self.initialPixelHeight = max(1, request.initialImage.height)
         self.engine = ScrollCaptureEngine(request: request, fallbackInitialImage: request.initialImage)
 
@@ -412,6 +420,14 @@ final class ScrollCaptureController {
             autoScroll.stop()
             return
         }
+        if status == .needsAccessibility {
+            if autoScroll.isAccessibilityTrusted {
+                status = .scrollDown
+            } else {
+                openAccessibilitySettings()
+                return
+            }
+        }
         guard isStreamReady else {
             pendingAutoScrollStart.toggle()
             if pendingAutoScrollStart {
@@ -445,14 +461,23 @@ final class ScrollCaptureController {
         pendingAutoScrollStart = false
         autoScroll.stop()
         removeMonitors()
-        borderPanel?.orderOut(nil)
-        hudPanel?.orderOut(nil)
-        previewPanel?.orderOut(nil)
+
+        // Keep the HUD visible with explicit finalizing feedback until stitching completes,
+        // then tear down all panels together once the final stitched image is ready.
+        status = .finalizing
+        borderPanel?.setAccent(.active)
+        hudPanel?.showFinalizing(status: status.displayText)
 
         let engine = self.engine
+        let finisher = self.engineFinisherForTesting
         let request = self.request
         finishTask = Task { @MainActor [weak self] in
-            let image = await engine.finishAndBuildImage() ?? request.initialImage
+            let image: CGImage
+            if let finisher {
+                image = await finisher() ?? request.initialImage
+            } else {
+                image = await engine.finishAndBuildImage() ?? request.initialImage
+            }
             guard let self, !self.isClosed, !Task.isCancelled else { return }
             let result = SnipResult(image: image, scale: request.scale, screenRect: request.screenRect)
             let outcome: SnipOutcome = switch kind {
