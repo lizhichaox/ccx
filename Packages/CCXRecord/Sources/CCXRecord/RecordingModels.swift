@@ -450,9 +450,3 @@ public enum RecordingOutcome: Sendable {
     case failed(String)
     case cancelled
 }
-
-/// Wraps a non-`Sendable` value handed across an explicit queue boundary that owns sole access.
-struct UncheckedSendableBox<Value>: @unchecked Sendable {
-    let value: Value
-    init(_ value: Value) { self.value = value }
-}

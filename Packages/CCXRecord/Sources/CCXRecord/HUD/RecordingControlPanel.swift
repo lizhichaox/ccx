@@ -143,11 +143,12 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         delegate = self
 
         buildHierarchy()
-        let surface = RecordingHUDChrome.makeGlassSurface(
-            contentView: contentContainer,
-            cornerRadius: Self.cornerRadius
+        contentContainer.autoresizingMask = [.width, .height]
+        let surface = CCXLiquidGlassSurface.makeBackgroundView(
+            cornerRadius: Self.cornerRadius,
+            frame: CGRect(origin: .zero, size: initialSize),
+            contentView: contentContainer
         )
-        surface.frame = CGRect(origin: .zero, size: initialSize)
         contentView = surface
         update(phase: .ready, settings: settings, elapsedSeconds: 0)
     }
@@ -541,9 +542,9 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
 
         readyRow.addArrangedSubview(formatControl)
         readyRow.addArrangedSubview(fpsPicker)
-        readyRow.addArrangedSubview(RecordingHUDChrome.makeDivider())
+        readyRow.addArrangedSubview(Self.makeDivider())
         readyRow.addArrangedSubview(audioTogglesStack)
-        readyRow.addArrangedSubview(RecordingHUDChrome.makeDivider())
+        readyRow.addArrangedSubview(Self.makeDivider())
         readyRow.addArrangedSubview(startButton)
         readyRow.addArrangedSubview(cancelButton)
     }
@@ -624,7 +625,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         recordingRow.addArrangedSubview(statusDot)
         recordingRow.addArrangedSubview(infoStack)
         recordingRow.addArrangedSubview(micLevelMeter)
-        recordingRow.addArrangedSubview(RecordingHUDChrome.makeDivider())
+        recordingRow.addArrangedSubview(Self.makeDivider())
         recordingRow.addArrangedSubview(pauseResumeButton)
         recordingRow.addArrangedSubview(stopButton)
         recordingRow.addArrangedSubview(discardButton)
@@ -726,11 +727,23 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         }
 
         completedRow.addArrangedSubview(summaryStack)
-        completedRow.addArrangedSubview(RecordingHUDChrome.makeDivider())
+        completedRow.addArrangedSubview(Self.makeDivider())
         completedRow.addArrangedSubview(actionsStack)
         completedRow.addArrangedSubview(quickSaveButton)
         completedRow.addArrangedSubview(copyButton)
         completedRow.addArrangedSubview(discardButton)
+    }
+
+    private static func makeDivider() -> NSView {
+        let divider = CCXLiquidGlassSurface.makeHairlineDivider(
+            height: 18,
+            wrapperWidth: 9,
+            wrapperHeight: 20,
+            color: NSColor.white.withAlphaComponent(0.16)
+        )
+        divider.setContentHuggingPriority(.required, for: .horizontal)
+        divider.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return divider
     }
 
     static func frame(for captureRect: CGRect, size: CGSize, visibleFrame: CGRect) -> CGRect {

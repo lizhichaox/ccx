@@ -1,4 +1,5 @@
 import Accelerate
+import CCXCore
 import CoreGraphics
 import CoreMedia
 import CoreVideo

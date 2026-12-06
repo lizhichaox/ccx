@@ -1,4 +1,5 @@
 import AppKit
+import CCXCore
 import Foundation
 import QuartzCore
 
@@ -20,6 +21,10 @@ final class MicLevelMeterView: NSView {
         wantsLayer = true
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.levelIndicator)
+        setAccessibilityLabel(CCXL10n.text("Microphone Input Level", zh: "麦克风输入音量"))
+        setAccessibilityValue("0%")
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 20),
             heightAnchor.constraint(equalToConstant: 16),
@@ -46,6 +51,7 @@ final class MicLevelMeterView: NSView {
         let clamped = newLevel.isFinite ? min(max(newLevel, 0), 1) : 0
         guard abs(clamped - level) >= 0.015 || (clamped == 0 && level != 0) else { return }
         level = clamped
+        setAccessibilityValue("\(Int((clamped * 100).rounded()))%")
         updateBars()
     }
 

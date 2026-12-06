@@ -3,69 +3,6 @@ import CCXCore
 import Foundation
 import QuartzCore
 
-// MARK: - HUD Chrome Helpers
-
-@MainActor
-enum RecordingHUDChrome {
-    static func makeGlassSurface(contentView: NSView, cornerRadius: CGFloat) -> NSView {
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = cornerRadius
-            glass.style = .regular
-            // Clip the glass layer to the panel's continuous rounded silhouette so
-            // Liquid Glass backdrop layers cannot leak alpha into square window
-            // corners and produce rectangular WindowServer shadow edges.
-            glass.wantsLayer = true
-            glass.layer?.cornerRadius = cornerRadius
-            glass.layer?.cornerCurve = .continuous
-            glass.layer?.masksToBounds = true
-            contentView.autoresizingMask = [.width, .height]
-            glass.contentView = contentView
-            return glass
-        }
-        let effect = NSVisualEffectView()
-        effect.material = .hudWindow
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = cornerRadius
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(contentView)
-        NSLayoutConstraint.activate([
-            contentView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            contentView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            contentView.topAnchor.constraint(equalTo: effect.topAnchor),
-            contentView.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-        ])
-        return effect
-    }
-
-    static func makeDivider() -> NSView {
-        let wrapper = NSView()
-        wrapper.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.setContentHuggingPriority(.required, for: .horizontal)
-        wrapper.setContentCompressionResistancePriority(.required, for: .horizontal)
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        line.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.addSubview(line)
-        NSLayoutConstraint.activate([
-            wrapper.widthAnchor.constraint(equalToConstant: 9),
-            wrapper.heightAnchor.constraint(equalToConstant: 20),
-            line.centerXAnchor.constraint(equalTo: wrapper.centerXAnchor),
-            line.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor),
-            line.widthAnchor.constraint(equalToConstant: 1),
-            line.heightAnchor.constraint(equalToConstant: 18),
-        ])
-        return wrapper
-    }
-}
-
 // MARK: - HUD Button Controls
 
 @MainActor
@@ -122,6 +59,8 @@ final class FormatSegmentedControl: NSView {
         translatesAutoresizingMaskIntoConstraints = false
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.required, for: .horizontal)
+        setAccessibilityRole(.radioGroup)
+        setAccessibilityLabel(CCXL10n.text("Recording Format", zh: "录屏格式"))
 
         let stack = NSStackView()
         stack.orientation = .horizontal
@@ -171,7 +110,10 @@ private final class FormatSegmentButton: HUDHoverButton {
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.cornerCurve = .continuous
-        toolTip = "\(format.label) (\(format.detailDescription))"
+        let description = "\(format.label) (\(format.detailDescription))"
+        toolTip = description
+        setAccessibilityRole(.radioButton)
+        setAccessibilityLabel(description)
         target = self
         action = #selector(pressed)
         translatesAutoresizingMaskIntoConstraints = false
@@ -190,6 +132,7 @@ private final class FormatSegmentButton: HUDHoverButton {
     @objc private func pressed() { handler(format) }
 
     override func updateAppearance() {
+        setAccessibilityValue(isChosen ? 1 : 0)
         let textColor: NSColor = isChosen ? .white : NSColor.white.withAlphaComponent(0.72)
         attributedTitle = NSAttributedString(
             string: format.label,
@@ -425,7 +368,9 @@ final class HUDIconToggleButton: HUDHoverButton {
             image = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip)?
                 .withSymbolConfiguration(config)
         }
+        setAccessibilityRole(.button)
         setAccessibilityLabel(toolTip)
+        setAccessibilityValue(activeOn ? 1 : 0)
         let fg: NSColor = activeOn ? activeTint : NSColor.white.withAlphaComponent(0.50)
         contentTintColor = fg
         alphaValue = isEnabled ? 1.0 : 0.30
@@ -461,6 +406,9 @@ final class PrimaryPillButton: HUDHoverButton {
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
         toolTip = tooltip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(tooltip)
+        setAccessibilityTitle(title)
         target = self
         action = #selector(pressed)
         attributedTitle = NSAttributedString(
@@ -507,6 +455,8 @@ final class HUDIconOnlyButton: HUDHoverButton {
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
         toolTip = tooltip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(tooltip)
         target = self
         action = #selector(pressed)
         translatesAutoresizingMaskIntoConstraints = false
@@ -547,6 +497,8 @@ final class CloseIconButton: HUDHoverButton {
         layer?.cornerRadius = 8
         layer?.cornerCurve = .continuous
         toolTip = tooltip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(tooltip)
         target = self
         action = #selector(pressed)
         translatesAutoresizingMaskIntoConstraints = false
