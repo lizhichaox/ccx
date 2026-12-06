@@ -2,6 +2,38 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.12.0] - 2026-12-06
+
+### Added
+- **Symmetric Record (`.ready`) ↔ Smart Snip Region Switching (`CCXRecord`, `CCXCapture`, `App`)**: Added instant switching from Screen Recording's Ready phase back to Smart Snip preserving the exact display and selected region via `S`, the Ready HUD's Snip button, or the global Snip hotkey (`RecordingOutcome.switchToSnip`, `SnipCoordinator.startSnip(..., initialSelection:)`, `SnipOverlayView.selectInitialRect`).
+- **Host Unit Test Target & Shared Core Primitives (`AppTests`, `CCXCore`, `CCXAnnotate`, `scripts`)**: Added the `CCXTests` host unit-test target (`AppTerminationAndArbiterTests`, `AppRecordingSaveQueueTests`, `AppLocalizationLayoutTests`, `gatherCoverageData: true`) integrated into `./scripts/verify-all.sh --build`, and extracted shared `PrivateFileSecurity`, `CCXLiquidGlassSurface`, `ConcurrencyUtils` (`TeardownBag`, `UncheckedSendableBox`, `withTimeoutRace`), and `AnnotationInteractionEngine`.
+
+### Improved
+- **Modular Architecture & Swift 6 Concurrency Hygiene (`App`, `CCXCore`, `CCXAnnotate`, `CCXCapture`, `CCXPin`, `CCXRecord`)**: Decomposed monolithic source files across all five packages and the `App` target into focused submodules (keeping every source file under 800 LOC, removing the legacy `SnipActionToolbar.swift` stub, and eliminating all `nonisolated(unsafe)` declarations via lock-backed `TeardownBag` teardown).
+- **On-Device Vision OCR Speed, Accuracy & Progress Feedback (`CCXCore`, `App`, `CCXPin`)**:
+  - Eliminated OCR cold-start stalls by disabling `automaticallyDetectsLanguage` so `VNRecognizeTextRequest` uses Vision Rev 3's unified CJK+Latin model (`["zh-Hans", "zh-Hant", "en-US"]`) directly.
+  - Batched text and QR/2D barcode detection in a single `VNImageRequestHandler` pass on normal snips (skipping eager barcode scanning on ultra-tall scroll captures `>3200px` or aspect ratio `>3:1`, with text-only retry fallback so barcode errors never fail text OCR).
+  - Added context-aware full-width→ASCII punctuation normalization (`normalizeRecognizedPunctuation`) for code, logs, URLs, and non-CJK bracketed spans while preserving CJK prose punctuation, and refined column tab spacing to `2.5×` estimated character width.
+  - Replaced competing auto-dismissing OCR notices with a persistent spinning `ToastHUD.showProgress` indicator replaced upon completion by a concise copied-to-clipboard notice.
+- **Dark Smoked Liquid Glass HUDs & Focus-Ring Hygiene (`App`, `CCXAnnotate`, `CCXCapture`, `CCXRecord`)**: Unified floating HUDs (`RecordingControlPanel`, `ScrollCapturePanels`, `AnnotationActionToolbar`, and `ToastHUD`) on dark smoked Liquid Glass surfaces (`.darkAqua`, dark glass tint, `0.75pt` white rim) with stronger control contrast, suppressed stray AppKit focus rings (`focusRingType = .none`, `refusesFirstResponder = true`, `initialFirstResponder = nil`), and expanded VoiceOver labels and roles across annotation, scroll, and recording controls.
+- **Streaming GIF89a Encoder, Vectorized Audio Mixing & Scroll Capture Fast Paths (`CCXRecord`, `CCXCapture`)**:
+  - Replaced ImageIO GIF assembly with a pure-Swift streaming `GIF89a` + LZW encoder (`StreamingGifWriter`, `StreamingGifWriter+LZW`) over an unlinked `F_NOCACHE` `0600` spool (`GifRecordingEncoder+Spool`), keeping peak finalization RAM bounded and cancellation responsive.
+  - Vectorized `AudioSampleMixer` and `AudioSampleNormalizer` with `Accelerate` (`vDSP`) and moved `AVAssetWriter` audio appending onto a dedicated `audioQueue` (`VideoRecordingWriter+Audio`).
+  - Added pre-copy unchanged-frame fingerprinting and stitcher fast paths in `ScrollFrameBuffer` and `ScrollImageStitcher`, plus freehand `AnnotationCanvasView` VRAM optimizations.
+
+### Fixed
+- **Workflow Safety, Pin Ergonomics & Resource Accounting (`App`, `CCXCore`, `CCXAnnotate`, `CCXCapture`, `CCXPin`, `CCXRecord`)**:
+  - Wired `ActivityArbiter` quit arbitration across active recordings, scroll captures, save panels, and exports; preserved temporary recordings when cancelling Save As dialogs; added discard confirmations (`>= 2s` recorded or `.completed`) and `Return`/`Space` countdown skipping.
+  - Kept click-through pin outlines and badges legible at low opacity, bounded closed-pin PNG memory in the 5-item FIFO reopen buffer, wired active-ROI mosaic and progressive `Esc` into pin annotations, and aligned inline text wrap width and IME/text-pin copy handling.
+  - Fixed lazy `RecentSnips` memory accounting, owner-checked clipboard clearing, pasteboard cache retention cleanup, `ResourceUsage` privacy-mode metrics, and mixed QR/caption OCR prioritization.
+  - Deferred `AppUpdateManager` signing-identity resolution off `@MainActor` `init()` and cached `AppCodeSignatureVerifier.currentAppSigningIdentity()` for process lifetime, eliminating launch-time main-thread `Security` framework IPC faults (`SecCodeCopySigningInformation`).
+
+### Security
+- **Updater Trust Chain, Storage Privacy & Release Script Hardening (`CCXCore`, `App`, `scripts`)**:
+  - Added optional fail-closed offline Ed25519 manifest verification (`AppUpdateManifestVerifier` over `SHA256SUMS.txt.sig`), hardened `AppUpdateArchiveValidator` (strict `ditto` extra-field allowlist blocking `0x7075`/ZIP64, disjoint LFH spans with zero slack, APFS NFC/NFD collision checks, 64 KB streaming DEFLATE bomb verification via `Compression`), enforced strict entitlements allowlisting, trusted timestamps, revocation checks with offline tolerance, and Apple Notarization in `AppCodeSignatureVerifier`, and enforced post-exit ownership (`-O`) and `codesign -R` verification in `AppUpdateInstaller`.
+  - Migrated private storage and recording staging to fd-anchored `PrivateFileSecurity`, made `Clear on Quit` (`clearOnQuit`) strictly in-memory with zero disk writes, added `org.nspasteboard.ConcealedType` alongside `TransientType` for Private Clipboard, and constrained `PermissionManager.resetTCCPermission(_:)` and `AppRelauncher` to minimal sanitized environments with positional arguments only.
+  - Hardened `scripts/package-release.sh`, `scripts/build-and-run.sh`, `scripts/bump-version.sh`, and `scripts/check-secrets.sh` with global cleanup traps, strict SemVer validation, `0600`/`0400` key checks, post-staple `codesign` re-verification, fail-closed `spctl` checks, and optional Ed25519 manifest signing.
+
 ## [0.11.0] - 2026-11-28
 
 ### Added
