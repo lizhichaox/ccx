@@ -34,90 +34,118 @@ public enum RecordingError: LocalizedError, Sendable {
 
 /// Hardware-accelerated MP4 (H.264) and MOV (HEVC) writer with an optional mixed 48 kHz stereo AAC track.
 ///
-/// All mutable `AVAssetWriter` state is strictly serialized on a single private dispatch queue,
-/// while an `OSAllocatedUnfairLock`-guarded bounded pending buffer enforces backpressure so
-/// `IOSurface`-backed `CVPixelBuffer`s never accumulate unboundedly.
+/// Video and audio inputs are processed on dedicated serial queues (`videoQueue` and `audioQueue`)
+/// so 60 fps VideoToolbox appends never contend with audio resampling or mixing, while a lightweight
+/// `OSAllocatedUnfairLock` synchronizes shared `RecordingTimeline` and session-start state.
 public final class VideoRecordingWriter: @unchecked Sendable {
-    private static let logger = Logger(subsystem: "com.lizhichaox.ccx", category: "VideoRecordingWriter")
+    static let logger = Logger(subsystem: "com.lizhichaox.ccx", category: "VideoRecordingWriter")
     private static let maxH264Dimension = 4_096
     private static let maxVideoDimension = 8_192
     private static let maxFPS = 240
     static let maxPendingVideoFrames = 3
     private static let maxPendingAudioBuffers = 32
+    static let micLevelThrottleInterval: TimeInterval = 0.06
 
     private struct PendingVideoFrame: Sendable {
         let pixelBuffer: UncheckedSendableBox<CVPixelBuffer>
         let pts: CMTime
+        let epoch: UInt64
     }
 
-    private struct PendingAudioSample: Sendable {
+    struct PendingAudioSample: Sendable {
         let sampleBuffer: UncheckedSendableBox<CMSampleBuffer>
         let source: RecordingAudioSource
+        let epoch: UInt64
     }
 
-    private enum PendingItem: Sendable {
-        case video(PendingVideoFrame)
-        case audio(PendingAudioSample)
-        case pause(CMTime)
-        case resume(CMTime)
+    enum PendingAudioItem: Sendable {
+        case sample(PendingAudioSample)
+        case reset
     }
 
-    private struct GateState: Sendable {
-        var items: [PendingItem] = []
-        var pendingVideoCount = 0
-        var pendingAudioCount = 0
+    private struct VideoGateState: Sendable {
+        var items: [PendingVideoFrame] = []
         var hasPoppedFirstVideo = false
         var isDrainScheduled = false
         var isPaused = false
         var isAcceptingInput = true
         var isCancelled = false
+        var pauseEpoch: UInt64 = 0
         var droppedVideoFrames = 0
-        var droppedAudioBuffers = 0
         var onError: (@Sendable (Error) -> Void)?
-        var onMicrophoneLevel: (@Sendable (Float) -> Void)?
-        var lastMicLevelTimestamp: CFAbsoluteTime = 0
         var didReportError = false
     }
 
-    private let queue = DispatchQueue(label: "com.lizhichaox.ccx.video-writer", qos: .userInitiated)
-    private let gate: OSAllocatedUnfairLock<GateState>
+    struct AudioGateState: Sendable {
+        var items: [PendingAudioItem] = []
+        var pendingSampleCount = 0
+        var isDrainScheduled = false
+        var isPaused = false
+        var isAcceptingInput = true
+        var isCancelled = false
+        var pauseEpoch: UInt64 = 0
+        var droppedAudioBuffers = 0
+        var onMicrophoneLevel: (@Sendable (Float) -> Void)?
+        var lastMicLevelTimestamp: TimeInterval = -.infinity
+    }
+
+    struct TimelineState: Sendable {
+        var timeline = RecordingTimeline()
+        var sessionStarted = false
+        var pauseEpoch: UInt64 = 0
+    }
+
+    private let videoQueue = DispatchQueue(label: "com.lizhichaox.ccx.video-writer.video", qos: .userInitiated)
+    private let audioQueue = DispatchQueue(label: "com.lizhichaox.ccx.video-writer.audio", qos: .userInitiated)
+    private let videoGate: OSAllocatedUnfairLock<VideoGateState>
+    let audioGate = OSAllocatedUnfairLock<AudioGateState>(initialState: AudioGateState())
+    let timelineLock = OSAllocatedUnfairLock<TimelineState>(initialState: TimelineState())
+
     private let outputURL: URL
-    private let expectsSystemAudio: Bool
-    private let expectsMicrophone: Bool
+    private let tempDirectoryURL: URL
+    let expectsSystemAudio: Bool
+    let expectsMicrophone: Bool
     private var hasAudioTrack: Bool { expectsSystemAudio || expectsMicrophone }
 
-    private let writer: AVAssetWriter
+    let writer: AVAssetWriter
     private let videoInput: AVAssetWriterInput
     private let pixelAdaptor: AVAssetWriterInputPixelBufferAdaptor
-    private let audioInput: AVAssetWriterInput?
+    let audioInput: AVAssetWriterInput?
 
-    private let systemNormalizer = AudioSampleNormalizer()
-    private let micNormalizer = AudioSampleNormalizer()
-    private var singleSourceAudioScratch: [Float] = []
-    private var mixer = DualAudioMixer()
-    private var timeline = RecordingTimeline()
-    private var sessionStarted = false
+    // Exclusively owned by `videoQueue`.
+    private var videoDrainScratch: [PendingVideoFrame] = []
     private var isFinished = false
     private var isFinalizing = false
     private var finishedSummary: (duration: TimeInterval, frameCount: Int)?
     private var finishedError: Error?
     private var pendingFinishContinuations: [CheckedContinuation<(duration: TimeInterval, frameCount: Int), Error>] = []
     private var frameCount = 0
-    private var lastAppendedAudioPTS: CMTime?
+
+    // Exclusively owned by `audioQueue`.
+    var audioDrainScratch: [PendingAudioItem] = []
+    let systemNormalizer = AudioSampleNormalizer()
+    let micNormalizer = AudioSampleNormalizer()
+    var singleSourceAudioScratch: [Float] = []
+    var mixer = DualAudioMixer()
+    var lastAppendedAudioPTS: CMTime?
+    var isAudioStopped = false
 
     public var onError: (@Sendable (Error) -> Void)? {
-        get { gate.withLock { $0.onError } }
-        set { gate.withLock { $0.onError = newValue } }
+        get { videoGate.withLock { $0.onError } }
+        set { videoGate.withLock { $0.onError = newValue } }
     }
 
     public var onMicrophoneLevel: (@Sendable (Float) -> Void)? {
-        get { gate.withLock { $0.onMicrophoneLevel } }
-        set { gate.withLock { $0.onMicrophoneLevel = newValue } }
+        get { audioGate.withLock { $0.onMicrophoneLevel } }
+        set { audioGate.withLock { $0.onMicrophoneLevel = newValue } }
     }
 
     var droppedVideoFrameCountForTesting: Int {
-        gate.withLock { $0.droppedVideoFrames }
+        videoGate.withLock { $0.droppedVideoFrames }
     }
+
+    var tempDirectoryURLForTesting: URL { tempDirectoryURL }
+    var writerTemporaryDirectoryForTesting: URL? { writer.directoryForTemporaryFiles }
 
     public init(
         outputURL: URL,
@@ -142,7 +170,7 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         self.outputURL = outputURL
         self.expectsSystemAudio = capturesSystemAudio
         self.expectsMicrophone = capturesMicrophone
-        self.gate = OSAllocatedUnfairLock(initialState: GateState(onError: onError))
+        self.videoGate = OSAllocatedUnfairLock(initialState: VideoGateState(onError: onError))
 
         let maxDim = Double(codec == .h264 ? Self.maxH264Dimension : Self.maxVideoDimension)
         var scaledW = max(2.0, pixelSize.width.rounded())
@@ -159,25 +187,30 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         let height = max(2, rawH - rawH % 2)
 
         try RecordingFileSecurity.validateOutputURLForWriting(outputURL)
+        let sessionTempDir = try RecordingFileSecurity.createPrivateTempSubdirectory(for: outputURL)
+        var initSucceeded = false
+        defer {
+            if !initSucceeded {
+                RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: sessionTempDir)
+            }
+        }
+        self.tempDirectoryURL = sessionTempDir
+
         do {
             self.writer = try AVAssetWriter(outputURL: outputURL, fileType: fileType)
         } catch {
             throw RecordingError.writerInitializationFailed(error.localizedDescription)
         }
-        if format == .mp4 {
-            writer.shouldOptimizeForNetworkUse = true
-            writer.directoryForTemporaryFiles = outputURL.deletingLastPathComponent()
-        } else {
-            writer.shouldOptimizeForNetworkUse = false
-        }
+        writer.directoryForTemporaryFiles = sessionTempDir
+        writer.shouldOptimizeForNetworkUse = (format == .mp4)
 
         let effectiveFPS = min(max(1, fps ?? format.targetFPS), Self.maxFPS)
         let pixelCount = Double(width) * Double(height)
         let fpsScale = 0.45 + 0.55 * min(1.0, max(0.25, Double(effectiveFPS) / 60.0))
         let baseBitRate = Int(min(100_000_000.0, pixelCount * 9.0 * fpsScale))
         let targetBitRate = max(2_000_000, min(35_000_000, baseBitRate))
-        // Disable B-frame reordering for real-time capture: lowers Intel/Apple Silicon encoder
-        // latency and prevents VFR/pause-gap timestamp reordering failures across hardware encoders.
+        // Disable B-frame reordering for real-time capture: lowers encoder latency and prevents
+        // VFR/pause-gap timestamp reordering failures across hardware encoders.
         var compressionProperties: [String: Any] = [
             AVVideoAverageBitRateKey: format == .mov ? Int(Double(targetBitRate) * 0.78) : targetBitRate,
             AVVideoExpectedSourceFrameRateKey: effectiveFPS,
@@ -209,9 +242,6 @@ public final class VideoRecordingWriter: @unchecked Sendable {
             )
         }
         self.videoInput = vInput
-
-        // `pixelBufferPool` is never used; passing `nil` avoids creating an unused pool and lets
-        // VideoToolbox ingest both zero-copy `420v` (NV12) IOSurfaces and `32BGRA` buffers directly.
         self.pixelAdaptor = AVAssetWriterInputPixelBufferAdaptor(
             assetWriterInput: vInput,
             sourcePixelBufferAttributes: nil
@@ -237,10 +267,15 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         } else {
             self.audioInput = nil
         }
+        initSucceeded = true
+    }
+
+    deinit {
+        RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: tempDirectoryURL)
     }
 
     public func start() throws {
-        try queue.sync {
+        try videoQueue.sync {
             guard !isFinished, writer.status == .unknown else {
                 throw RecordingError.writerStartFailed(
                     CCXL10n.text("Recording session has already started.", zh: "录制会话已开始。")
@@ -250,6 +285,7 @@ public final class VideoRecordingWriter: @unchecked Sendable {
                 let reason = writer.error?.localizedDescription
                     ?? CCXL10n.text("The video encoder could not start.", zh: "视频编码器无法启动。")
                 RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+                RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: tempDirectoryURL)
                 throw RecordingError.writerStartFailed(reason)
             }
             RecordingFileSecurity.restrictFilePermissions(at: outputURL)
@@ -263,115 +299,112 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         else {
             return
         }
-        let frame = PendingVideoFrame(pixelBuffer: UncheckedSendableBox(pixelBuffer), pts: pts)
-        let shouldSchedule: Bool = gate.withLock { state in
+        let boxed = UncheckedSendableBox(pixelBuffer)
+        let shouldSchedule: Bool = videoGate.withLock { state in
             guard state.isAcceptingInput, !state.isPaused, !state.isCancelled else { return false }
-            if state.pendingVideoCount >= Self.maxPendingVideoFrames {
-                // Before the first frame establishes sessionStartPTS, keep slot 0 and evict slot 1.
-                var seenVideos = 0
-                let targetOrdinal = (!state.hasPoppedFirstVideo && state.pendingVideoCount >= 2) ? 1 : 0
-                if let evictIdx = state.items.firstIndex(where: { item in
-                    guard case .video = item else { return false }
-                    defer { seenVideos += 1 }
-                    return seenVideos == targetOrdinal
-                }) {
-                    state.items.remove(at: evictIdx)
-                    state.pendingVideoCount -= 1
-                    state.droppedVideoFrames += 1
-                }
+            if state.items.count >= Self.maxPendingVideoFrames {
+                let evictIdx = (!state.hasPoppedFirstVideo && state.items.count >= 2) ? 1 : 0
+                state.items.remove(at: evictIdx)
+                state.droppedVideoFrames += 1
             }
-            state.items.append(.video(frame))
-            state.pendingVideoCount += 1
+            state.items.append(PendingVideoFrame(pixelBuffer: boxed, pts: pts, epoch: state.pauseEpoch))
             if state.isDrainScheduled { return false }
             state.isDrainScheduled = true
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            videoQueue.async { [weak self] in self?.drainPendingVideo() }
         }
     }
 
     public func appendAudio(sampleBuffer: CMSampleBuffer, source: RecordingAudioSource) {
         guard hasAudioTrack else { return }
-        let sample = PendingAudioSample(sampleBuffer: UncheckedSendableBox(sampleBuffer), source: source)
-        let shouldSchedule: Bool = gate.withLock { state in
+        let boxed = UncheckedSendableBox(sampleBuffer)
+        let shouldSchedule: Bool = audioGate.withLock { state in
             guard state.isAcceptingInput, !state.isPaused, !state.isCancelled else { return false }
-            if state.pendingAudioCount >= Self.maxPendingAudioBuffers {
+            if state.pendingSampleCount >= Self.maxPendingAudioBuffers {
                 if let evictIdx = state.items.firstIndex(where: {
-                    if case .audio = $0 { return true }
+                    if case .sample = $0 { return true }
                     return false
                 }) {
                     state.items.remove(at: evictIdx)
-                    state.pendingAudioCount -= 1
+                    state.pendingSampleCount -= 1
                     state.droppedAudioBuffers += 1
                 }
             }
-            state.items.append(.audio(sample))
-            state.pendingAudioCount += 1
+            state.items.append(.sample(PendingAudioSample(sampleBuffer: boxed, source: source, epoch: state.pauseEpoch)))
+            state.pendingSampleCount += 1
             if state.isDrainScheduled { return false }
             state.isDrainScheduled = true
             return true
         }
         if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+            audioQueue.async { [weak self] in self?.drainPendingAudio() }
         }
     }
 
     public func pause() {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        let result: (shouldSchedule: Bool, micCallback: (@Sendable (Float) -> Void)?) = gate.withLock { state in
+        let isCancelled = videoGate.withLock { $0.isCancelled }
+        guard !isCancelled else { return }
+
+        let nextEpoch: UInt64 = timelineLock.withLock { state in
+            state.pauseEpoch &+= 1
+            state.timeline.pause(at: now)
+            return state.pauseEpoch
+        }
+
+        videoGate.withLock { state in
+            guard !state.isCancelled else { return }
+            state.isPaused = true
+            state.pauseEpoch = nextEpoch
+            state.items.removeAll(keepingCapacity: true)
+        }
+
+        let audioResult: (shouldSchedule: Bool, micCallback: (@Sendable (Float) -> Void)?) = audioGate.withLock { state in
             guard !state.isCancelled else { return (false, nil) }
             state.isPaused = true
-            state.items.removeAll { item in
-                switch item {
-                case .video, .audio: true
-                case .pause, .resume: false
-                }
-            }
-            state.pendingVideoCount = 0
-            state.pendingAudioCount = 0
-            state.items.append(.pause(now))
+            state.pauseEpoch = nextEpoch
+            state.items.removeAll(keepingCapacity: true)
+            state.pendingSampleCount = 0
             let callback = state.onMicrophoneLevel
+            guard hasAudioTrack else { return (false, callback) }
+            state.items.append(.reset)
             if state.isDrainScheduled { return (false, callback) }
             state.isDrainScheduled = true
             return (true, callback)
         }
-        result.micCallback?(0)
-        if result.shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+        audioResult.micCallback?(0)
+        if audioResult.shouldSchedule {
+            audioQueue.async { [weak self] in self?.drainPendingAudio() }
         }
     }
 
     public func resume() {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        let shouldSchedule: Bool = gate.withLock { state in
-            guard !state.isCancelled else { return false }
-            state.isPaused = false
-            state.items.append(.resume(now))
-            if state.isDrainScheduled { return false }
-            state.isDrainScheduled = true
-            return true
+        let isCancelled = videoGate.withLock { $0.isCancelled }
+        guard !isCancelled else { return }
+
+        timelineLock.withLock { state in
+            state.timeline.resume(at: now)
         }
-        if shouldSchedule {
-            queue.async { [weak self] in
-                self?.drainPending()
-            }
+        videoGate.withLock { state in
+            guard !state.isCancelled else { return }
+            state.isPaused = false
+        }
+        audioGate.withLock { state in
+            guard !state.isCancelled else { return }
+            state.isPaused = false
         }
     }
 
     public func finish() async throws -> (duration: TimeInterval, frameCount: Int) {
         let finishWallTime = CMClockGetTime(CMClockGetHostTimeClock())
-        gate.withLock { state in
-            state.isAcceptingInput = false
-        }
+        videoGate.withLock { $0.isAcceptingInput = false }
+        audioGate.withLock { $0.isAcceptingInput = false }
+
         return try await withCheckedThrowingContinuation { continuation in
-            queue.async { [weak self] in
+            videoQueue.async { [weak self] in
                 guard let self else {
                     continuation.resume(throwing: RecordingError.noFramesCaptured)
                     return
@@ -392,26 +425,19 @@ public final class VideoRecordingWriter: @unchecked Sendable {
                     continuation.resume(throwing: RecordingError.noFramesCaptured)
                     return
                 }
-                if self.gate.withLock({ $0.isCancelled }) {
+                if self.videoGate.withLock({ $0.isCancelled }) {
                     self.isFinished = true
                     self.pendingFinishContinuations.append(continuation)
-                    if self.writer.status == .writing || self.writer.status == .unknown {
-                        self.writer.cancelWriting()
-                    }
-                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
+                    self.abortWriterAndRemoveArtifacts()
                     self.completeFinish(with: .failure(CancellationError()))
                     return
                 }
 
-                // Drain any frames accepted prior to finish() before closing inputs.
-                self.drainPending()
-                if self.gate.withLock({ $0.isCancelled }) {
+                self.drainPendingVideo()
+                if self.videoGate.withLock({ $0.isCancelled }) {
                     self.isFinished = true
                     self.pendingFinishContinuations.append(continuation)
-                    if self.writer.status == .writing || self.writer.status == .unknown {
-                        self.writer.cancelWriting()
-                    }
-                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
+                    self.abortWriterAndRemoveArtifacts()
                     self.completeFinish(with: .failure(CancellationError()))
                     return
                 }
@@ -420,114 +446,136 @@ public final class VideoRecordingWriter: @unchecked Sendable {
                 self.isFinalizing = true
                 self.pendingFinishContinuations.append(continuation)
 
-                if self.sessionStarted && self.expectsSystemAudio && self.expectsMicrophone {
-                    if let tail = self.mixer.flushSlice() {
-                        self.appendMixedPCM(tail.samples, pts: tail.pts)
-                    }
-                }
-                self.timeline.finish(at: finishWallTime)
-
-                guard self.sessionStarted, self.frameCount > 0, self.writer.status != .failed else {
-                    let failure: Error = self.writer.error ?? RecordingError.noFramesCaptured
-                    if self.writer.status == .writing || self.writer.status == .unknown {
-                        self.writer.cancelWriting()
-                    }
-                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                    self.completeFinish(with: .failure(failure))
-                    return
-                }
-
-                let capturedDuration = self.timeline.recordedDurationSeconds
-                let capturedFrames = self.frameCount
-                self.videoInput.markAsFinished()
-                self.audioInput?.markAsFinished()
-
-                let writerRef = UncheckedSendableBox(self.writer)
-                // Capture `self` strongly in this one-shot completion so pending continuations can never leak.
-                self.writer.finishWriting {
-                    let status = writerRef.value.status
-                    let writerError = writerRef.value.error
-                    self.queue.async {
-                        if self.finishedSummary != nil || self.finishedError != nil {
-                            if self.gate.withLock({ $0.isCancelled }) {
-                                RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                            }
-                            return
-                        }
-                        if self.gate.withLock({ $0.isCancelled }) {
-                            RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                            self.completeFinish(with: .failure(CancellationError()))
-                            return
-                        }
-                        if status == .completed {
-                            RecordingFileSecurity.restrictFilePermissions(at: self.outputURL)
-                            self.completeFinish(with: .success((capturedDuration, capturedFrames)))
-                        } else {
-                            RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
-                            let error = writerError
-                                ?? RecordingError.writerStartFailed(
-                                    CCXL10n.text("Failed to finalize video recording.", zh: "无法完成视频封装。")
-                                )
-                            self.completeFinish(with: .failure(error))
+                if self.hasAudioTrack {
+                    self.audioQueue.async {
+                        self.finishAudioOnAudioQueue()
+                        self.videoQueue.async {
+                            self.finalizeWriterOnVideoQueue(finishWallTime: finishWallTime)
                         }
                     }
+                } else {
+                    self.finalizeWriterOnVideoQueue(finishWallTime: finishWallTime)
                 }
             }
         }
     }
 
     public func cancel() {
-        gate.withLock { state in
-            state.isAcceptingInput = false
-            state.isCancelled = true
-            state.items.removeAll()
-            state.pendingVideoCount = 0
-            state.pendingAudioCount = 0
-        }
-        queue.async { [weak self] in
-            self?.performCancelOnQueue()
-        }
-    }
-
-    /// Synchronously cancels writing and removes the partial file before reusing `outputURL`.
-    func cancelAndWait() {
-        gate.withLock { state in
-            state.isAcceptingInput = false
-            state.isCancelled = true
-            state.items.removeAll()
-            state.pendingVideoCount = 0
-            state.pendingAudioCount = 0
-        }
-        queue.sync {
-            performCancelOnQueue()
-        }
-    }
-
-    private func performCancelOnQueue() {
-        if isFinalizing {
-            mixer.reset()
-            systemNormalizer.reset()
-            micNormalizer.reset()
-            if writer.status == .writing || writer.status == .unknown {
-                writer.cancelWriting()
+        markCancelledOnGates()
+        if hasAudioTrack {
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.stopAudioOnAudioQueue()
+                self.videoQueue.async { [weak self] in
+                    self?.performCancelOnVideoQueue()
+                }
             }
-            RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+        } else {
+            videoQueue.async { [weak self] in
+                self?.performCancelOnVideoQueue()
+            }
+        }
+    }
+
+    /// Synchronously cancels writing and removes the partial file and temp subdir before reusing `outputURL`.
+    func cancelAndWait() {
+        markCancelledOnGates()
+        if hasAudioTrack {
+            audioQueue.sync { stopAudioOnAudioQueue() }
+        }
+        videoQueue.sync { performCancelOnVideoQueue() }
+    }
+
+    private func markCancelledOnGates() {
+        videoGate.withLock { state in
+            state.isAcceptingInput = false
+            state.isCancelled = true
+            state.items.removeAll()
+        }
+        audioGate.withLock { state in
+            state.isAcceptingInput = false
+            state.isCancelled = true
+            state.items.removeAll()
+            state.pendingSampleCount = 0
+        }
+    }
+
+    // MARK: - Video Queue Finalization & Teardown
+
+    private func finalizeWriterOnVideoQueue(finishWallTime: CMTime) {
+        guard finishedSummary == nil, finishedError == nil else { return }
+        if videoGate.withLock({ $0.isCancelled }) {
+            abortWriterAndRemoveArtifacts()
+            completeFinish(with: .failure(CancellationError()))
+            return
+        }
+
+        let (sessionStarted, capturedDuration): (Bool, TimeInterval) = timelineLock.withLock { state in
+            state.timeline.finish(at: finishWallTime)
+            return (state.sessionStarted, state.timeline.recordedDurationSeconds)
+        }
+
+        guard sessionStarted, frameCount > 0, writer.status != .failed else {
+            let failure: Error = writer.error ?? RecordingError.noFramesCaptured
+            abortWriterAndRemoveArtifacts()
+            completeFinish(with: .failure(failure))
+            return
+        }
+
+        let capturedFrames = frameCount
+        videoInput.markAsFinished()
+
+        let writerRef = UncheckedSendableBox(writer)
+        writer.finishWriting {
+            let status = writerRef.value.status
+            let writerError = writerRef.value.error
+            self.videoQueue.async {
+                RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: self.tempDirectoryURL)
+                if self.finishedSummary != nil || self.finishedError != nil {
+                    if self.videoGate.withLock({ $0.isCancelled }) {
+                        RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
+                    }
+                    return
+                }
+                if self.videoGate.withLock({ $0.isCancelled }) {
+                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
+                    self.completeFinish(with: .failure(CancellationError()))
+                    return
+                }
+                if status == .completed {
+                    RecordingFileSecurity.restrictFilePermissions(at: self.outputURL)
+                    self.completeFinish(with: .success((capturedDuration, capturedFrames)))
+                } else {
+                    RecordingFileSecurity.removeRegularFileIfPresent(at: self.outputURL)
+                    let error = writerError
+                        ?? RecordingError.writerStartFailed(
+                            CCXL10n.text("Failed to finalize video recording.", zh: "无法完成视频封装。")
+                        )
+                    self.completeFinish(with: .failure(error))
+                }
+            }
+        }
+    }
+
+    private func performCancelOnVideoQueue() {
+        if isFinalizing {
+            abortWriterAndRemoveArtifacts()
             completeFinish(with: .failure(CancellationError()))
             return
         }
         guard !isFinished else { return }
         isFinished = true
         finishedError = CancellationError()
-        mixer.reset()
-        systemNormalizer.reset()
-        micNormalizer.reset()
+        abortWriterAndRemoveArtifacts()
+    }
+
+    private func abortWriterAndRemoveArtifacts() {
         if writer.status == .writing || writer.status == .unknown {
             writer.cancelWriting()
         }
         RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+        RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: tempDirectoryURL)
     }
-
-    // MARK: - Serial Queue Helpers
 
     private func completeFinish(with result: Result<(duration: TimeInterval, frameCount: Int), Error>) {
         isFinalizing = false
@@ -544,73 +592,40 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         }
     }
 
-    private func drainPending() {
+    // MARK: - Video Queue Processing
+
+    private func drainPendingVideo() {
         while true {
-            let items: [PendingItem] = gate.withLock { state in
+            videoDrainScratch.removeAll(keepingCapacity: true)
+            videoGate.withLock { state in
                 if state.isCancelled {
                     state.items.removeAll()
-                    state.pendingVideoCount = 0
-                    state.pendingAudioCount = 0
                     state.isDrainScheduled = false
-                    return []
+                    return
                 }
-                let batch = state.items
-                state.items.removeAll(keepingCapacity: true)
-                if state.pendingVideoCount > 0 {
+                swap(&videoDrainScratch, &state.items)
+                if !videoDrainScratch.isEmpty {
                     state.hasPoppedFirstVideo = true
-                }
-                state.pendingVideoCount = 0
-                state.pendingAudioCount = 0
-                if batch.isEmpty {
+                } else {
                     state.isDrainScheduled = false
                 }
-                return batch
             }
-            if items.isEmpty || isFinished {
+            if videoDrainScratch.isEmpty || isFinished {
+                videoDrainScratch.removeAll(keepingCapacity: false)
                 break
             }
-            for item in items {
-                if isFinished || gate.withLock({ $0.isCancelled }) {
+            for frame in videoDrainScratch {
+                if isFinished || videoGate.withLock({ $0.isCancelled }) {
                     break
                 }
-                switch item {
-                case .pause(let now):
-                    timeline.pause(at: now)
-                    mixer.reset()
-                    systemNormalizer.reset()
-                    micNormalizer.reset()
-                case .resume(let now):
-                    timeline.resume(at: now)
-                case .video(let frame):
-                    processVideo(pixelBuffer: frame.pixelBuffer.value, pts: frame.pts)
-                case .audio(let sample):
-                    processAudio(sampleBuffer: sample.sampleBuffer.value, source: sample.source)
-                }
+                processVideo(frame)
             }
+            // Drop CVPixelBuffer references immediately while preserving backing capacity.
+            videoDrainScratch.removeAll(keepingCapacity: true)
         }
     }
 
-    private func reportWriterFailureIfNeeded() {
-        guard writer.status == .failed else { return }
-        let error = writer.error ?? RecordingError.writerStartFailed(
-            CCXL10n.text("Video writer failed unexpectedly.", zh: "视频写入意外失败。")
-        )
-        let callback: (@Sendable (Error) -> Void)? = gate.withLock { state in
-            guard !state.didReportError else { return nil }
-            state.didReportError = true
-            state.isAcceptingInput = false
-            state.items.removeAll()
-            state.pendingVideoCount = 0
-            state.pendingAudioCount = 0
-            return state.onError
-        }
-        if let callback {
-            Self.logger.error("AVAssetWriter failed mid-recording: \(error.localizedDescription)")
-            callback(error)
-        }
-    }
-
-    private func processVideo(pixelBuffer: CVPixelBuffer, pts: CMTime) {
+    private func processVideo(_ frame: PendingVideoFrame) {
         guard !isFinished else { return }
         if writer.status == .failed {
             reportWriterFailureIfNeeded()
@@ -618,97 +633,54 @@ public final class VideoRecordingWriter: @unchecked Sendable {
         }
         guard writer.status == .writing else { return }
         guard videoInput.isReadyForMoreMediaData else {
-            gate.withLock { $0.droppedVideoFrames += 1 }
+            videoGate.withLock { $0.droppedVideoFrames += 1 }
             return
         }
 
         let now = CMClockGetTime(CMClockGetHostTimeClock())
-        guard let adjustedPTS = timeline.acceptVideoPTS(pts, wallTime: now) else { return }
-
-        if !sessionStarted {
-            writer.startSession(atSourceTime: adjustedPTS)
-            sessionStarted = true
+        let decision: (adjustedPTS: CMTime, needsStartSession: Bool)? = timelineLock.withLock { state in
+            guard frame.epoch == state.pauseEpoch else { return nil }
+            guard let adjusted = state.timeline.acceptVideoPTS(frame.pts, wallTime: now) else { return nil }
+            return (adjusted, !state.sessionStarted)
         }
-        if pixelAdaptor.append(pixelBuffer, withPresentationTime: adjustedPTS) {
+        guard let decision else { return }
+
+        if decision.needsStartSession {
+            writer.startSession(atSourceTime: decision.adjustedPTS)
+            timelineLock.withLock { $0.sessionStarted = true }
+        }
+        if pixelAdaptor.append(frame.pixelBuffer.value, withPresentationTime: decision.adjustedPTS) {
             frameCount += 1
         } else {
             reportWriterFailureIfNeeded()
             if writer.status != .failed {
-                Self.logger.warning("Failed to append video frame at pts=\(adjustedPTS.seconds) (status=\(self.writer.status.rawValue))")
+                Self.logger.warning(
+                    "Failed to append video frame at pts=\(decision.adjustedPTS.seconds) (status=\(self.writer.status.rawValue))"
+                )
             }
         }
     }
 
-    private func processAudio(sampleBuffer: CMSampleBuffer, source: RecordingAudioSource) {
-        guard !isFinished, let audioInput else { return }
-        if writer.status == .failed {
-            reportWriterFailureIfNeeded()
-            return
+    func reportWriterFailureIfNeeded() {
+        guard writer.status == .failed else { return }
+        let error = writer.error ?? RecordingError.writerStartFailed(
+            CCXL10n.text("Video writer failed unexpectedly.", zh: "视频写入意外失败。")
+        )
+        let callback: (@Sendable (Error) -> Void)? = videoGate.withLock { state in
+            guard !state.didReportError else { return nil }
+            state.didReportError = true
+            state.isAcceptingInput = false
+            state.items.removeAll()
+            return state.onError
         }
-        guard writer.status == .writing else { return }
-
-        let isDualSource = expectsSystemAudio && expectsMicrophone
-        if !isDualSource {
-            guard sessionStarted, audioInput.isReadyForMoreMediaData else { return }
-        }
-
-        let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard let adjustedPTS = timeline.acceptAudioPTS(rawPTS, source: source) else { return }
-
-        let activeNormalizer = (source == .system) ? systemNormalizer : micNormalizer
-        let samples = activeNormalizer.normalizeSlice(sampleBuffer)
-
-        if source == .microphone {
-            let level = samples.isEmpty ? 0 : micNormalizer.lastNormalizedRMSLevel
-            let now = CFAbsoluteTimeGetCurrent()
-            let micCallback: (@Sendable (Float) -> Void)? = gate.withLock { state in
-                guard let callback = state.onMicrophoneLevel,
-                      now - state.lastMicLevelTimestamp >= 0.06
-                else {
-                    return nil
-                }
-                state.lastMicLevelTimestamp = now
-                return callback
+        if let callback {
+            audioGate.withLock { state in
+                state.isAcceptingInput = false
+                state.items.removeAll()
+                state.pendingSampleCount = 0
             }
-            micCallback?(level)
-        }
-
-        guard !samples.isEmpty else { return }
-
-        if isDualSource {
-            let emitted: (samples: ArraySlice<Float>, pts: CMTime)? = switch source {
-            case .system:
-                mixer.pushSystemSlice(samples, pts: adjustedPTS)
-            case .microphone:
-                mixer.pushMicrophoneSlice(samples, pts: adjustedPTS)
-            }
-            if let chunk = emitted {
-                appendMixedPCM(chunk.samples, pts: chunk.pts)
-            }
-        } else {
-            let sanitized = DualAudioMixer.sanitize(samples, into: &singleSourceAudioScratch)
-            if !sanitized.isEmpty {
-                appendMixedPCM(sanitized, pts: adjustedPTS)
-            }
-        }
-    }
-
-    private func appendMixedPCM(_ samples: ArraySlice<Float>, pts: CMTime) {
-        guard sessionStarted, let audioInput, audioInput.isReadyForMoreMediaData else { return }
-        if let prev = lastAppendedAudioPTS, pts <= prev {
-            return
-        }
-        guard let pcmBuffer = DualAudioMixer.makePCMSampleBuffer(
-            interleavedStereoFloat32: samples,
-            pts: pts
-        ) else {
-            Self.logger.warning("Failed to build PCM sample buffer at pts=\(pts.seconds)")
-            return
-        }
-        if audioInput.append(pcmBuffer) {
-            lastAppendedAudioPTS = pts
-        } else {
-            reportWriterFailureIfNeeded()
+            Self.logger.error("AVAssetWriter failed mid-recording: \(error.localizedDescription)")
+            callback(error)
         }
     }
 }
