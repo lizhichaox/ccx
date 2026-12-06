@@ -36,19 +36,22 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
     public let maxHistoryCount: Int
     public let activePinCount: Int
     public let diskCacheBytes: UInt64
+    public let retentionPolicy: SnipHistoryRetention?
 
     public init(
         physicalMemoryBytes: UInt64? = nil,
         historyCount: Int = 0,
         maxHistoryCount: Int = 20,
         activePinCount: Int = 0,
-        diskCacheBytes: UInt64 = 0
+        diskCacheBytes: UInt64 = 0,
+        retentionPolicy: SnipHistoryRetention? = nil
     ) {
         self.physicalMemoryBytes = physicalMemoryBytes
         self.historyCount = max(0, historyCount)
         self.maxHistoryCount = max(0, maxHistoryCount)
         self.activePinCount = max(0, activePinCount)
         self.diskCacheBytes = diskCacheBytes
+        self.retentionPolicy = retentionPolicy
     }
 
     /// Compact memory footprint matching macOS Activity Monitor's binary units (e.g. `42 MB`).
@@ -83,15 +86,60 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
             zh: "历史 \(historyCount)/\(maxHistoryCount) · 贴图 \(activePinCount)"
         )
         let cacheBadge = CCXL10n.text("\(formattedDiskCache) cache", zh: "缓存 \(formattedDiskCache)")
-        let storageDetail = automaticallyChecksForUpdates
-            ? CCXL10n.text(
-                "Private local cache; update checks run once daily.",
-                zh: "私有本地缓存可随时清空；更新检查每日仅一次。"
+        let memoryDetail: String = switch retentionPolicy {
+        case .clearOnQuit:
+            CCXL10n.text(
+                "RAM-only history (Clear on Quit); 5 closed pins.",
+                zh: "退出清理仅存内存不落盘；保留 5 枚关闭贴图。"
             )
-            : CCXL10n.text(
-                "Private local cache; zero background network traffic.",
-                zh: "私有本地缓存可随时清空；当前无后台网络请求。"
+        case .disabled:
+            CCXL10n.text(
+                "History off; up to 5 closed pins kept to reopen.",
+                zh: "已停用截屏历史；保留最近 5 枚关闭贴图可恢复。"
             )
+        case .clearAfter24Hours:
+            CCXL10n.text(
+                "Disk-backed lazy snips (24h auto-prune); 5 pins.",
+                zh: "历史落盘按需加载（24h 自动清理）；5 枚贴图。"
+            )
+        case .keep20, nil:
+            CCXL10n.text(
+                "Disk-backed lazy snips; RAM-only on Quit; 5 pins.",
+                zh: "历史落盘按需加载，退出清理仅存内存；5 枚关闭贴图。"
+            )
+        }
+        let storageDetail: String = switch retentionPolicy {
+        case .clearOnQuit:
+            automaticallyChecksForUpdates
+                ? CCXL10n.text(
+                    "Clear on Quit skips disk cache; daily update check.",
+                    zh: "退出清理不写入磁盘缓存；更新检查每日仅一次。"
+                )
+                : CCXL10n.text(
+                    "Clear on Quit skips disk cache; zero network traffic.",
+                    zh: "退出清理不写入磁盘缓存；当前无后台网络请求。"
+                )
+        case .disabled:
+            automaticallyChecksForUpdates
+                ? CCXL10n.text(
+                    "History disk cache off; update checks run once daily.",
+                    zh: "已停用历史磁盘缓存；更新检查每日仅一次。"
+                )
+                : CCXL10n.text(
+                    "History disk cache off; zero background traffic.",
+                    zh: "已停用历史磁盘缓存；当前无后台网络请求。"
+                )
+        case .keep20, .clearAfter24Hours, nil:
+            automaticallyChecksForUpdates
+                ? CCXL10n.text(
+                    "Private disk cache (0 on Quit); daily update check.",
+                    zh: "私有本地缓存（退出清理不落盘）；每日检查更新。"
+                )
+                : CCXL10n.text(
+                    "Private disk cache (0 on Quit); zero network traffic.",
+                    zh: "私有本地缓存（退出清理不落盘）；无后台网络请求。"
+                )
+        }
 
         return [
             ResourceUsageGuideItem(
@@ -109,10 +157,7 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
                 symbol: "memorychip",
                 title: CCXL10n.text("Memory & Pins", zh: "内存与贴图"),
                 badge: memoryBadge,
-                detail: CCXL10n.text(
-                    "20 lazy snips; up to 5 closed pins kept to reopen.",
-                    zh: "20 张历史按需加载；保留最近 5 枚关闭贴图可恢复。"
-                )
+                detail: memoryDetail
             ),
             ResourceUsageGuideItem(
                 kind: .capture,
@@ -120,8 +165,8 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
                 title: CCXL10n.text("Capture & Record", zh: "截屏与录屏"),
                 badge: CCXL10n.text("Hardware GPU", zh: "硬件加速"),
                 detail: CCXL10n.text(
-                    "Metal & VideoToolbox encode; buffers free on finish.",
-                    zh: "Metal 与 VideoToolbox 硬件编码，结束后即释放缓存。"
+                    "GPU encode; buffers & recording staging auto-clean.",
+                    zh: "硬件编码，结束后自动释放内存并清理录屏暂存文件。"
                 )
             ),
             ResourceUsageGuideItem(

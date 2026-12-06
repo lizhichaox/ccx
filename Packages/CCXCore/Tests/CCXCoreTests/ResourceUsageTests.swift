@@ -110,28 +110,40 @@ final class ResourceUsageTests: XCTestCase {
                 historyCount: 20,
                 maxHistoryCount: 20,
                 activePinCount: 64,
-                diskCacheBytes: 999_000_000 // 999 MB
+                diskCacheBytes: 999_000_000, // 999 MB
+                retentionPolicy: nil
             ),
             ResourceUsageSnapshot(
                 physicalMemoryBytes: 512 * 1024 * 1024, // 512 MB
                 historyCount: 1,
                 maxHistoryCount: 20,
                 activePinCount: 1,
-                diskCacheBytes: 500 // < 1 KB
+                diskCacheBytes: 500, // < 1 KB
+                retentionPolicy: .keep20
             ),
             ResourceUsageSnapshot(
                 physicalMemoryBytes: 256 * 1024 * 1024, // 256 MB
                 historyCount: 12,
                 maxHistoryCount: 20,
                 activePinCount: 4,
-                diskCacheBytes: 1_500_000_000 // 1.5 GB
+                diskCacheBytes: 1_500_000_000, // 1.5 GB
+                retentionPolicy: .clearAfter24Hours
+            ),
+            ResourceUsageSnapshot(
+                physicalMemoryBytes: 128 * 1024 * 1024, // 128 MB
+                historyCount: 8,
+                maxHistoryCount: 20,
+                activePinCount: 2,
+                diskCacheBytes: 0,
+                retentionPolicy: .clearOnQuit
             ),
             ResourceUsageSnapshot(
                 physicalMemoryBytes: nil,
                 historyCount: 0,
                 maxHistoryCount: 20,
                 activePinCount: 0,
-                diskCacheBytes: 0
+                diskCacheBytes: 0,
+                retentionPolicy: .disabled
             ),
         ]
 
@@ -203,6 +215,41 @@ final class ResourceUsageTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    func testResourceUsageExplanationsReflectClearOnQuitLazyHistoryAndRecordingStagingInBothLanguages() {
+        let defaultSnapshot = ResourceUsageSnapshot(historyCount: 4, maxHistoryCount: 20, activePinCount: 2, diskCacheBytes: 12_000)
+        let clearOnQuitSnapshot = ResourceUsageSnapshot(
+            historyCount: 4,
+            maxHistoryCount: 20,
+            activePinCount: 2,
+            diskCacheBytes: 0,
+            retentionPolicy: .clearOnQuit
+        )
+
+        CCXL10n.withLanguageForTesting(.en) {
+            let defaultItems = Dictionary(uniqueKeysWithValues: defaultSnapshot.guideItems(automaticallyChecksForUpdates: true).map { ($0.kind, $0) })
+            XCTAssertTrue(defaultItems[.memory]?.detail.contains("Disk-backed lazy") == true)
+            XCTAssertTrue(defaultItems[.memory]?.detail.contains("RAM-only on Quit") == true)
+            XCTAssertTrue(defaultItems[.capture]?.detail.contains("staging") == true)
+            XCTAssertTrue(defaultItems[.storage]?.detail.contains("0 on Quit") == true)
+
+            let quitItems = Dictionary(uniqueKeysWithValues: clearOnQuitSnapshot.guideItems(automaticallyChecksForUpdates: false).map { ($0.kind, $0) })
+            XCTAssertTrue(quitItems[.memory]?.detail.contains("RAM-only") == true)
+            XCTAssertTrue(quitItems[.storage]?.detail.contains("skips disk cache") == true)
+        }
+
+        CCXL10n.withLanguageForTesting(.zhHans) {
+            let defaultItems = Dictionary(uniqueKeysWithValues: defaultSnapshot.guideItems(automaticallyChecksForUpdates: true).map { ($0.kind, $0) })
+            XCTAssertTrue(defaultItems[.memory]?.detail.contains("按需加载") == true)
+            XCTAssertTrue(defaultItems[.memory]?.detail.contains("退出清理仅存内存") == true)
+            XCTAssertTrue(defaultItems[.capture]?.detail.contains("暂存") == true)
+            XCTAssertTrue(defaultItems[.storage]?.detail.contains("退出清理不落盘") == true)
+
+            let quitItems = Dictionary(uniqueKeysWithValues: clearOnQuitSnapshot.guideItems(automaticallyChecksForUpdates: false).map { ($0.kind, $0) })
+            XCTAssertTrue(quitItems[.memory]?.detail.contains("仅存内存不落盘") == true)
+            XCTAssertTrue(quitItems[.storage]?.detail.contains("不写入磁盘缓存") == true)
         }
     }
 }
