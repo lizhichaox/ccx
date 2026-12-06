@@ -412,6 +412,21 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         refresh()
     }
 
+    /// Pre-selects a local rect when entering Smart Snip from another workflow (e.g. Recording ready).
+    func selectInitialRect(_ localRect: CGRect) {
+        let clamped = localRect.standardized.intersection(bounds)
+        guard !clamped.isNull, clamped.width >= 2, clamped.height >= 2 else { return }
+        bumpAXEpoch(cancelPending: hasInFlightAXQuery)
+        onBeginInteraction?()
+        machine.select(clamped)
+        toolbarAnchorPoint = nil
+        customToolbarTopLeft = nil
+        lastRefinedLocalRect = nil
+        lastRefinedIsOverlayElement = false
+        lastAXQueryPoint = nil
+        refresh()
+    }
+
     /// Updates live adaptive corner preview radii for the current `.selected` rect,
     /// dropping stale async responses whose `expectedRect` no longer matches.
     func setAdaptiveCornerRadii(_ radii: AdaptiveCornerRadii, forLocalRect expectedRect: CGRect) {

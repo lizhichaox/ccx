@@ -281,6 +281,7 @@ public final class RecordingCoordinator {
             self.refreshChrome()
         }
         control.onStart = { [weak self] in self?.beginRecording() }
+        control.onSwitchToSnip = { [weak self] in self?.switchToSnip() }
         control.onTogglePause = { [weak self] in self?.togglePause() }
         control.onStop = { [weak self] in self?.stopActiveRecording() }
         control.onCancel = { [weak self] in self?.requestUserDiscard() }
@@ -307,6 +308,16 @@ public final class RecordingCoordinator {
     public func cancelIfInReadyPhase() -> Bool {
         guard isSessionActive, case .ready = phase else { return false }
         cancelActiveSession()
+        return true
+    }
+
+    /// Switches from `.ready` phase back to Smart Snip while preserving the current selected region.
+    @discardableResult
+    public func switchToSnip() -> Bool {
+        guard isSessionActive, case .ready = phase, !isStartingRecording, let currentRegion = region else {
+            return false
+        }
+        tearDown(outcome: .switchToSnip(currentRegion), deleteStagedFile: true)
         return true
     }
 

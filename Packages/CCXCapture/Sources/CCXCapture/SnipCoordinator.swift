@@ -32,6 +32,7 @@ public final class SnipCoordinator {
     /// active is ignored.
     public func startSnip(
         mode: SnipSelectionMode = .snip,
+        initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil,
         completion: @escaping @MainActor (SnipOutcome) -> Void
     ) {
         guard !isSessionActive else { return }
@@ -65,7 +66,8 @@ public final class SnipCoordinator {
                     snapshots: session.snapshots,
                     detector: detector,
                     shareableWindows: session.shareableWindows,
-                    selectionMode: mode
+                    selectionMode: mode,
+                    initialSelection: initialSelection
                 )
             } catch {
                 guard let self, !Task.isCancelled else { return }
@@ -112,7 +114,8 @@ public final class SnipCoordinator {
         snapshots: [DisplaySnapshot],
         detector: SmartElementDetector,
         shareableWindows: [CGWindowID: UncheckedSendableBox<SCWindow>],
-        selectionMode: SnipSelectionMode
+        selectionMode: SnipSelectionMode,
+        initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil
     ) {
         captureTask = nil
         let controller = SnipOverlayController(
@@ -122,6 +125,7 @@ public final class SnipCoordinator {
             selectionMode: selectionMode,
             initialStyle: lastAnnotationStyle,
             previousSelections: lastSelectionByDisplay,
+            initialSelection: initialSelection,
             onStyleUpdated: { [weak self] style in
                 self?.lastAnnotationStyle = style
             },

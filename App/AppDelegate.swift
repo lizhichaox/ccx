@@ -465,7 +465,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func perform(_ action: CCXHotKeyAction) {
         switch action {
         case .snip:
-            startSnip()
+            if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
+                recordingCoordinator.switchToSnip()
+            } else {
+                startSnip()
+            }
         case .quickOCR:
             startQuickOCR()
         case .pinClipboard:
@@ -586,10 +590,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func startSnip() {
+    func startSnip(initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil) {
         guard prepareForCaptureSession() else { return }
         let snipToken = activityArbiter.begin(.snipSession)
-        snipCoordinator.startSnip(mode: .snip) { [weak self] outcome in
+        snipCoordinator.startSnip(mode: .snip, initialSelection: initialSelection) { [weak self] outcome in
             defer { snipToken.end() }
             self?.handle(outcome)
         }
@@ -633,8 +637,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             record(result)
             fileSaveCoordinator.quickSavePNG(result.image)
         case .ocr(let result):
-            record(result)
             recognizeAndCopyText(from: result.image)
+            record(result)
         case .record(let req):
             let region = RecordingRegion(
                 displayID: req.displayID,
@@ -670,6 +674,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clipboardStore.recordSnip(image: result.image, scale: result.scale, screenRect: result.screenRect)
     }
 
+    nonisolated static func ocrCopiedToastMessage(for result: TextRecognitionResult) -> String {
+        switch result.kind {
+        case .qrCode:
+            CCXL10n.text("QR Copied", zh: "已拷贝二维码")
+        case .text:
+            CCXL10n.text("Copied to Clipboard", zh: "已拷贝到剪贴板")
+        }
+    }
+
     func recognizeAndCopyText(from image: CGImage) {
         ocrTask?.cancel()
         let taskID = UUID()
@@ -677,9 +690,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ocrToken = activityArbiter.begin(.ocrTask)
         ocrTask = Task { @MainActor [weak self] in
             let progressTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(180))
-                guard !Task.isCancelled else { return }
-                self?.toast.show(CCXL10n.text("Recognizing Text…", zh: "正在识别文字…"), symbolName: "text.viewfinder")
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled, let self, self.ocrTaskID == taskID else { return }
+                self.toast.showProgress(CCXL10n.text("Recognizing Text…", zh: "正在识别文字…"))
             }
             defer {
                 progressTask.cancel()
@@ -692,25 +705,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             do {
                 let result = try await TextRecognizer.recognize(in: image)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ocrTaskID == taskID else { return }
                 progressTask.cancel()
                 if result.text.isEmpty {
                     self.toast.show(CCXL10n.text("No Text Found", zh: "未识别到文字"), symbolName: "exclamationmark.circle")
                 } else {
                     self.clipboardStore.copyText(result.text)
                     self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
-                    switch result.kind {
-                    case .qrCode:
-                        self.toast.show(CCXL10n.text("QR Copied", zh: "已拷贝二维码内容"), symbolName: "qrcode.viewfinder")
-                    case .text:
-                        self.toast.show(CCXL10n.text("Copied Text (OCR)", zh: "已拷贝识别文字 (OCR)"), symbolName: "text.viewfinder")
-                    }
+                    let symbolName = result.kind == .qrCode ? "qrcode.viewfinder" : "text.viewfinder"
+                    self.toast.show(Self.ocrCopiedToastMessage(for: result), symbolName: symbolName)
                     self.menuBarController?.refresh()
                 }
             } catch is CancellationError {
+                if self.ocrTaskID == taskID {
+                    self.toast.hide()
+                }
                 return
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ocrTaskID == taskID else { return }
                 progressTask.cancel()
                 self.toast.show(CCXL10n.text("OCR Failed", zh: "文字识别失败"), symbolName: "exclamationmark.triangle")
             }
@@ -735,6 +747,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fileSaveCoordinator.quickSaveRecording(result, revealInFinder: false)
         case .reveal(let result):
             fileSaveCoordinator.quickSaveRecording(result, revealInFinder: true)
+        case .switchToSnip(let region):
+            startSnip(initialSelection: (displayID: region.displayID, localRect: region.localRect))
         case .permissionDenied:
             menuBarController?.refresh()
             toast.show(CCXL10n.text("Screen Recording Needed", zh: "需要屏幕录制权限"), symbolName: "exclamationmark.triangle")

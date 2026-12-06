@@ -446,6 +446,7 @@ public enum RecordingOutcome: Sendable {
     case quickSave(RecordingResult)
     case copy(RecordingResult)
     case reveal(RecordingResult)
+    case switchToSnip(RecordingRegion)
     case permissionDenied
     case failed(String)
     case cancelled

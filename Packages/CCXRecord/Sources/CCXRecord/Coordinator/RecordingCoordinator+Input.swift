@@ -241,13 +241,19 @@ extension RecordingCoordinator {
                     // Let `RecordingBorderView` handle Space to move the redraw origin.
                     return false
                 }
-                if keyCode == 36 || keyCode == 76 || (123...126).contains(keyCode) || (mods == .command && chars == "a") {
+                if keyCode == 36 || keyCode == 76 || (123...126).contains(keyCode)
+                    || (mods == .command && chars == "a")
+                    || (mods.isEmpty && chars == "s") {
                     return true
                 }
                 return false
             }
             if (keyCode == 36 || keyCode == 76 || keyCode == 49) && mods.isEmpty {
                 beginRecording()
+                return true
+            }
+            if mods.isEmpty && chars == "s" {
+                switchToSnip()
                 return true
             }
             if (123...126).contains(keyCode), mods.isSubset(of: [.shift, .option]) {

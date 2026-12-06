@@ -33,6 +33,7 @@ final class SnipOverlayController {
     let selectionMode: SnipSelectionMode
     private let initialStyle: AnnotationStyle
     private let previousSelections: [CGDirectDisplayID: CGRect]
+    private let initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)?
     private let notificationCenter: NotificationCenter
     private let onStyleUpdated: ((AnnotationStyle) -> Void)?
     let onSelectionCommitted: ((CGDirectDisplayID, CGRect) -> Void)?
@@ -61,6 +62,7 @@ final class SnipOverlayController {
         selectionMode: SnipSelectionMode = .snip,
         initialStyle: AnnotationStyle = AnnotationStyle(),
         previousSelections: [CGDirectDisplayID: CGRect] = [:],
+        initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil,
         notificationCenter: NotificationCenter = .default,
         onStyleUpdated: ((AnnotationStyle) -> Void)? = nil,
         onSelectionCommitted: ((CGDirectDisplayID, CGRect) -> Void)? = nil,
@@ -74,6 +76,7 @@ final class SnipOverlayController {
         self.selectionMode = selectionMode
         self.initialStyle = initialStyle
         self.previousSelections = previousSelections
+        self.initialSelection = initialSelection
         self.notificationCenter = notificationCenter
         self.onStyleUpdated = onStyleUpdated
         self.onSelectionCommitted = onSelectionCommitted
@@ -98,6 +101,12 @@ final class SnipOverlayController {
         let mouse = NSEvent.mouseLocation
         let activeIndex = Self.matchingSnapshotIndex(for: mouse, in: snapshots.map(\.screenFrame))
         var keyPanel: SnipOverlayPanel?
+
+        var initialSelectionIndex: Int?
+        if let initialSelection, selectionMode == .snip {
+            initialSelectionIndex = snapshots.firstIndex(where: { $0.displayID == initialSelection.displayID })
+        }
+        let targetKeyIndex = initialSelectionIndex ?? activeIndex
 
         for (index, snapshot) in snapshots.enumerated() {
             let screen = screensByID[snapshot.displayID]
@@ -173,11 +182,18 @@ final class SnipOverlayController {
             panel.makeFirstResponder(view)
             panels.append(panel)
             views.append(view)
-            if index == activeIndex { keyPanel = panel }
+            if index == targetKeyIndex { keyPanel = panel }
         }
 
-        for (index, view) in views.enumerated() {
-            view.primeWithMouseLocation(mouse, allowClosedEdge: index == activeIndex)
+        if let initialSelection, let selectedIndex = initialSelectionIndex {
+            views[selectedIndex].selectInitialRect(initialSelection.localRect)
+            for (index, view) in views.enumerated() where index != selectedIndex {
+                view.clearHover()
+            }
+        } else {
+            for (index, view) in views.enumerated() {
+                view.primeWithMouseLocation(mouse, allowClosedEdge: index == activeIndex)
+            }
         }
         for panel in panels { panel.orderFrontRegardless() }
         let key = keyPanel ?? panels.first

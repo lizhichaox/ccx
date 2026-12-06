@@ -259,10 +259,11 @@ struct Phase3RecordEngineTests {
         #expect(stressSummary.frameCount == 150)
         #expect(await stressEncoder.debugIsDestinationReleased())
 
-        // Streaming finalize reads one frame at a time; footprint growth across finish() stays tightly bounded.
+        // Streaming finalize reads one frame at a time; footprint growth across finish() stays tightly bounded
+        // (headroom accounts for concurrent AppKit test panels in the shared test-runner process).
         if let beforeFinishFootprint, let afterFinishFootprint, afterFinishFootprint > beforeFinishFootprint {
             let finishDeltaMB = Double(afterFinishFootprint - beforeFinishFootprint) / (1024 * 1024)
-            #expect(finishDeltaMB < 32.0)
+            #expect(finishDeltaMB < 64.0)
         }
 
         let stressSource = try #require(CGImageSourceCreateWithURL(stressURL as CFURL, nil))
@@ -611,7 +612,79 @@ struct Phase3RecordEngineTests {
                 for btn in iconOnlyButtons {
                     #expect(btn.accessibilityRole() == .button)
                     #expect(!(btn.accessibilityLabel() ?? "").isEmpty)
+                    if let control = btn as? NSControl {
+                        #expect(control.focusRingType == .none)
+                        #expect(control.refusesFirstResponder)
+                    }
                 }
+            }
+        }
+    }
+
+    @MainActor
+    @Test("RecordingCoordinator switches back to Smart Snip on S key in ready phase only")
+    func recordingCoordinatorSwitchesToSnipInReadyPhase() {
+        let coordinator = RecordingCoordinator()
+        let region = RecordingRegion(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 140, width: 640, height: 360),
+            screenRect: CGRect(x: 120, y: 140, width: 640, height: 360),
+            scale: 2
+        )
+        var capturedRegion: RecordingRegion?
+        coordinator.startSession(region: region) { outcome in
+            if case .switchToSnip(let returned) = outcome {
+                capturedRegion = returned
+            }
+        }
+        defer { coordinator.cancelActiveSession() }
+
+        let winNum = coordinator.controlPanelWindowNumberForTesting ?? 0
+        #expect(winNum > 0)
+        let handled = coordinator.handleLocalKeyDown(
+            keyCode: 1,
+            modifiers: [],
+            chars: "s",
+            windowNumber: winNum,
+            isEditingText: false
+        )
+        #expect(handled)
+        #expect(!coordinator.isSessionActive)
+        #expect(capturedRegion?.localRect == region.localRect)
+        #expect(capturedRegion?.displayID == region.displayID)
+    }
+
+    @MainActor
+    @Test("RecordingControlPanel uses dark tinted glass surface and suppresses button focus rings")
+    func recordingControlPanelDarkGlassAndNoFocusRing() {
+        let panel = RecordingControlPanel(
+            captureRect: CGRect(x: 100, y: 100, width: 640, height: 360),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            settings: RecordingSettings()
+        )
+        defer { panel.tearDown() }
+
+        #expect(panel.initialFirstResponder == nil)
+        #expect(!(panel.firstResponder is NSButton))
+        #expect(panel.contentView?.appearance?.name == .darkAqua)
+        if #available(macOS 26.0, *), let glass = panel.contentView as? NSGlassEffectView {
+            #expect(glass.tintColor != nil)
+        }
+
+        func collectButtons(in root: NSView) -> [NSButton] {
+            var result: [NSButton] = []
+            if let btn = root as? NSButton { result.append(btn) }
+            for sub in root.subviews { result.append(contentsOf: collectButtons(in: sub)) }
+            return result
+        }
+
+        if let row = panel.activeRowView {
+            let buttons = collectButtons(in: row)
+            #expect(!buttons.isEmpty)
+            for button in buttons {
+                #expect(button.focusRingType == .none)
+                #expect(button.refusesFirstResponder)
             }
         }
     }

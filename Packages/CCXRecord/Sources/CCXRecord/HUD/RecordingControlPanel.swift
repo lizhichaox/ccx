@@ -14,6 +14,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
 
     var onSettingsChanged: ((RecordingSettings) -> Void)?
     var onStart: (() -> Void)?
+    var onSwitchToSnip: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onStop: (() -> Void)?
     var onCancel: (() -> Void)?
@@ -149,10 +150,16 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         let surface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: Self.cornerRadius,
             frame: CGRect(origin: .zero, size: initialSize),
+            tintColor: NSColor(white: 0.09, alpha: 0.78),
             contentView: contentContainer
         )
+        surface.appearance = NSAppearance(named: .darkAqua)
+        surface.layer?.borderWidth = 0.75
+        surface.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         contentView = surface
+        initialFirstResponder = nil
         update(phase: .ready, settings: settings, elapsedSeconds: 0)
+        makeFirstResponder(nil)
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -189,15 +196,8 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         micLevelMeter.setLevel(0)
         delegate = nil
         onSettingsChanged = nil
-        onStart = nil
-        onTogglePause = nil
-        onStop = nil
-        onCancel = nil
-        onCopy = nil
-        onSave = nil
-        onQuickSave = nil
-        onReveal = nil
-        onDiscard = nil
+        onStart = nil; onSwitchToSnip = nil; onTogglePause = nil; onStop = nil; onCancel = nil
+        onCopy = nil; onSave = nil; onQuickSave = nil; onReveal = nil; onDiscard = nil
         orderOut(nil)
         close()
     }
@@ -488,6 +488,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             row.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
         ])
         activeRow = row
+        makeFirstResponder(nil)
     }
 
     private func resizeToFitActiveRow(recenter: Bool) {
@@ -545,6 +546,12 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         audioTogglesStack.spacing = 4
         audioTogglesStack.setHuggingPriority(.required, for: .horizontal)
 
+        let snipButton = HUDIconOnlyButton(
+            symbol: "viewfinder",
+            tooltip: CCXL10n.text("Switch to Snip (S)", zh: "切换为截屏 (S)")
+        ) { [weak self] in
+            self?.onSwitchToSnip?()
+        }
         let startButton = PrimaryPillButton(
             symbol: "record.circle.fill",
             title: CCXL10n.text("Start", zh: "开始录制"),
@@ -562,6 +569,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         readyRow.addArrangedSubview(Self.makeDivider())
         readyRow.addArrangedSubview(audioTogglesStack)
         readyRow.addArrangedSubview(Self.makeDivider())
+        readyRow.addArrangedSubview(snipButton)
         readyRow.addArrangedSubview(startButton)
         readyRow.addArrangedSubview(cancelButton)
     }
@@ -756,7 +764,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             height: 18,
             wrapperWidth: 9,
             wrapperHeight: 20,
-            color: NSColor.white.withAlphaComponent(0.16)
+            color: NSColor.white.withAlphaComponent(0.24)
         )
         divider.setContentHuggingPriority(.required, for: .horizontal)
         divider.setContentCompressionResistancePriority(.required, for: .horizontal)

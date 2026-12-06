@@ -493,4 +493,53 @@ final class AppTerminationAndArbiterTests: XCTestCase {
         )
         XCTAssertEqual(clampedOversized, NSPoint(x: 108, y: 58))
     }
+
+    // MARK: - OCR Feedback & Persistent Progress Toast Tests
+
+    func testOCRCopiedToastMessageUsesConciseCopyNotice() {
+        let textResult = TextRecognitionResult(text: "First line\nSecond line", kind: .text)
+        CCXL10n.withLanguageForTesting(.en) {
+            XCTAssertEqual(
+                AppDelegate.ocrCopiedToastMessage(for: textResult),
+                "Copied to Clipboard"
+            )
+        }
+        CCXL10n.withLanguageForTesting(.zhHans) {
+            XCTAssertEqual(
+                AppDelegate.ocrCopiedToastMessage(for: textResult),
+                "已拷贝到剪贴板"
+            )
+        }
+
+        let qrResult = TextRecognitionResult(text: "https://github.com/lizhichaox/ccx/releases/latest", kind: .qrCode)
+        CCXL10n.withLanguageForTesting(.en) {
+            XCTAssertEqual(
+                AppDelegate.ocrCopiedToastMessage(for: qrResult),
+                "QR Copied"
+            )
+        }
+        CCXL10n.withLanguageForTesting(.zhHans) {
+            XCTAssertEqual(
+                AppDelegate.ocrCopiedToastMessage(for: qrResult),
+                "已拷贝二维码"
+            )
+        }
+    }
+
+    func testToastHUDShowProgressPersistsUntilReplacedOrHidden() {
+        let toast = ToastHUD()
+        XCTAssertFalse(toast.isShowingProgressForTesting)
+
+        toast.showProgress("Recognizing Text…")
+        XCTAssertTrue(toast.isShowingProgressForTesting)
+
+        toast.show("Copied 8 chars · CCX 2026", symbolName: "text.viewfinder")
+        XCTAssertFalse(toast.isShowingProgressForTesting)
+
+        toast.showProgress("Recognizing Text…")
+        XCTAssertTrue(toast.isShowingProgressForTesting)
+
+        toast.hide()
+        XCTAssertFalse(toast.isShowingProgressForTesting)
+    }
 }

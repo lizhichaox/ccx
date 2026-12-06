@@ -2716,4 +2716,17 @@ struct SnipOverlayViewTests {
         #expect(scrollStates == [true, false, true, false])
         #expect(finishedOutcomes == 2)
     }
+
+    @Test func selectInitialRectPreSelectsClampedRegionAndShowsToolbar() throws {
+        let view = SnipOverlayView(snapshot: try makeSnapshot(scale: 2, size: CGSize(width: 800, height: 600)), topInset: 0)
+        view.selectInitialRect(CGRect(x: 120, y: 140, width: 420, height: 260))
+
+        #expect(view.machine.selectionRect == CGRect(x: 120, y: 140, width: 420, height: 260))
+        #expect(!view.toolbar.isHidden)
+        #expect(view.toolbarAnchorPoint == nil)
+
+        // Clamps out-of-bounds rect cleanly inside overlay bounds.
+        view.selectInitialRect(CGRect(x: -50, y: 500, width: 200, height: 200))
+        #expect(view.machine.selectionRect == CGRect(x: 0, y: 500, width: 150, height: 100))
+    }
 }
