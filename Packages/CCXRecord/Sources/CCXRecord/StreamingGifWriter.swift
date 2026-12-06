@@ -38,18 +38,18 @@ final class StreamingGifWriter {
     private static let maxPixelCount = 4_096 * 4_096
     private static let histogramSize = 32_768
     private static let transparentIndex: UInt8 = 255
-    private static let lzwMinCodeSize: UInt8 = 8
-    private static let lzwClearCode = 256
-    private static let lzwEOICode = 257
-    private static let lzwFirstFreeCode = 258
-    private static let lzwMaxCodeLimit = 4_096
-    private static let lzwHashSize = 8_192
-    private static let lzwHashMask = 8_191
-    private static let writeBufferFlushThreshold = 64 * 1024
+    static let lzwMinCodeSize: UInt8 = 8
+    static let lzwClearCode = 256
+    static let lzwEOICode = 257
+    static let lzwFirstFreeCode = 258
+    static let lzwMaxCodeLimit = 4_096
+    static let lzwHashSize = 8_192
+    static let lzwHashMask = 8_191
+    static let writeBufferFlushThreshold = 64 * 1024
 
     let width: Int
     let height: Int
-    private let outputFD: Int32
+    let outputFD: Int32
     private let frameByteCount: Int
 
     private(set) var encodedFrameCount = 0
@@ -71,17 +71,17 @@ final class StreamingGifWriter {
     private var paletteRGB: [UInt8]
     private var boxes: [ColorBox] = []
     private var axisPixelWeights = [UInt64](repeating: 0, count: 32)
-    private var indexBuffer: [UInt8] = []
+    var indexBuffer: [UInt8] = []
 
     // Reused zero-allocation LZW hash table (generation-stamped for O(1) dictionary clear).
-    private var lzwHashKey: [UInt32]
-    private var lzwHashCode: [UInt16]
-    private var lzwHashGen: [UInt32]
-    private var lzwGeneration: UInt32 = 1
-    private var lzwSubBlock = [UInt8](repeating: 0, count: 255)
+    var lzwHashKey: [UInt32]
+    var lzwHashCode: [UInt16]
+    var lzwHashGen: [UInt32]
+    var lzwGeneration: UInt32 = 1
+    var lzwSubBlock = [UInt8](repeating: 0, count: 255)
 
     // Buffered output flushed directly to `outputFD` via `Darwin.write`.
-    private var writeBuffer: [UInt8] = []
+    var writeBuffer: [UInt8] = []
 
     /// Creates a streaming writer targeting an already-open writable `outputFD`.
     /// The caller retains ownership of `outputFD` and is responsible for closing it.
@@ -179,6 +179,24 @@ final class StreamingGifWriter {
         isFinished = true
         writeBuffer.append(0x3B) // GIF89a trailer
         try flushWriteBuffer()
+    }
+
+    /// Total heap bytes held by this writer's reusable frame, quantizer, LZW, and I/O buffers.
+    var debugResidentBufferBytesForTesting: Int {
+        previousFrameBuffer.capacity
+            + indexBuffer.capacity
+            + writeBuffer.capacity
+            + histogramCounts.capacity * MemoryLayout<UInt32>.stride
+            + histogramSumR.capacity * MemoryLayout<UInt32>.stride
+            + histogramSumG.capacity * MemoryLayout<UInt32>.stride
+            + histogramSumB.capacity * MemoryLayout<UInt32>.stride
+            + activeBins.capacity * MemoryLayout<UInt16>.stride
+            + rgb555ToIndex.capacity
+            + paletteRGB.capacity
+            + lzwHashKey.capacity * MemoryLayout<UInt32>.stride
+            + lzwHashCode.capacity * MemoryLayout<UInt16>.stride
+            + lzwHashGen.capacity * MemoryLayout<UInt32>.stride
+            + lzwSubBlock.capacity
     }
 
     /// Releases large frame buffers early once encoding finishes or cancels.
@@ -612,176 +630,6 @@ final class StreamingGifWriter {
                     }
                 }
             }
-        }
-    }
-
-    // MARK: - Zero-Allocation Variable-Width GIF89a LZW Compressor
-
-    private func writeLZWImageData(pixelCount: Int) throws {
-        guard pixelCount > 0 else { return }
-        writeBuffer.append(Self.lzwMinCodeSize)
-
-        var gen = lzwGeneration &+ 1
-        if gen == 0 {
-            lzwHashGen.withUnsafeMutableBytes { buf in
-                if let base = buf.baseAddress { memset(base, 0, buf.count) }
-            }
-            gen = 1
-        }
-
-        var bitBuffer: UInt32 = 0
-        var bitCount = 0
-        var subBlockCount = 0
-        var codeSize = Int(Self.lzwMinCodeSize) + 1 // 9 bits
-        var nextCode = Self.lzwFirstFreeCode // 258
-        var codeLimit = 1 << codeSize // 512
-
-        var flushError: Error?
-        indexBuffer.withUnsafeBufferPointer { idxBuf in
-            lzwHashGen.withUnsafeMutableBufferPointer { hashGenBuf in
-                lzwHashKey.withUnsafeMutableBufferPointer { hashKeyBuf in
-                    lzwHashCode.withUnsafeMutableBufferPointer { hashCodeBuf in
-                        lzwSubBlock.withUnsafeMutableBufferPointer { subBuf in
-                            guard let idxPtr = idxBuf.baseAddress,
-                                  let hGen = hashGenBuf.baseAddress,
-                                  let hKey = hashKeyBuf.baseAddress,
-                                  let hCode = hashCodeBuf.baseAddress,
-                                  let subPtr = subBuf.baseAddress
-                            else { return }
-
-                            @inline(__always)
-                            func emit(_ code: Int, _ width: Int) -> Bool {
-                                bitBuffer |= UInt32(code) << bitCount
-                                bitCount += width
-                                while bitCount >= 8 {
-                                    subPtr[subBlockCount] = UInt8(bitBuffer & 0xFF)
-                                    subBlockCount += 1
-                                    if subBlockCount == 255 {
-                                        writeBuffer.append(255)
-                                        writeBuffer.append(contentsOf: UnsafeBufferPointer(start: subPtr, count: 255))
-                                        subBlockCount = 0
-                                        if writeBuffer.count >= Self.writeBufferFlushThreshold {
-                                            do {
-                                                try flushWriteBuffer()
-                                            } catch {
-                                                flushError = error
-                                                return false
-                                            }
-                                        }
-                                    }
-                                    bitBuffer >>= 8
-                                    bitCount -= 8
-                                }
-                                return true
-                            }
-
-                            guard emit(Self.lzwClearCode, codeSize) else { return }
-
-                            var prefix = Int(idxPtr[0])
-                            for i in 1..<pixelCount {
-                                let suffix = Int(idxPtr[i])
-                                let key = (UInt32(prefix) << 8) | UInt32(suffix)
-                                var slot = Int(((key &* 2_654_435_761) >> 19) & UInt32(Self.lzwHashMask))
-
-                                var foundCode = -1
-                                while hGen[slot] == gen {
-                                    if hKey[slot] == key {
-                                        foundCode = Int(hCode[slot])
-                                        break
-                                    }
-                                    slot = (slot + 1) & Self.lzwHashMask
-                                }
-
-                                if foundCode >= 0 {
-                                    prefix = foundCode
-                                } else {
-                                    guard emit(prefix, codeSize) else { return }
-                                    if nextCode < Self.lzwMaxCodeLimit {
-                                        if nextCode == codeLimit && codeSize < 12 {
-                                            codeSize += 1
-                                            codeLimit = 1 << codeSize
-                                        }
-                                        hGen[slot] = gen
-                                        hKey[slot] = key
-                                        hCode[slot] = UInt16(nextCode)
-                                        nextCode += 1
-                                    } else {
-                                        guard emit(Self.lzwClearCode, codeSize) else { return }
-                                        gen &+= 1
-                                        if gen == 0 {
-                                            memset(hGen, 0, Self.lzwHashSize * MemoryLayout<UInt32>.stride)
-                                            gen = 1
-                                        }
-                                        codeSize = Int(Self.lzwMinCodeSize) + 1
-                                        nextCode = Self.lzwFirstFreeCode
-                                        codeLimit = 1 << codeSize
-                                    }
-                                    prefix = suffix
-                                }
-                            }
-
-                            guard emit(prefix, codeSize) else { return }
-                            if nextCode == codeLimit && codeSize < 12 {
-                                codeSize += 1
-                            }
-                            guard emit(Self.lzwEOICode, codeSize) else { return }
-
-                            if bitCount > 0 {
-                                subPtr[subBlockCount] = UInt8(bitBuffer & 0xFF)
-                                subBlockCount += 1
-                            }
-                            if subBlockCount > 0 {
-                                writeBuffer.append(UInt8(subBlockCount))
-                                writeBuffer.append(contentsOf: UnsafeBufferPointer(start: subPtr, count: subBlockCount))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        lzwGeneration = gen
-        if let flushError {
-            throw flushError
-        }
-        writeBuffer.append(0x00) // Image data block terminator
-        if writeBuffer.count >= Self.writeBufferFlushThreshold {
-            try flushWriteBuffer()
-        }
-    }
-
-    // MARK: - Direct POSIX Output Buffer
-
-    private func writeBytes(_ bytes: [UInt8]) throws {
-        writeBuffer.append(contentsOf: bytes)
-        if writeBuffer.count >= Self.writeBufferFlushThreshold {
-            try flushWriteBuffer()
-        }
-    }
-
-    private func flushWriteBuffer() throws {
-        guard !writeBuffer.isEmpty else { return }
-        let total = writeBuffer.count
-        var writeErrno: Int32 = 0
-        let ok = writeBuffer.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return true }
-            var written = 0
-            while written < total {
-                let n = Darwin.write(outputFD, base.advanced(by: written), total - written)
-                if n > 0 {
-                    written += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    writeErrno = errno != 0 ? errno : EIO
-                    return false
-                }
-            }
-            return true
-        }
-        writeBuffer.removeAll(keepingCapacity: true)
-        guard ok else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
         }
     }
 }
