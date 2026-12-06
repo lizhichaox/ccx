@@ -1,4 +1,5 @@
 import AppKit
+import CCXCore
 import CoreGraphics
 import Foundation
 import os
@@ -516,10 +517,10 @@ extension AnnotationItem {
         return content
     }
 
-    private nonisolated(unsafe) static let wordWrapParagraphStyle: NSParagraphStyle = {
+    private static let wordWrapParagraphStyleBox: UncheckedSendableBox<NSParagraphStyle> = {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byWordWrapping
-        return (style.copy() as? NSParagraphStyle) ?? style
+        return UncheckedSendableBox((style.copy() as? NSParagraphStyle) ?? style)
     }()
 
     /// Text attributes shared between the inline text editor and Canvas/CoreGraphics renderer.
@@ -528,7 +529,7 @@ extension AnnotationItem {
         return [
             .font: NSFont.systemFont(ofSize: safeFontSize, weight: .bold),
             .foregroundColor: color.nsColor,
-            .paragraphStyle: wordWrapParagraphStyle,
+            .paragraphStyle: wordWrapParagraphStyleBox.value,
         ]
     }
 

@@ -18,6 +18,7 @@ public final class ShortcutCheatSheetView: NSView {
     public let titleText: String
     public let entries: [ShortcutCheatSheetEntry]
 
+    internal private(set) var surfaceViewForTesting: NSView?
     internal private(set) var keyPillViews: [NSView] = []
     internal private(set) var descriptionLabels: [NSTextField] = []
     internal var onAnnouncementForTesting: ((String, NSAccessibilityPriorityLevel) -> Void)?
@@ -155,48 +156,32 @@ public final class ShortcutCheatSheetView: NSView {
     }
 
     private func setUpHierarchy() {
-        let surface: NSView
-        let contentContainer: NSView
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
 
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = 14
-            glass.style = .regular
-            glass.appearance = NSAppearance(named: .darkAqua)
-            glass.tintColor = NSColor(white: 0.08, alpha: 0.72)
-            let contentHost = NSView()
-            contentHost.autoresizingMask = [.width, .height]
-            contentHost.addSubview(stack)
-            glass.contentView = contentHost
-            surface = glass
-            contentContainer = contentHost
-        } else {
-            let blur = NSVisualEffectView()
-            blur.material = .hudWindow
-            blur.blendingMode = .withinWindow
-            blur.state = .active
-            blur.appearance = NSAppearance(named: .darkAqua)
-            blur.wantsLayer = true
-            blur.layer?.cornerRadius = 14
-            blur.layer?.cornerCurve = .continuous
-            blur.layer?.masksToBounds = true
-            blur.addSubview(stack)
-            surface = blur
-            contentContainer = blur
-        }
-        surface.wantsLayer = true
-        surface.layer?.cornerRadius = 14
-        surface.layer?.cornerCurve = .continuous
-        surface.layer?.masksToBounds = true
+        let contentHost = NSView()
+        contentHost.autoresizingMask = [.width, .height]
+        contentHost.addSubview(stack)
+
+        let surface = CCXLiquidGlassSurface.makeBackgroundView(
+            cornerRadius: 14,
+            fallbackMaterial: .hudWindow,
+            blendingMode: .withinWindow,
+            fallbackBorderColor: NSColor.white.withAlphaComponent(0.18),
+            fallbackBorderWidth: 0.75,
+            tintColor: NSColor(white: 0.08, alpha: 0.72),
+            contentView: contentHost
+        )
+        surface.appearance = NSAppearance(named: .darkAqua)
         surface.layer?.borderWidth = 0.75
         surface.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         surface.translatesAutoresizingMaskIntoConstraints = false
+        surfaceViewForTesting = surface
         addSubview(surface)
+        let contentContainer = contentHost
 
         let headerRow = NSStackView()
         headerRow.orientation = .horizontal

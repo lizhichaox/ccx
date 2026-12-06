@@ -2655,4 +2655,176 @@ struct CCXAnnotateTests {
             }
         }
     }
+
+    @Test func strokeSizeSliderAccessibilityValueIncrementDecrementAndBounds() throws {
+        for language in CCXLanguage.allCases {
+            try CCXL10n.withLanguageForTesting(language) {
+                let slider = StrokeSizeSlider()
+                #expect(slider.isAccessibilityElement())
+                #expect(slider.accessibilityRole() == .slider)
+                let expectedLabel = language == .zhHans ? "标注粗细" : "Annotation Size"
+                #expect(slider.accessibilityLabel() == expectedLabel)
+
+                var events: [String] = []
+                var receivedSizes: [StrokeSize] = []
+                slider.onEditingStateChanged = { editing in
+                    events.append(editing ? "begin" : "end")
+                }
+                slider.onSizeChanged = { newSize in
+                    events.append("change")
+                    receivedSizes.append(newSize)
+                }
+
+                // Initial value includes formatted numeric size and percentage.
+                slider.update(size: .medium, tool: .pen, mosaicMode: .pixelate, previewColor: .red)
+                let initialVal = try #require(slider.accessibilityValue() as? String)
+                #expect(initialVal.contains("pt"))
+                #expect(initialVal.contains("41%"))
+                #expect(slider.accessibilityValueDescription() == initialVal)
+
+                // Increment steps by +0.08 and brackets onSizeChanged with editing begin/end.
+                let didInc = slider.accessibilityPerformIncrement()
+                #expect(didInc)
+                #expect(slider.size == StrokeSize.medium.adjusted(byProgressDelta: 0.08))
+                #expect(events == ["begin", "change", "end"])
+                #expect(receivedSizes == [slider.size])
+                let afterIncVal = try #require(slider.accessibilityValue() as? String)
+                #expect(afterIncVal.contains("49%"))
+
+                // Decrement steps back by -0.08 cleanly.
+                events.removeAll()
+                receivedSizes.removeAll()
+                let didDec = slider.accessibilityPerformDecrement()
+                #expect(didDec)
+                #expect(slider.size == StrokeSize.medium)
+                #expect(events == ["begin", "change", "end"])
+                #expect(receivedSizes == [StrokeSize.medium])
+
+                // Tool switches update numeric units in accessibilityValue.
+                slider.update(size: .large, tool: .mosaic, mosaicMode: .blur, previewColor: nil)
+                let blurVal = try #require(slider.accessibilityValue() as? String)
+                #expect(blurVal.contains(language == .zhHans ? "模糊" : "Blur"))
+                #expect(blurVal.contains("63%"))
+
+                // Clamping at boundaries returns false without firing callbacks.
+                events.removeAll()
+                slider.update(size: .maximum, tool: .counter, mosaicMode: .pixelate, previewColor: .blue)
+                #expect((slider.accessibilityValue() as? String)?.contains("100%") == true)
+                #expect(!slider.accessibilityPerformIncrement())
+                #expect(events.isEmpty)
+
+                slider.update(size: .minimum, tool: .text, mosaicMode: .pixelate, previewColor: .blue)
+                #expect((slider.accessibilityValue() as? String)?.contains("0%") == true)
+                #expect(!slider.accessibilityPerformDecrement())
+                #expect(events.isEmpty)
+            }
+        }
+    }
+
+    @Test func toolbarControlsVoiceOverAccessibilityAndLiquidGlassSurfaceAdoption() throws {
+        for language in CCXLanguage.allCases {
+            try CCXL10n.withLanguageForTesting(language) {
+                let selectedText = language == .zhHans ? "已选中" : "Selected"
+                let notSelectedText = language == .zhHans ? "未选中" : "Not selected"
+                let availableText = language == .zhHans ? "可用" : "Available"
+                let unavailableText = language == .zhHans ? "不可用" : "Unavailable"
+
+                for preset in [AnnotationToolbarPreset.snip, .pin] {
+                    let toolbar = AnnotationActionToolbar(preset: preset)
+                    toolbar.update(
+                        activeTool: .rectangle,
+                        style: AnnotationStyle(color: .green, size: .medium, mosaicMode: .blur),
+                        showStyleBar: true,
+                        canUndo: false,
+                        canRedo: true
+                    )
+                    toolbar.layoutSubtreeIfNeeded()
+
+                    // 1. ColorSwatchButton exposes selected/not-selected localized accessibilityValue.
+                    let greenSwatch = try #require(toolbar.colorButtonForTesting(.green))
+                    let redSwatch = try #require(toolbar.colorButtonForTesting(.red))
+                    #expect(greenSwatch.accessibilityLabel()?.contains(AnnotationColor.green.displayName) == true)
+                    #expect(greenSwatch.accessibilityValue() as? String == selectedText)
+                    #expect(redSwatch.accessibilityValue() as? String == notSelectedText)
+
+                    // 2. ToolToggleButton exposes label and selected state.
+                    let rectButton = try #require(toolbar.toolButtonForTesting(.rectangle))
+                    let penButton = try #require(toolbar.toolButtonForTesting(.pen))
+                    #expect(rectButton.accessibilityLabel() == AnnotationTool.rectangle.displayName)
+                    #expect(rectButton.accessibilityValue() as? String == selectedText)
+                    #expect(penButton.accessibilityLabel() == AnnotationTool.pen.displayName)
+                    #expect(penButton.accessibilityValue() as? String == notSelectedText)
+
+                    // 3. ModePillButton exposes label and selected state.
+                    let blurPill = try #require(toolbar.mosaicModeButtonForTesting(.blur))
+                    let pixelPill = try #require(toolbar.mosaicModeButtonForTesting(.pixelate))
+                    #expect(blurPill.accessibilityLabel() == MosaicMode.blur.label)
+                    #expect(blurPill.accessibilityValue() as? String == selectedText)
+                    #expect(pixelPill.accessibilityLabel() == MosaicMode.pixelate.label)
+                    #expect(pixelPill.accessibilityValue() as? String == notSelectedText)
+
+                    // 4. ToolbarIconButton exposes explicit label & availability value (Undo/Redo + action buttons).
+                    #expect(toolbar.undoButtonForTesting.accessibilityLabel() == toolbar.undoButtonForTesting.toolTip)
+                    #expect(toolbar.undoButtonForTesting.accessibilityValue() as? String == unavailableText)
+                    #expect(toolbar.redoButtonForTesting.accessibilityLabel() == toolbar.redoButtonForTesting.toolTip)
+                    #expect(toolbar.redoButtonForTesting.accessibilityValue() as? String == availableText)
+
+                    let iconButtons = toolbar.primaryStack.arrangedSubviews.compactMap { $0 as? ToolbarIconButton }
+                    #expect(!iconButtons.isEmpty)
+                    for iconButton in iconButtons {
+                        #expect(iconButton.accessibilityLabel()?.isEmpty == false)
+                        let expectedVal = iconButton.isActionAvailable ? availableText : unavailableText
+                        #expect(iconButton.accessibilityValue() as? String == expectedVal)
+                    }
+
+                    // Switching active tool, color, mosaic mode, and undo updates accessibility values cleanly.
+                    toolbar.update(
+                        activeTool: .mosaic,
+                        style: AnnotationStyle(color: .red, size: .large, mosaicMode: .pixelate),
+                        showStyleBar: true,
+                        canUndo: true,
+                        canRedo: false
+                    )
+                    #expect(redSwatch.accessibilityValue() as? String == selectedText)
+                    #expect(greenSwatch.accessibilityValue() as? String == notSelectedText)
+                    #expect(pixelPill.accessibilityValue() as? String == selectedText)
+                    #expect(blurPill.accessibilityValue() as? String == notSelectedText)
+                    #expect(toolbar.undoButtonForTesting.accessibilityValue() as? String == availableText)
+                    #expect(toolbar.redoButtonForTesting.accessibilityValue() as? String == unavailableText)
+
+                    // 5. Hairline dividers created via CCXLiquidGlassSurface have expected 9x20 wrapper geometry.
+                    let dividers = toolbar.primaryStack.arrangedSubviews.filter {
+                        !($0 is NSButton) && $0 !== toolbar.dragHandleView
+                    }
+                    #expect(dividers.count == 2)
+                    for divider in dividers {
+                        #expect(abs(divider.frame.width - 9) <= 0.5)
+                        #expect(abs(divider.frame.height - 20) <= 0.5)
+                        #expect(divider.subviews.count == 1)
+                    }
+                }
+
+                // 6. ShortcutCheatSheetView adopts CCXLiquidGlassSurface with continuous 14pt rounded clipping.
+                let cheatSheet = ShortcutCheatSheetView(entries: ShortcutCheatSheetView.snipOverlayEntries)
+                let surface = try #require(cheatSheet.surfaceViewForTesting)
+                #expect(surface.wantsLayer)
+                let surfaceLayer = try #require(surface.layer)
+                #expect(surfaceLayer.cornerRadius == 14)
+                #expect(surfaceLayer.cornerCurve == .continuous)
+                #expect(surfaceLayer.masksToBounds)
+                #expect(surfaceLayer.borderWidth == 0.75)
+                if #available(macOS 26.0, *) {
+                    let glass = try #require(surface as? NSGlassEffectView)
+                    #expect(glass.cornerRadius == 14)
+                } else {
+                    #expect(surface is NSVisualEffectView)
+                }
+            }
+        }
+
+        // 7. Word-wrapping paragraph style backed by UncheckedSendableBox preserves word wrapping cleanly.
+        let attrs = AnnotationItem.textAttributes(color: .white, fontSize: 16)
+        let style = try #require(attrs[.paragraphStyle] as? NSParagraphStyle)
+        #expect(style.lineBreakMode == .byWordWrapping)
+    }
 }

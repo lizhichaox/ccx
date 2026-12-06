@@ -83,6 +83,12 @@ public final class AnnotationActionToolbar: NSView {
     private let sizeSlider = StrokeSizeSlider()
     public var sizeSliderView: NSView { sizeSlider }
     internal var sizeSliderToolTip: String? { sizeSlider.toolTip }
+    internal var sizeSliderForTesting: StrokeSizeSlider { sizeSlider }
+    internal var undoButtonForTesting: ToolbarIconButton { undoButton }
+    internal var redoButtonForTesting: ToolbarIconButton { redoButton }
+    internal func toolButtonForTesting(_ tool: AnnotationTool) -> ToolToggleButton? { toolButtons[tool] }
+    internal func colorButtonForTesting(_ color: AnnotationColor) -> ColorSwatchButton? { colorButtons[color] }
+    internal func mosaicModeButtonForTesting(_ mode: MosaicMode) -> ModePillButton? { mosaicModeButtons[mode] }
     internal func toolButtonImage(for tool: AnnotationTool) -> NSImage? { toolButtons[tool]?.image }
 
     public var primarySurfaceBounds: CGRect { primarySurface.bounds }
@@ -99,16 +105,15 @@ public final class AnnotationActionToolbar: NSView {
             : frameRect
         let primaryContent = NSView(frame: .zero)
         let styleContent = NSView(frame: .zero)
-        let blendingMode: NSVisualEffectView.BlendingMode = preset == .pin ? .behindWindow : .withinWindow
-        self.primarySurface = Self.makeGlassSurface(
-            contentView: primaryContent,
+        self.primarySurface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: 12,
-            blendingMode: blendingMode
+            blendingMode: preset == .pin ? .behindWindow : .withinWindow,
+            contentView: primaryContent
         )
-        self.styleSurface = Self.makeGlassSurface(
-            contentView: styleContent,
+        self.styleSurface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: 10,
-            blendingMode: blendingMode
+            blendingMode: preset == .pin ? .behindWindow : .withinWindow,
+            contentView: styleContent
         )
         self.undoButton = ToolbarIconButton(
             symbol: "arrow.uturn.backward",
@@ -356,14 +361,14 @@ public final class AnnotationActionToolbar: NSView {
             views.append(button)
         }
 
-        views.append(Self.makeDivider())
+        views.append(CCXLiquidGlassSurface.makeHairlineDivider())
 
         undoButton.onTap = { [weak self] in self?.onAction?(.undo) }
         redoButton.onTap = { [weak self] in self?.onAction?(.redo) }
         views.append(undoButton)
         views.append(redoButton)
 
-        views.append(Self.makeDivider())
+        views.append(CCXLiquidGlassSurface.makeHairlineDivider())
 
         switch preset {
         case .snip:
@@ -468,7 +473,7 @@ public final class AnnotationActionToolbar: NSView {
         let stack = NSStackView(views: [
             colorsStack,
             mosaicModeStack,
-            Self.makeDivider(),
+            CCXLiquidGlassSurface.makeHairlineDivider(),
             sizeSlider,
         ])
         stack.orientation = .horizontal
@@ -668,64 +673,5 @@ public final class AnnotationActionToolbar: NSView {
         let x = min(max(safeTopLeftX, safeBounds.minX), maxX)
         let y = min(max(safeTopLeftY - safeSize.height, safeBounds.minY), maxY)
         return CGRect(origin: CGPoint(x: x, y: y), size: safeSize)
-    }
-
-    private static func makeGlassSurface(
-        contentView: NSView,
-        cornerRadius: CGFloat,
-        blendingMode: NSVisualEffectView.BlendingMode
-    ) -> NSView {
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView()
-            glass.cornerRadius = cornerRadius
-            glass.style = .regular
-            glass.contentView = contentView
-            // Clip the glass layer to a continuous rounded silhouette so Liquid Glass
-            // backdrop layers cannot leak alpha into square corners and produce
-            // rectangular WindowServer shadow/edge artifacts on floating panels.
-            glass.wantsLayer = true
-            glass.layer?.cornerRadius = cornerRadius
-            glass.layer?.cornerCurve = .continuous
-            glass.layer?.masksToBounds = true
-            return glass
-        }
-        let effect = NSVisualEffectView()
-        effect.material = .hudWindow
-        effect.blendingMode = blendingMode
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = cornerRadius
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 1
-        effect.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(contentView)
-        NSLayoutConstraint.activate([
-            contentView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            contentView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            contentView.topAnchor.constraint(equalTo: effect.topAnchor),
-            contentView.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-        ])
-        return effect
-    }
-
-    private static func makeDivider() -> NSView {
-        let wrapper = NSView()
-        wrapper.translatesAutoresizingMaskIntoConstraints = false
-        let line = NSView()
-        line.wantsLayer = true
-        line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
-        line.translatesAutoresizingMaskIntoConstraints = false
-        wrapper.addSubview(line)
-        NSLayoutConstraint.activate([
-            wrapper.widthAnchor.constraint(equalToConstant: 9),
-            wrapper.heightAnchor.constraint(equalToConstant: 20),
-            line.centerXAnchor.constraint(equalTo: wrapper.centerXAnchor),
-            line.centerYAnchor.constraint(equalTo: wrapper.centerYAnchor),
-            line.widthAnchor.constraint(equalToConstant: 1),
-            line.heightAnchor.constraint(equalToConstant: 18),
-        ])
-        return wrapper
     }
 }

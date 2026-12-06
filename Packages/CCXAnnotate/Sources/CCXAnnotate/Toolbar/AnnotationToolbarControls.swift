@@ -75,7 +75,9 @@ internal final class ToolToggleButton: HoverButton {
         bezelStyle = .regularSquare
         imagePosition = .imageOnly
         toolTip = tooltip
+        setAccessibilityRole(.button)
         setAccessibilityLabel(tool.displayName)
+        setAccessibilityHelp(tooltip)
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
@@ -91,7 +93,9 @@ internal final class ToolToggleButton: HoverButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func updateVisuals() {
-        setAccessibilityValue(isSelectedTool ? 1 : 0)
+        setAccessibilityValue(isSelectedTool
+            ? CCXL10n.text("Selected", zh: "已选中")
+            : CCXL10n.text("Not selected", zh: "未选中"))
         if isSelectedTool {
             layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(0.9).cgColor
             contentTintColor = .white
@@ -138,6 +142,9 @@ internal final class ToolbarIconButton: HoverButton {
         bezelStyle = .regularSquare
         imagePosition = .imageOnly
         toolTip = tooltip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(tooltip)
+        setAccessibilityHelp(tooltip)
         wantsLayer = true
         layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
@@ -162,6 +169,9 @@ internal final class ToolbarIconButton: HoverButton {
         layer?.backgroundColor = (isHovering && isActionAvailable)
             ? NSColor.white.withAlphaComponent(0.14).cgColor
             : NSColor.clear.cgColor
+        setAccessibilityValue(isActionAvailable
+            ? CCXL10n.text("Available", zh: "可用")
+            : CCXL10n.text("Unavailable", zh: "不可用"))
     }
 }
 
@@ -170,6 +180,7 @@ internal final class ColorSwatchButton: HoverButton {
     var isChosen = false {
         didSet {
             guard oldValue != isChosen else { return }
+            updateAccessibilityValue()
             needsDisplay = true
         }
     }
@@ -180,15 +191,24 @@ internal final class ColorSwatchButton: HoverButton {
         title = ""
         isBordered = false
         toolTip = "\(color.displayName) (\(color.hex))"
+        setAccessibilityRole(.button)
         setAccessibilityLabel(CCXL10n.text(
             "Annotation Color \(color.displayName) (\(color.hex))",
             zh: "标注颜色 \(color.displayName) (\(color.hex))"
         ))
+        setAccessibilityHelp(toolTip)
+        updateAccessibilityValue()
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 22),
             heightAnchor.constraint(equalToConstant: 22),
         ])
+    }
+
+    private func updateAccessibilityValue() {
+        setAccessibilityValue(isChosen
+            ? CCXL10n.text("Selected", zh: "已选中")
+            : CCXL10n.text("Not selected", zh: "未选中"))
     }
 
     @available(*, unavailable)
@@ -224,6 +244,7 @@ internal final class StrokeSizeSlider: NSView {
     private static let trackMinX: CGFloat = 8
     private static let trackMaxX: CGFloat = 92
     private static let previewCenterX: CGFloat = 107
+    private static let accessibilityStepDelta: CGFloat = 0.08
 
     var onSizeChanged: ((StrokeSize) -> Void)?
     var onEditingStateChanged: ((Bool) -> Void)?
@@ -265,8 +286,11 @@ internal final class StrokeSizeSlider: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         translatesAutoresizingMaskIntoConstraints = false
+        setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel(CCXL10n.text("Annotation Size", zh: "标注粗细"))
+        setAccessibilityMinValue(0)
+        setAccessibilityMaxValue(100)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 118),
             heightAnchor.constraint(equalToConstant: 24),
@@ -373,10 +397,32 @@ internal final class StrokeSizeSlider: NSView {
         return min(max((local.x - Self.trackMinX) / span, 0), 1)
     }
 
+    override func accessibilityPerformIncrement() -> Bool {
+        adjustSizeByAccessibilityStep(Self.accessibilityStepDelta)
+    }
+
+    override func accessibilityPerformDecrement() -> Bool {
+        adjustSizeByAccessibilityStep(-Self.accessibilityStepDelta)
+    }
+
+    private func adjustSizeByAccessibilityStep(_ delta: CGFloat) -> Bool {
+        let nextSize = size.adjusted(byProgressDelta: delta)
+        guard nextSize != size else { return false }
+        onEditingStateChanged?(true)
+        size = nextSize
+        onSizeChanged?(nextSize)
+        onEditingStateChanged?(false)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+        return true
+    }
+
     private func updateTooltip() {
         let label = activeTool.formattedSizeHUDLabel(for: size, mosaicMode: mosaicMode)
+        let percent = Int((size.progress * 100).rounded())
+        let valueText = "\(label) (\(percent)%)"
         toolTip = CCXL10n.text("\(label) (drag or scroll up/down)", zh: "\(label)（拖动或上下滚动调整）")
-        setAccessibilityValue(label)
+        setAccessibilityValue(valueText)
+        setAccessibilityValueDescription(valueText)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -487,7 +533,9 @@ internal final class ModePillButton: HoverButton {
         font = Self.pillFont
         isBordered = false
         toolTip = mode.tooltip
+        setAccessibilityRole(.button)
         setAccessibilityLabel(mode.label)
+        setAccessibilityHelp(mode.tooltip)
         wantsLayer = true
         layer?.cornerRadius = 6
         layer?.cornerCurve = .continuous
@@ -503,7 +551,9 @@ internal final class ModePillButton: HoverButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     override func updateVisuals() {
-        setAccessibilityValue(isChosen ? 1 : 0)
+        setAccessibilityValue(isChosen
+            ? CCXL10n.text("Selected", zh: "已选中")
+            : CCXL10n.text("Not selected", zh: "未选中"))
         let color: NSColor = isChosen ? .white : NSColor.white.withAlphaComponent(0.75)
         attributedTitle = NSAttributedString(
             string: mosaicMode.label,
