@@ -6,17 +6,17 @@ Instructions for agents working in this repository.
 
 **CCX (Control · Command · X)** is a native Swift 6 macOS menu bar utility focused strictly on three core workflows, plus a verified in-app updater and automatic `en`/`zh-Hans` localization:
 
-- **Capture**: Smart Snip (`⌃⌘X` + optional Quick OCR, Pin from Clipboard, Start/Stop Recording, Toggle All Pins, and Unlock Click-Through global hotkeys in Settings with conflict detection), Scroll Capture (`L`) with live preview, sticky header/sidebar detection, and memory-bounded stitching, non-destructive annotations (rectangle, ellipse, arrow, freehand pen, highlighter, inline text, auto-incrementing step counters, active-ROI live GPU blur/mosaic, undo/redo, cached zoom-scaled brush cursors, modal `?` Liquid Glass cheat sheet), 120Hz GPU pixel magnifier & color picker (`HEX` / `RGB` / `HSL`, Retina HiDPI / Display P3), and on-device Apple Vision OCR (`T`) with spatial layout reconstruction and QR/2D barcode fallback.
-- **Pin**: Always-on-top floating `NSPanel` windows across Spaces and full-screen apps with GPU-accelerated zoom, 90° rotation, horizontal/vertical flip, opacity control (`⌥+Scroll`), click-through mode, thumbnail collapse, inline re-editable annotation toolbar (entered via bottom-right hover button, double-click, right-click menu, `E`, `Space`, or `1`–`8`), read-only selectable text copy mode on text pins (`E`/`T`/menu), modal `?` cheat sheet, 5-item FIFO recently-closed pin reopen (`⇧⌘T`/menu/popover), display-disconnect rescue, on-device OCR, lazy-loaded `RecentSnips` history (`0700`/`0600` user-only cache) with configurable retention policy (`keep20`/`clearAfter24Hours`/`clearOnQuit`/`disabled`), and optional `org.nspasteboard.TransientType` clipboard concealment.
-- **Record**: Hardware-accelerated region and full-display screen recording (`MP4` H.264 / `MOV` HEVC via VideoToolbox, `0600` disk-spooled memory-bounded `GIF`) with optional 3-second countdown, live microphone RMS level meter (`Accelerate`/`vDSP_rmsqv`), optional system audio and microphone mixing, true pause/resume timeline offsetting, mid-recording display-disconnect salvage, a dedicated recordings folder (`~/Movies/CCX`, configurable independently from PNG save paths), and non-destructive output actions.
-- **Verified In-App Updater & Localization**: Zero-dependency updater checking GitHub Releases over HTTPS with streaming SHA-256 verification against `SHA256SUMS.txt`, pre-extraction ZIP validation, and Apple `Security` framework code-signature validation (`SecStaticCodeCheckValidity`) before idle auto-install or quit-time replacement; automatic `en`/`zh-Hans` localization following macOS Language & Region (English default/fallback).
+- **Capture**: Smart Snip (`⌃⌘X` + optional Quick OCR, Pin from Clipboard, Start/Stop Recording, Toggle All Pins, and Unlock Click-Through global hotkeys in Settings with conflict detection), Scroll Capture (`L`) with live preview, pre-copy unchanged-frame rejection, sticky header/sidebar detection, and memory-bounded stitching, non-destructive annotations (rectangle, ellipse, arrow, freehand pen, highlighter, inline text, auto-incrementing step counters, active-ROI live GPU blur/mosaic, undo/redo, cached zoom-scaled brush cursors, modal `?` Liquid Glass cheat sheet, shared `AnnotationInteractionEngine`), 120Hz GPU pixel magnifier & color picker (`HEX` / `RGB` / `HSL`, Retina HiDPI / Display P3), and on-device Apple Vision OCR (`T`) with spatial layout reconstruction and QR/2D barcode detection.
+- **Pin**: Always-on-top floating `NSPanel` windows across Spaces and full-screen apps with GPU-accelerated zoom, 90° rotation, horizontal/vertical flip, opacity control (`⌥+Scroll`), click-through mode, thumbnail collapse, inline re-editable annotation toolbar (entered via bottom-right hover button, double-click, right-click menu, `E`, `Space`, or `1`–`8`, with progressive `Esc` and auto-commit on `⌘W`), read-only selectable text copy mode on text pins (`E`/`T`/menu), modal `?` cheat sheet, LIFO reopen of recently-closed pins (`⇧⌘T` in popover/pins, 5-item memory-bounded FIFO eviction buffer), display-disconnect rescue, on-device OCR, lazy-loaded `RecentSnips` history (`0700`/`0600` user-only cache) with configurable retention policy (`keep20`, `clearAfter24Hours` with background expiry timer, pure in-memory zero-disk `clearOnQuit`, `disabled`), and optional `org.nspasteboard.TransientType` + `org.nspasteboard.ConcealedType` Private Clipboard tagging.
+- **Record**: Hardware-accelerated region and full-display screen recording (`MP4` H.264 / `MOV` HEVC via VideoToolbox, zero-dependency streaming `GIF89a` over an unlinked `F_NOCACHE` `0600` spool file) with optional 3-second countdown (`Return`/`Space` skip), vDSP-accelerated audio mixing with dedicated audio queue and live microphone RMS meter (`Accelerate`/`vDSP_rmsqv`), true pause/resume timeline offsetting, mid-recording display-disconnect salvage, a dedicated recordings folder (`~/Movies/CCX`, configurable independently from PNG save paths), non-destructive Save As cancel recovery, and discard confirmations.
+- **Verified In-App Updater & Localization**: Zero-dependency updater checking GitHub Releases over HTTPS with optional fail-closed offline Ed25519 manifest verification (`SHA256SUMS.txt.sig`), streaming SHA-256 verification against `SHA256SUMS.txt`, pre-extraction ZIP validation (extra-field allowlist, disjoint spans/zero slack, APFS NFC/NFD normalization, 64 KB streaming DEFLATE bomb guard via `Compression`), Apple `Security` framework code-signature validation (Developer ID, matching Bundle ID/Team ID, Hardened Runtime, strict entitlements allowlist, trusted secure timestamp, revocation checking with offline tolerance, Apple Notarization), and post-exit ownership + `codesign -R` verification before idle auto-install or quit-time replacement; automatic `en`/`zh-Hans` localization following macOS Language & Region (English default/fallback).
 
 ## Target Environment & Toolchain
 
 - **Primary Local Host**: Apple Silicon (M1 Max, Metal 4, 14" Liquid Retina XDR display with Notch) running **macOS 27.3**.
 - **Toolchain**: Full **Xcode 27.2**, **Swift 6.4.2**, **`MacOSX27.2.sdk`**, **XcodeGen 2.48.0**, `swiftlint`, `swiftformat`.
 - **Deployment Target**: **`macOS 15.0` (Sequoia)** baseline (Universal Binary `arm64` + `x86_64`), compiled against `MacOSX27.2.sdk` with progressive `#available(macOS 26.0, *)` enhancements (HDR `SCScreenshotConfiguration`, Liquid Glass `NSGlassEffectView` / `.glassEffect()`).
-- **Stack**: Pure native Swift 6 (`AppKit` + `SwiftUI` + `ScreenCaptureKit` + `Metal` / `CoreImage` + `AVFoundation` / `VideoToolbox` + `Vision` + `ImageIO` + `Security`) with zero third-party runtime dependencies, organized as an XcodeGen (`project.yml`) `.app` target backed by local modular SwiftPM packages.
+- **Stack**: Pure native Swift 6 (`AppKit` + `SwiftUI` + `ScreenCaptureKit` + `Metal` / `CoreImage` + `AVFoundation` / `VideoToolbox` + `Vision` + `Compression` + `CryptoKit` + `Security`) with zero third-party runtime dependencies, organized as an XcodeGen (`project.yml`) `.app` + `CCXTests` host test target backed by local modular SwiftPM packages.
 
 ## Build, Signing, and Launch
 
@@ -80,39 +80,56 @@ Full `.app` generation, `MetalToolchain` shader compilation (`~/Library/Develope
 ## Architecture
 
 ```text
-project.yml            XcodeGen project manifest (version, build number, targets, build settings)
+project.yml            XcodeGen project manifest (version, build number, CCX + CCXTests targets, build settings)
 SECURITY.md            Security policy, local-first privacy architecture, and vulnerability reporting
 App/                   CCXApp target (Info.plist, CCX.entitlements, Assets.xcassets, Resources,
-                       AppDelegate, MenuBarController, MenuBarPopoverView, SettingsWindowController,
-                       OnboardingWindowController, PermissionStatusModel, DismissibleWindow, ToastHUD)
+                       CCXApp, AppDelegate, AppDelegate+MenuBar, AppFileSaveCoordinator, AppHotKeyCoordinator,
+                       MenuBarController + MenuBar/, Settings/ (SettingsModels, SettingsWindowController,
+                       SettingsPreferencesCard, SettingsShortcutsSection, SettingsPrivacyAndResourceSections),
+                       Onboarding/ (OnboardingWindowController, OnboardingStepViews), Components/SharedBrandComponents,
+                       Utilities/ (AppRelauncher, AppUtilities), PermissionStatusModel, DismissibleWindow, ToastHUD)
+AppTests/              CCXTests host unit-test target (AppTerminationAndArbiterTests, AppRecordingSaveQueueTests,
+                       AppLocalizationLayoutTests; wired into CCX scheme with gatherCoverageData: true)
 Packages/
-  CCXCore/             CoordinateConverter (Quartz <-> AppKit, HiDPI/Notch/multi-display), ColorSample,
-                       HotKeys (Carbon multi-action + conflict detection), Localization (CCXL10n), PermissionManager,
-                       ClipboardStore (retention policies + transient concealment), SnipHistoryPersistence (0700/0600,
-                       lazy thumbnail startup), ImageFingerprint, TextRecognizer (Vision spatial OCR + QR fallback),
-                       ActivityArbiter, AtomicFileWriter, AppUpdater (verified GitHub Releases updater)
-  CCXAnnotate/         Non-destructive AnnotationDocument & AnnotationModels, AnnotationRenderer,
-                       MosaicImageCache (active-ROI GPU blur/mosaic), BrushCursorCache,
-                       ShortcutCheatSheetView (modal '?' Liquid Glass panel), shared AnnotationActionToolbar
-  CCXCapture/          ScreenSnapshotEngine (ScreenCaptureKit 15.0 + 26.0 HDR), SmartElementDetector
-                       (CGWindowList + async AXUIElement), WindowCornerMaskExtractor,
-                       SelectionStateMachine, SnipCoordinator, SnipOverlayController/View (Snip + OCR modes),
-                       AnnotationCanvasView, PixelMagnifierView, SnipActionToolbar,
-                       ScrollCaptureEngine/Controller & ScrollImageStitcher
-  CCXPin/              Floating PinPanel (.nonactivatingPanel, multi-Space/full-screen, selectable text mode,
-                       '?' cheat sheet), PinManager (screen rescue + 5-item closed-pin FIFO history),
-                       PinModel, PinLayout, PinAnnotationController (inline re-editable annotations)
-  CCXRecord/           ScreenRecordingEngine (SCStream), VideoRecordingWriter (AVAssetWriter/VideoToolbox),
-                       GifRecordingEncoder (0600 disk-spooled ImageIO), AudioSampleMixer (system audio + mic +
-                       vDSP RMS meter), RecordingTimeline (true pause/resume PTS shifting),
-                       RecordingFrameAdjuster, RecordingHUDPanels (3s countdown + live mic meter),
-                       RecordingCoordinator (display-disconnect salvage), RecordingFileSecurity
+  CCXCore/             Shared primitives: PrivateFileSecurity (fd-anchored POSIX security), LiquidGlassSurface
+                       (AppKit/SwiftUI glass chrome), ConcurrencyUtils (TeardownBag, UncheckedSendableBox,
+                       withTimeoutRace), CoordinateConverter (Quartz <-> AppKit, HiDPI/Notch/multi-display),
+                       ColorSample, HotKeys (Carbon multi-action + conflict detection), Localization (CCXL10n),
+                       PermissionManager, Clipboard/ (ClipboardModels, ClipboardPasteboard, ClipboardImageCodec,
+                       ClipboardStore: retention policies, .clearOnQuit in-memory mode, TransientType + ConcealedType),
+                       SnipHistoryPersistence (0700/0600, lazy thumbnail startup), ResourceUsage, ImageFingerprint,
+                       TextRecognizer (Vision spatial OCR + QR detection), ActivityArbiter, AtomicFileWriter,
+                       Updater/ (UpdateModels, UpdateURLPolicy, UpdateReleaseParser, UpdateChecksumVerifier +
+                       AppUpdateManifestVerifier, UpdateCodeSignatureVerifier, UpdateArchiveValidator,
+                       UpdateInstaller, UpdateSessionDelegate, AppUpdateManager, AppUpdateManager+Pipeline)
+  CCXAnnotate/         AnnotationDocument, AnnotationInteractionEngine (shared Snip/Pin interactive state machine),
+                       AnnotationRenderer, BrushCursorCache, ShortcutCheatSheetView (modal '?' Liquid Glass panel),
+                       Models/ (AnnotationModels, AnnotationGeometry), Mosaic/ (MosaicImageCache, MosaicFilterKernels),
+                       Toolbar/ (AnnotationActionToolbar, AnnotationToolbarControls)
+  CCXCapture/          ScreenSnapshotEngine (ScreenCaptureKit 15.0 + 26.0 HDR), Detection/ (SmartElementDetector,
+                       WindowListScanner, OverlayCardClusterer, AXElementReader, AXOverlayCardExtractor, AXQueryWorker),
+                       Overlay/ (SnipOverlayController + Export, SnipOverlayView + Annotation/Chrome/Hover/Keyboard),
+                       Scroll/ (ScrollCaptureEngine, ScrollCaptureController, ScrollCapturePanels, ScrollCaptureControls,
+                       ScrollFrameBuffer, ScrollRegionAnalyzer, ScrollAlignmentSolver, ScrollImageStitcher),
+                       WindowCornerMaskExtractor (+Patches), SelectionStateMachine, SnipCoordinator,
+                       AnnotationCanvasView, PixelMagnifierView, CaptureModels
+  CCXPin/              Panel/ (PinPanel + Shortcuts, PinContentView + Interaction, PinAuxiliaryViews,
+                       PinSelectableTextView), Annotation/ (PinAnnotationController + InlineText/Input),
+                       PinManager (screen rescue + LIFO reopen with 5-item FIFO eviction), PinModel, PinLayout,
+                       PinCornerAnalyzer
+  CCXRecord/           ScreenRecordingEngine (SCStream), VideoRecordingWriter (AVAssetWriter/VideoToolbox + dedicated
+                       audioQueue), GifRecordingEncoder + StreamingGifWriter (pure-Swift streaming GIF89a over unlinked
+                       F_NOCACHE 0600 spool), AudioSampleMixer (vDSP-accelerated mix + RMS meter), RecordingTimeline,
+                       RecordingFrameAdjuster, RecordingModels, RecordingFileSecurity,
+                       HUD/ (RecordingBorderPanel, RecordingControlPanel, RecordingHUDControls, MicLevelMeterView),
+                       Coordinator/ (RecordingCoordinator + Capture/Input)
 scripts/
-  build-and-run.sh     Generates CCX.xcodeproj, signs, builds, installs /Applications/CCX.app, launches
-  bump-version.sh      Updates MARKETING_VERSION (patch|minor|major|X.Y.Z) in project.yml (0644)
-  package-release.sh   Builds signed Universal Binary with Hardened Runtime, verifies bundle, emits DMG/ZIP + SHA256SUMS.txt
+  build-and-run.sh     Generates CCX.xcodeproj, signs, builds, installs /Applications/CCX.app, launches (global EXIT trap)
+  bump-version.sh      Updates MARKETING_VERSION (patch|minor|major|canonical X.Y.Z) in project.yml (0644)
+  package-release.sh   Builds signed Universal Binary with Hardened Runtime, verifies bundle/spctl/post-staple codesign,
+                       emits DMG/ZIP + SHA256SUMS.txt + optional Ed25519 SHA256SUMS.txt.sig
   check-secrets.sh     Audits tracked files (--all), staged changes (--staged), or pushed commits (--push) for secrets/local config
-  verify-all.sh        One-command local check: secrets audit, shell lint, git diff --check, 5-package tests, optional --build
+  verify-all.sh        One-command local check: secrets audit, shell lint, git diff --check, 5-package tests, optional --build (Release + CCXTests)
   generate-icons.py    Generates app icon assets into App/Assets.xcassets
 .githooks/
   pre-commit           Runs scripts/check-secrets.sh --staged
@@ -123,7 +140,11 @@ scripts/
 
 - **ScreenCaptureKit only for pixel capture**: Never call `CGWindowListCreateImage*` or `CGDisplayCreateImage` (marked `SCREEN_CAPTURE_OBSOLETE(..., 15.0)` in `MacOSX27.2.sdk`). `CGWindowListCopyWindowInfo` remains valid for Z-order window metadata and `CGWindowID` -> `SCWindow` matching.
 - **No iOS-only ScreenCaptureKit APIs**: Do not reference `SCVideoEffectOutput` (unavailable on macOS).
-- **Zero-copy GPU pipelines & hardware recording**: Route `SCStream` `IOSurface`-backed `CVPixelBuffer` frames directly into `AVAssetWriter` (VideoToolbox) with `RecordingTimeline` PTS offset shifting for true pause/resume, avoiding CPU frame readbacks on hot paths. Keep GIF export memory-bounded via native `ImageIO` (`GifRecordingEncoder`) with zero third-party runtime dependencies.
+- **Zero-copy GPU pipelines & hardware recording**: Route `SCStream` `IOSurface`-backed `CVPixelBuffer` frames directly into `AVAssetWriter` (VideoToolbox) with `RecordingTimeline` PTS offset shifting for true pause/resume and a dedicated `audioQueue` for vDSP audio mixing, avoiding CPU frame readbacks on hot paths. Keep GIF export memory-bounded via pure-Swift streaming `GIF89a` (`StreamingGifWriter` + `GifRecordingEncoder` over an unlinked `F_NOCACHE` `0600` spool) with zero third-party runtime dependencies.
+- **Shared Core Primitives & Swift 6 Strict Concurrency**:
+  - Use `PrivateFileSecurity` for all private directory/file creation, symlink checks, permission tightening, reading, removal, and atomic writes (never introduce ad-hoc path-based `lstat` + `chmod` / `unlink` sequences).
+  - Use `CCXLiquidGlassSurface` / `.ccxGlassSurface(...)` for AppKit and SwiftUI glass surfaces and hairline dividers instead of duplicating `#available(macOS 26.0, *)` `NSGlassEffectView` / `NSVisualEffectView` boilerplate.
+  - Use `TeardownBag` (`OSAllocatedUnfairLock`-backed) for synchronous `deinit` cleanup on `@MainActor` classes and `UncheckedSendableBox` when bridging non-Sendable system objects across verified isolation boundaries — keep `nonisolated(unsafe)` at zero across `App/` and `Packages/*/Sources/` and keep individual source files under 800 LOC.
 - **Non-blocking UI element detection**: Always run `AXUIElementCopyElementAtPosition` on a throttled/debounced background queue with timeout fallback to window bounds so 120Hz overlay tracking never stalls on Chromium/Electron apps.
 - **Global hotkeys without TCC friction**: Use Carbon `RegisterEventHotKey` for core shortcuts; keep `CGEventTap` optional and gated on Accessibility trust.
 - **UI & Localization Guardrails**:
@@ -132,7 +153,7 @@ scripts/
 - **Security & Secret Hygiene Guardrails**:
   - Enable local hooks once per clone via `git config core.hooksPath .githooks` so `pre-commit` and `pre-push` automatically run `scripts/check-secrets.sh`.
   - Never commit `.env`, `Config/LocalSigning.xcconfig`, signing keys/certificates, hardcoded credentials, or local macOS home paths; audit anytime with `./scripts/check-secrets.sh --all`.
-  - Run `./scripts/verify-all.sh` (or `./scripts/verify-all.sh --build` for full Release compilation) before handing off changes.
+  - Run `./scripts/verify-all.sh` (or `./scripts/verify-all.sh --build` for full Release compilation + `CCXTests` host unit tests) before handing off changes.
 - **Language & repository discipline**:
   - Keep all code comments, repository documentation, and commit messages in English (localized UI strings belong only in localization resources).
   - Do not add GitHub Actions workflows unless explicitly requested; run tests, linting, and builds locally.
