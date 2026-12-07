@@ -223,9 +223,9 @@ extension MosaicImageCache {
             width: roi.width,
             height: roi.height
         )
-        if let masked = gpuBlurCIImage(radius: radius) {
-            if let gpuROI = Self.sharedCIContext.createCGImage(masked, from: roiExtentCI, format: .RGBA8, colorSpace: rgbColorSpace)
-                ?? Self.sharedCIContext.createCGImage(masked, from: roiExtentCI) {
+        if let masked = gpuBlurCIImage(radius: radius), let context = Self.sharedCIContext {
+            if let gpuROI = context.createCGImage(masked, from: roiExtentCI, format: .RGBA8, colorSpace: rgbColorSpace)
+                ?? context.createCGImage(masked, from: roiExtentCI) {
                 return MosaicFilteredSurface(image: gpuROI, pixelOrigin: roi.origin, fullImageSize: fullSize)
             }
         }
@@ -284,10 +284,10 @@ extension MosaicImageCache {
     }
 
     internal func gpuBlurredImage(radius: CGFloat) -> CGImage? {
-        guard let masked = gpuBlurCIImage(radius: radius) else { return nil }
+        guard let masked = gpuBlurCIImage(radius: radius), let context = Self.sharedCIContext else { return nil }
         let extent = ensureCISource().extent
-        return Self.sharedCIContext.createCGImage(masked, from: extent, format: .RGBA8, colorSpace: rgbColorSpace)
-            ?? Self.sharedCIContext.createCGImage(masked, from: extent)
+        return context.createCGImage(masked, from: extent, format: .RGBA8, colorSpace: rgbColorSpace)
+            ?? context.createCGImage(masked, from: extent)
     }
 
     internal func cpuBlurredImage(radius: CGFloat) -> CGImage? {

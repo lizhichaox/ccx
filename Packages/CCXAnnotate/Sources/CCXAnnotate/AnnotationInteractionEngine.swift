@@ -161,34 +161,13 @@ public enum AnnotationInteractionHelpers {
         minDistance: CGFloat = 2.5
     ) -> CGRect? {
         guard point.x.isFinite, point.y.isFinite, var draft = document.draft else { return nil }
-        // Detach `document.draft` and swap in `[]` before mutating `points` so the backing
-        // buffer retains a reference count of 1 and appends in place in amortized O(1).
-        switch draft.kind {
-        case var .pen(points):
-            document.draft = nil
-            draft.kind = .pen([])
-            let prevTail = points.last
-            let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
-            let appended = AnnotationItem.appendPointInPlace(point, to: &points, minDistance: minDistance)
-            draft.kind = .pen(points)
-            document.draft = draft
-            guard appended else { return nil }
-            return freehandSegmentDirtyRect(prevPrev, prevTail, point, strokeWidth: draft.style.size.lineWidth)
-
-        case var .highlighter(points):
-            document.draft = nil
-            draft.kind = .highlighter([])
-            let prevTail = points.last
-            let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
-            let appended = AnnotationItem.appendPointInPlace(point, to: &points, minDistance: minDistance)
-            draft.kind = .highlighter(points)
-            document.draft = draft
-            guard appended else { return nil }
-            return freehandSegmentDirtyRect(prevPrev, prevTail, point, strokeWidth: draft.style.size.highlighterWidth)
-
-        case .rectangle, .ellipse, .arrow, .mosaic, .text, .counter:
-            return nil
-        }
+        // Detach `document.draft` before mutating the polyline so its backing buffer retains
+        // unique CoW ownership (refcount 1) and updates `cachedPolylineBounds` in O(1).
+        document.draft = nil
+        let result = draft.appendFreehandPointInPlace(point, minDistance: minDistance)
+        document.draft = draft
+        guard let result, result.appended else { return nil }
+        return freehandSegmentDirtyRect(result.prevPrev, result.prevTail, point, strokeWidth: result.strokeWidth)
     }
 
     /// Resolves progressive Escape-key behavior across Snip and Pin annotation sessions.

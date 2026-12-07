@@ -2342,25 +2342,25 @@ struct CCXAnnotateTests {
         #expect(tightROICache.roiCachedVariantCount >= 2 && tightROICache.roiCachedVariantCount < 16)
         #expect(tightROICache.residentByteCount <= 1_200_000)
 
-        // 4. filteredSurface reuses an already-cached full-image cache[key] on roiCache miss without recomputing.
+        // 4. Transitioning setActiveRegion into ROI mode evicts stale full-display variants and cachedBaseRGBA
+        //    so shrinking a full-screen selection reclaims large display buffers immediately.
         let reuseCache = MosaicImageCache(baseImage: opaqueRGBA, knownOpaque: true)
-        let cachedFull = try #require(reuseCache.filteredImage(mode: .pixelate, size: .medium, backingScale: 2))
+        _ = try #require(reuseCache.filteredImage(mode: .pixelate, size: .medium, backingScale: 2))
         #expect(reuseCache.fullImageCachedVariantCount == 1)
+        #expect(reuseCache.hasCachedBaseRGBAForTesting)
         reuseCache.setActiveRegion(localRect: CGRect(x: 40, y: 40, width: 60, height: 50), screenSize: screenSize)
+        #expect(reuseCache.fullImageCachedVariantCount == 0)
+        #expect(!reuseCache.hasCachedBaseRGBAForTesting)
         #expect(reuseCache.roiCachedVariantCount == 0)
+        #expect(reuseCache.residentByteCount == 0)
 
-        let reusedSurface = try #require(reuseCache.filteredSurface(mode: .pixelate, size: .medium, backingScale: 2))
-        #expect(reusedSurface.image === cachedFull)
-        #expect(reusedSurface.pixelOrigin == .zero)
-        #expect(reuseCache.roiCachedVariantCount == 0)
-
-        // A different uncached key computes an ROI tile normally.
-        let freshROI = try #require(reuseCache.filteredSurface(mode: .pixelate, size: .large, backingScale: 2))
+        let freshROI = try #require(reuseCache.filteredSurface(mode: .pixelate, size: .medium, backingScale: 2))
         #expect(freshROI.image.width < width / 2)
         #expect(reuseCache.roiCachedVariantCount == 1)
+        #expect(reuseCache.fullImageCachedVariantCount == 0)
 
-        // 5. maxBaseRGBACacheBytes is 96 MiB and default budget covers >64 MiB (6K 81.4 MB / 4K More Space 92.2 MB)
-        //    without re-rasterizing the base image on every slider step.
+        // 5. maxBaseRGBACacheBytes is 96 MiB and 6K full-display cache keeps 2 variants simultaneously
+        //    without thrashing by dropping cachedBaseRGBA once 2 variants occupy the 192 MiB budget.
         #expect(MosaicImageCache.maxBaseRGBACacheBytes == 96 * 1024 * 1024)
         #expect(MosaicImageCache.defaultMaxCachedBytes >= 192 * 1024 * 1024)
 
@@ -2379,10 +2379,16 @@ struct CCXAnnotateTests {
         largeCtx.fill(CGRect(x: 0, y: 0, width: largeW, height: largeH))
         let image6K = try #require(largeCtx.makeImage())
         let cache6K = MosaicImageCache(baseImage: image6K, knownOpaque: true)
-        #expect(cache6K.filteredImage(mode: .pixelate, size: .small, backingScale: 1) != nil)
-        #expect(cache6K.filteredImage(mode: .pixelate, size: .large, backingScale: 1) != nil)
+        let small6K = try #require(cache6K.filteredImage(mode: .pixelate, size: .small, backingScale: 1))
+        let large6K = try #require(cache6K.filteredImage(mode: .pixelate, size: .large, backingScale: 1))
         #expect(cache6K.baseRasterizationCount == 1)
+        #expect(cache6K.fullImageCachedVariantCount == 2)
+        #expect(!cache6K.hasCachedBaseRGBAForTesting)
         #expect(cache6K.residentByteCount <= MosaicImageCache.defaultMaxCachedBytes)
+        // Re-fetching both variants hits the exact cached CGImages with zero thrashing.
+        #expect(cache6K.filteredImage(mode: .pixelate, size: .small, backingScale: 1) === small6K)
+        #expect(cache6K.filteredImage(mode: .pixelate, size: .large, backingScale: 1) === large6K)
+        #expect(cache6K.baseRasterizationCount == 1)
         cache6K.clear()
 
         // 6. Deallocating one cache instance after GPU blur leaves another active cache intact and responsive.
@@ -2826,5 +2832,85 @@ struct CCXAnnotateTests {
         let attrs = AnnotationItem.textAttributes(color: .white, fontSize: 16)
         let style = try #require(attrs[.paragraphStyle] as? NSParagraphStyle)
         #expect(style.lineBreakMode == .byWordWrapping)
+    }
+
+    @Test func clearSharedGPUCachesAvoidsLazyInitClearTextMeasureCacheAndCachedPolylineBounds() throws {
+        // 1. clearSharedGPUCaches() never initializes Metal/CIContext lazily when uninitialized,
+        //    and safely clears caches once initialized without breaking subsequent GPU blurs.
+        let previousSnapshot = MosaicImageCache.resetSharedCIContextForTesting()
+        defer {
+            MosaicImageCache.restoreSharedCIContextForTesting(previousSnapshot)
+        }
+        #expect(!MosaicImageCache.hasInitializedSharedCIContextForTesting)
+        #expect(MosaicImageCache.sharedGPUCacheClearCountForTesting == 0)
+        MosaicImageCache.clearSharedGPUCaches()
+        #expect(!MosaicImageCache.hasInitializedSharedCIContextForTesting)
+        #expect(MosaicImageCache.sharedGPUCacheClearCountForTesting == 0)
+
+        let ctx = try #require(CGContext(
+            data: nil,
+            width: 64,
+            height: 64,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(red: 0.2, green: 0.6, blue: 0.9, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        let img = try #require(ctx.makeImage())
+        let blurCache = MosaicImageCache(baseImage: img, knownOpaque: true)
+        #expect(blurCache.filteredImage(mode: .blur, size: .medium, backingScale: 1) != nil)
+        #expect(MosaicImageCache.hasInitializedSharedCIContextForTesting)
+        MosaicImageCache.clearSharedGPUCaches()
+        #expect(MosaicImageCache.hasInitializedSharedCIContextForTesting)
+        #expect(MosaicImageCache.sharedGPUCacheClearCountForTesting == 1)
+        #expect(blurCache.filteredImage(mode: .blur, size: .large, backingScale: 1) != nil)
+
+        // 2. Public AnnotationItem.clearTextMeasureCache() wipes verbatim cached strings.
+        _ = AnnotationItem.textBoundingBox(origin: CGPoint(x: 10, y: 100), content: "Sensitive Token 1234", fontSize: 16)
+        #expect(AnnotationItem.textMeasureCacheCountForTesting > 0)
+        #expect(AnnotationItem.textMeasureCacheBytesForTesting > 0)
+        AnnotationItem.clearTextMeasureCache()
+        #expect(AnnotationItem.textMeasureCacheCountForTesting == 0)
+        #expect(AnnotationItem.textMeasureCacheBytesForTesting == 0)
+
+        // 3. Cached polyline boundingBox stays exact across init, kind mutation, incremental freehand appends,
+        //    translation, and sanitization (including empty / NaN polylines).
+        let emptyPen = AnnotationItem(kind: .pen([]), style: AnnotationStyle())
+        #expect(emptyPen.cachedPolylineBounds == nil)
+        #expect(emptyPen.boundingBox == .zero)
+
+        let doc = AnnotationDocument()
+        doc.draft = AnnotationItem(kind: .pen([]), style: AnnotationStyle())
+        _ = AnnotationInteractionHelpers.appendFreehandPoint(CGPoint(x: 50, y: 80), to: doc)
+        #expect(doc.draft?.boundingBox == CGRect(x: 50, y: 80, width: 0, height: 0))
+        _ = AnnotationInteractionHelpers.appendFreehandPoint(CGPoint(x: 20, y: 140), to: doc)
+        #expect(doc.draft?.boundingBox == CGRect(x: 20, y: 80, width: 30, height: 60))
+        _ = AnnotationInteractionHelpers.appendFreehandPoint(CGPoint(x: 95, y: 40), to: doc)
+        #expect(doc.draft?.boundingBox == CGRect(x: 20, y: 40, width: 75, height: 100))
+
+        let committed = try #require(doc.draft)
+        let moved = committed.translated(by: CGSize(width: 10, height: -15))
+        #expect(moved.boundingBox == CGRect(x: 30, y: 25, width: 75, height: 100))
+        #expect(moved.cachedPolylineBounds == CGRect(x: 30, y: 25, width: 75, height: 100))
+
+        // Highlighter incremental append + direct kind replacement update cached bounds cleanly.
+        doc.draft = AnnotationItem(kind: .highlighter([CGPoint(x: 100, y: 200)]), style: AnnotationStyle())
+        _ = AnnotationInteractionHelpers.appendFreehandPoint(CGPoint(x: 140, y: 230), to: doc)
+        #expect(doc.draft?.boundingBox == CGRect(x: 100, y: 200, width: 40, height: 30))
+
+        var mutated = committed
+        mutated.kind = .pen([CGPoint(x: 5, y: 6), CGPoint(x: 15, y: 26)])
+        #expect(mutated.boundingBox == CGRect(x: 5, y: 6, width: 10, height: 20))
+        mutated.kind = .rectangle(CGRect(x: 1, y: 2, width: 3, height: 4))
+        #expect(mutated.cachedPolylineBounds == nil)
+        #expect(mutated.boundingBox == CGRect(x: 1, y: 2, width: 3, height: 4))
+
+        // Sanitization capping > maxPolylinePoints recomputes bounds for the truncated prefix.
+        var longPoints = (0..<AnnotationItem.maxPolylinePoints).map { CGPoint(x: CGFloat($0), y: 10) }
+        longPoints.append(CGPoint(x: 99_999, y: 500))
+        let capped = AnnotationItem(kind: .pen(longPoints), style: AnnotationStyle()).sanitized()
+        #expect(capped.boundingBox == CGRect(x: 0, y: 10, width: CGFloat(AnnotationItem.maxPolylinePoints - 1), height: 0))
     }
 }

@@ -474,11 +474,22 @@ public enum AnnotationKind: Equatable, Sendable {
 /// A single non-destructive annotation item stored in `AnnotationDocument`.
 public struct AnnotationItem: Identifiable, Equatable, Sendable {
     public let id: UUID
-    public var kind: AnnotationKind
+    private var _kind: AnnotationKind
+    /// Cached finite bounding box for `.pen` and `.highlighter` polylines (`nil` for non-polyline
+    /// kinds or polylines without finite points), kept in sync across mutations for O(1) `boundingBox`.
+    internal private(set) var cachedPolylineBounds: CGRect?
     public var style: AnnotationStyle
     /// Optional word-wrap width (in AppKit points) captured from the live inline text editor so
     /// committed rendering and hit-testing wrap identically to editing instead of expanding to 640pt.
     public var textMaxWidth: CGFloat?
+
+    public var kind: AnnotationKind {
+        get { _kind }
+        set {
+            _kind = newValue
+            cachedPolylineBounds = Self.computePolylineBounds(for: newValue)
+        }
+    }
 
     public init(
         id: UUID = UUID(),
@@ -487,8 +498,75 @@ public struct AnnotationItem: Identifiable, Equatable, Sendable {
         textMaxWidth: CGFloat? = nil
     ) {
         self.id = id
-        self.kind = kind
+        self._kind = kind
+        self.cachedPolylineBounds = Self.computePolylineBounds(for: kind)
         self.style = style
         self.textMaxWidth = textMaxWidth
+    }
+
+    public static func == (lhs: AnnotationItem, rhs: AnnotationItem) -> Bool {
+        lhs.id == rhs.id
+            && lhs._kind == rhs._kind
+            && lhs.style == rhs.style
+            && lhs.textMaxWidth == rhs.textMaxWidth
+    }
+
+    internal mutating func setKind(_ newKind: AnnotationKind, precomputedPolylineBounds: CGRect?) {
+        _kind = newKind
+        cachedPolylineBounds = precomputedPolylineBounds
+    }
+
+    /// Appends `point` in-place to a `.pen` or `.highlighter` item while preserving unique CoW
+    /// array ownership and updating `cachedPolylineBounds` in O(1).
+    internal mutating func appendFreehandPointInPlace(
+        _ point: CGPoint,
+        minDistance: CGFloat
+    ) -> (appended: Bool, prevPrev: CGPoint?, prevTail: CGPoint?, strokeWidth: CGFloat)? {
+        switch _kind {
+        case var .pen(points):
+            let prevBounds = cachedPolylineBounds
+            let wasEmpty = points.isEmpty
+            _kind = .pen([])
+            let prevTail = points.last
+            let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
+            let appended = Self.appendPointInPlace(point, to: &points, minDistance: minDistance)
+            let nextBounds: CGRect?
+            if !appended {
+                nextBounds = prevBounds
+            } else if wasEmpty {
+                nextBounds = CGRect(origin: point, size: .zero)
+            } else if let prevBounds {
+                nextBounds = Self.expandedPolylineBounds(prevBounds, with: point)
+            } else {
+                nextBounds = Self.computePolylineBounds(for: .pen(points))
+            }
+            _kind = .pen(points)
+            cachedPolylineBounds = nextBounds
+            return (appended, prevPrev, prevTail, style.size.lineWidth)
+
+        case var .highlighter(points):
+            let prevBounds = cachedPolylineBounds
+            let wasEmpty = points.isEmpty
+            _kind = .highlighter([])
+            let prevTail = points.last
+            let prevPrev = points.count >= 2 ? points[points.count - 2] : prevTail
+            let appended = Self.appendPointInPlace(point, to: &points, minDistance: minDistance)
+            let nextBounds: CGRect?
+            if !appended {
+                nextBounds = prevBounds
+            } else if wasEmpty {
+                nextBounds = CGRect(origin: point, size: .zero)
+            } else if let prevBounds {
+                nextBounds = Self.expandedPolylineBounds(prevBounds, with: point)
+            } else {
+                nextBounds = Self.computePolylineBounds(for: .highlighter(points))
+            }
+            _kind = .highlighter(points)
+            cachedPolylineBounds = nextBounds
+            return (appended, prevPrev, prevTail, style.size.highlighterWidth)
+
+        case .rectangle, .ellipse, .arrow, .mosaic, .text, .counter:
+            return nil
+        }
     }
 }

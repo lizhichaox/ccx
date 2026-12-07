@@ -276,7 +276,8 @@ public enum AnnotationRenderer {
         pixelCropRect: CGRect,
         screenSize: CGSize,
         document: AnnotationDocument,
-        mosaicCache: MosaicImageCache?
+        mosaicCache: MosaicImageCache?,
+        postProcessContext: ((CGContext) -> Void)? = nil
     ) -> CGImage? {
         guard !pixelCropRect.isNull,
               !pixelCropRect.isInfinite,
@@ -395,6 +396,7 @@ public enum AnnotationRenderer {
             context.restoreGState()
         }
 
+        postProcessContext?(context)
         return context.makeImage()
     }
 

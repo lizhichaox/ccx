@@ -42,13 +42,48 @@ public final class MosaicImageCache {
 
     internal static let frostedVeilColor = CIColor(red: 0.557, green: 0.600, blue: 0.659, alpha: 0.08)
 
-    internal static let sharedCIContext: CIContext = {
-        // Prefer Metal GPU context; CPU fallbacks handle headless sandboxes where createCGImage returns nil.
-        if let device = MTLCreateSystemDefaultDevice() {
-            return CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+    private static var didInitializeSharedCIContext = false
+    private static var sharedCIContextStorage: CIContext?
+    internal static var hasInitializedSharedCIContextForTesting: Bool { didInitializeSharedCIContext }
+    internal static var sharedGPUCacheClearCountForTesting = 0
+
+    internal static var sharedCIContext: CIContext? {
+        if didInitializeSharedCIContext {
+            return sharedCIContextStorage
         }
-        return CIContext(options: [.cacheIntermediates: false])
-    }()
+        didInitializeSharedCIContext = true
+        // Prefer Metal GPU context; CPU fallbacks handle headless sandboxes where CIContext returns nil.
+        let created: CIContext?
+        if let device = MTLCreateSystemDefaultDevice() {
+            created = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
+        } else {
+            created = CIContext(options: [.cacheIntermediates: false])
+        }
+        sharedCIContextStorage = created
+        return created
+    }
+
+    internal static func resetSharedCIContextForTesting() -> (didInit: Bool, context: CIContext?, clearCount: Int) {
+        let previous = (didInitializeSharedCIContext, sharedCIContextStorage, sharedGPUCacheClearCountForTesting)
+        didInitializeSharedCIContext = false
+        sharedCIContextStorage = nil
+        sharedGPUCacheClearCountForTesting = 0
+        return previous
+    }
+
+    internal static func restoreSharedCIContextForTesting(_ snapshot: (didInit: Bool, context: CIContext?, clearCount: Int)) {
+        didInitializeSharedCIContext = snapshot.didInit
+        sharedCIContextStorage = snapshot.context
+        sharedGPUCacheClearCountForTesting = snapshot.clearCount
+    }
+
+    /// Flushes CoreImage/Metal intermediate GPU caches if the shared `CIContext` was already created.
+    /// Never initializes Metal or CoreImage lazily when no GPU blur has been rendered yet.
+    public static func clearSharedGPUCaches() {
+        guard didInitializeSharedCIContext else { return }
+        sharedGPUCacheClearCountForTesting += 1
+        sharedCIContextStorage?.clearCaches()
+    }
 
     public let baseImage: CGImage
     public let knownOpaque: Bool
@@ -63,6 +98,7 @@ public final class MosaicImageCache {
     internal var roiCachedVariantCount: Int { roiCache.count }
     internal var cachedByteCount: Int { totalCachedBytes + totalROICachedBytes }
     internal var residentByteCount: Int { totalCachedBytes + totalROICachedBytes + (cachedBaseRGBA?.count ?? 0) }
+    internal var hasCachedBaseRGBAForTesting: Bool { cachedBaseRGBA != nil }
     private var cache: [CacheKey: CGImage] = [:]
     private var variantBytes: [CacheKey: Int] = [:]
     private var totalCachedBytes = 0
@@ -100,14 +136,18 @@ public final class MosaicImageCache {
     /// Leaves the process-wide `sharedCIContext` intact (already configured with `.cacheIntermediates: false`)
     /// so closing one pin or overlay never flushes Metal caches for other active sessions.
     public func clear() {
-        cache.removeAll()
-        variantBytes.removeAll()
-        accessOrder.removeAll()
-        totalCachedBytes = 0
+        clearFullImageCache()
         clearROICache()
         activeROIRect = nil
         cachedBaseRGBA = nil
         ciSourceStorage = nil
+    }
+
+    private func clearFullImageCache() {
+        cache.removeAll()
+        variantBytes.removeAll()
+        accessOrder.removeAll()
+        totalCachedBytes = 0
     }
 
     private func clearROICache() {
@@ -170,6 +210,10 @@ public final class MosaicImageCache {
             let rightOK = rightGap >= 16 || existingROI.maxX >= CGFloat(fullW)
             let bottomOK = bottomGap >= 16 || existingROI.maxY >= CGFloat(fullH)
             if leftOK && topOK && rightOK && bottomOK {
+                if !cache.isEmpty || cachedBaseRGBA != nil {
+                    clearFullImageCache()
+                    cachedBaseRGBA = nil
+                }
                 return
             }
         }
@@ -184,6 +228,13 @@ public final class MosaicImageCache {
             }
             return
         }
+
+        // Entering or updating ROI mode: evict full-display filtered images and rasterized base RGBA
+        // so shrinking a full-screen selection to a small ROI reclaims large display buffers promptly.
+        if !cache.isEmpty {
+            clearFullImageCache()
+        }
+        cachedBaseRGBA = nil
 
         guard activeROIRect != expanded else { return }
         activeROIRect = expanded
@@ -286,16 +337,25 @@ public final class MosaicImageCache {
         while roiCache.count > Self.maxROICachedVariants, let evictedROI = roiAccessOrder.first {
             evictROIKey(evictedROI)
         }
-        let baseBytes = cachedBaseRGBA?.count ?? 0
-        while cache.count + roiCache.count > 1,
-              (totalCachedBytes + totalROICachedBytes + baseBytes) > maxCachedBytes
-        {
-            if preferEvictingROI, let evictedROI = roiAccessOrder.first {
-                evictROIKey(evictedROI)
-            } else if let evicted = accessOrder.first {
-                evictFullImageKey(evicted)
-            } else if let evictedROI = roiAccessOrder.first {
-                evictROIKey(evictedROI)
+        while (totalCachedBytes + totalROICachedBytes + (cachedBaseRGBA?.count ?? 0)) > maxCachedBytes {
+            // Drop `cachedBaseRGBA` before evicting variants below 2 so 6K full-display sessions
+            // can keep at least 2 filtered variants resident simultaneously without thrashing.
+            if cachedBaseRGBA != nil && (cache.count + roiCache.count) <= 2 {
+                cachedBaseRGBA = nil
+                continue
+            }
+            if cache.count + roiCache.count > 1 {
+                if preferEvictingROI, let evictedROI = roiAccessOrder.first {
+                    evictROIKey(evictedROI)
+                } else if let evicted = accessOrder.first {
+                    evictFullImageKey(evicted)
+                } else if let evictedROI = roiAccessOrder.first {
+                    evictROIKey(evictedROI)
+                } else {
+                    break
+                }
+            } else if cachedBaseRGBA != nil {
+                cachedBaseRGBA = nil
             } else {
                 break
             }
@@ -430,7 +490,8 @@ public final class MosaicImageCache {
         }
         baseRasterizationCount += 1
         let baseCacheLimit = min(Self.maxBaseRGBACacheBytes, maxCachedBytes / 2)
-        if dims.byteCount <= baseCacheLimit {
+        if dims.byteCount <= baseCacheLimit,
+           (totalCachedBytes + totalROICachedBytes + dims.byteCount) <= maxCachedBytes || (cache.count + roiCache.count) < 2 {
             cachedBaseRGBA = rendered
         }
         return rendered

@@ -52,8 +52,8 @@ extension AnnotationItem {
                 width: width,
                 height: height
             )
-        case let .pen(points), let .highlighter(points):
-            return Self.polylineBounds(points)
+        case .pen, .highlighter:
+            return cachedPolylineBounds ?? .zero
         case let .text(origin, content):
             return Self.textBoundingBox(
                 origin: origin,
@@ -203,14 +203,22 @@ extension AnnotationItem {
                 return (next.x.isFinite && next.y.isFinite) ? next : nil
             }
             guard moved.count == points.count else { return self }
-            copy.kind = .pen(moved)
+            let shiftedBounds = cachedPolylineBounds.flatMap { box -> CGRect? in
+                let shifted = box.offsetBy(dx: delta.width, dy: delta.height)
+                return Self.isFiniteRect(shifted) ? shifted : nil
+            } ?? Self.polylineBoundsOrNil(moved)
+            copy.setKind(.pen(moved), precomputedPolylineBounds: shiftedBounds)
         case let .highlighter(points):
             let moved = points.compactMap { pt -> CGPoint? in
                 let next = CGPoint(x: pt.x + delta.width, y: pt.y + delta.height)
                 return (next.x.isFinite && next.y.isFinite) ? next : nil
             }
             guard moved.count == points.count else { return self }
-            copy.kind = .highlighter(moved)
+            let shiftedBounds = cachedPolylineBounds.flatMap { box -> CGRect? in
+                let shifted = box.offsetBy(dx: delta.width, dy: delta.height)
+                return Self.isFiniteRect(shifted) ? shifted : nil
+            } ?? Self.polylineBoundsOrNil(moved)
+            copy.setKind(.highlighter(moved), precomputedPolylineBounds: shiftedBounds)
         case let .mosaic(rect, mode):
             guard Self.isFiniteRect(rect) else { return self }
             let moved = rect.offsetBy(dx: delta.width, dy: delta.height)
@@ -558,12 +566,17 @@ extension AnnotationItem {
         textMeasureCache.withLock { $0.totalKeyBytes }
     }
 
-    internal static func clearTextMeasureCacheForTesting() {
+    /// Wipes all cached text measurements (including verbatim user annotation strings) from the LRU cache.
+    public static func clearTextMeasureCache() {
         textMeasureCache.withLock { state in
             state.sizes.removeAll()
             state.order.removeAll()
             state.totalKeyBytes = 0
         }
+    }
+
+    internal static func clearTextMeasureCacheForTesting() {
+        clearTextMeasureCache()
     }
 
     /// Computes AppKit bottom-left bounds for `content` anchored at top-left `origin`.
@@ -668,7 +681,31 @@ extension AnnotationItem {
         }
     }
 
-    private static func polylineBounds(_ points: [CGPoint]) -> CGRect {
+    internal static func computePolylineBounds(for kind: AnnotationKind) -> CGRect? {
+        switch kind {
+        case let .pen(points), let .highlighter(points):
+            return polylineBoundsOrNil(points)
+        case .rectangle, .ellipse, .arrow, .mosaic, .text, .counter:
+            return nil
+        }
+    }
+
+    internal static func expandedPolylineBounds(_ existing: CGRect?, with point: CGPoint) -> CGRect? {
+        guard point.x.isFinite, point.y.isFinite else { return existing }
+        guard let box = existing else {
+            return CGRect(origin: point, size: .zero)
+        }
+        let minX = min(box.minX, point.x)
+        let maxX = max(box.maxX, point.x)
+        let minY = min(box.minY, point.y)
+        let maxY = max(box.maxY, point.y)
+        let width = maxX - minX
+        let height = maxY - minY
+        guard width.isFinite, height.isFinite else { return nil }
+        return CGRect(x: minX, y: minY, width: width, height: height)
+    }
+
+    private static func polylineBoundsOrNil(_ points: [CGPoint]) -> CGRect? {
         var minX: CGFloat = .infinity
         var maxX: CGFloat = -.infinity
         var minY: CGFloat = .infinity
@@ -681,10 +718,10 @@ extension AnnotationItem {
             if p.y < minY { minY = p.y }
             if p.y > maxY { maxY = p.y }
         }
-        guard foundFinite else { return .zero }
+        guard foundFinite else { return nil }
         let width = maxX - minX
         let height = maxY - minY
-        guard width.isFinite, height.isFinite else { return .zero }
+        guard width.isFinite, height.isFinite else { return nil }
         return CGRect(x: minX, y: minY, width: width, height: height)
     }
 
