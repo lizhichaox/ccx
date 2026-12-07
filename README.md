@@ -12,22 +12,22 @@
 ## Core Features
 
 ### 1. Capture (Smart Snip, Scroll Capture & Annotations)
-- **Instant Smart Auto-Detection (`⌃⌘X` & Optional Hotkeys)**: Freezes all displays via ScreenCaptureKit and automatically highlights windows and UI elements with non-blocking Accessibility queries. Customize your global Snip shortcut and optional global shortcuts (**Quick OCR**, **Pin from Clipboard**, **Start/Stop Recording**, **Toggle All Pins**, **Unlock Click-Through**) anytime in **Settings** with real-time macOS system, reserved-shortcut, and internal conflict detection.
+- **Instant Smart Auto-Detection (`⌃⌘X` & Optional Hotkeys)**: Freezes all displays via ScreenCaptureKit and automatically highlights windows and UI elements with non-blocking, per-PID adaptive Accessibility queries. Customize your global Snip shortcut and optional global shortcuts (**Quick OCR**, **Pin from Clipboard**, **Start/Stop Recording**, **Toggle All Pins**, **Unlock Click-Through**) anytime in **Settings** with real-time macOS system, reserved-shortcut, and internal conflict detection.
 - **GPU Pixel Magnifier & Color Picker**: 120Hz GPU-composited pixel loupe with Retina HiDPI / Display P3 support and one-key color copy (`HEX`, `RGB`, `HSL`).
 - **Non-Destructive Annotations**: Rectangle, ellipse, arrow, freehand pen, highlighter, inline text, auto-incrementing step counters, and active-ROI live GPU mosaic/blur with a cursor-anchored dark smoked Liquid Glass floating toolbar (zero stray focus rings), cached zoom-scaled brush cursors (`[` / `]`), undo/redo, progressive `Esc`, and a `?` Liquid Glass shortcut cheat sheet.
-- **Scrolling Capture (`L`)**: Captures tall pages and documents with live preview, pre-copy unchanged-frame rejection, sticky header/sidebar detection, manual or auto-scroll, and memory-bounded stitching inside a dark smoked Liquid Glass HUD.
+- **Scrolling Capture (`L`)**: Captures tall pages and documents with live preview, non-key HUD presentation (preserving document keyboard scrolling), pre-copy unchanged-frame rejection, pooled BGRA buffers, sticky header/sidebar detection, manual or auto-scroll, and memory-bounded stitching inside a dark smoked Liquid Glass HUD.
 - **Fast Local OCR & QR/2D Barcode Detection (`T`)**: On-device Apple Vision Rev 3 recognition (`zh-Hans`, `zh-Hant`, `en-US` unified CJK+Latin model for fast cold starts) with single-pass batched text + QR/2D barcode scanning (skipping eager barcode scans on ultra-tall scroll captures `>3200px` or `>3:1` aspect ratio, with text-only fallback), spatial layout reconstruction (rows, `2.5×` column tab spacing, paragraphs, tight CJK spacing), context-aware full-width→ASCII punctuation normalization for code, logs, URLs, and non-CJK brackets (while preserving CJK prose punctuation), and a persistent spinning progress toast replaced on completion with a concise copied-to-clipboard notice.
 
 ### 2. Pin (Always-on-Top Floating Windows)
 - **Float Across Spaces & Full-Screen Apps**: Pin snips, clipboard images, HEX color swatches, or text snippets as crisp floating `NSPanel`s with automatic screen rescue if a monitor disconnects.
 - **Interactive Controls & Selectable Text**: Smooth GPU-accelerated zoom, 90° rotation, horizontal/vertical flip, opacity adjustment (`⌥+Scroll`), thumbnail collapse, click-through mode (with legible outline and badge even at low opacity), inline re-editable annotations on image pins (with progressive `Esc` discard confirmation and automatic commit on `⌘W`), read-only text selection mode on text pins (`E` / `T` / context menu), a `?` shortcut cheat sheet, and quick LIFO reopening of recently closed pins (`⇧⌘T` on pins or in the menu bar popover, backed by a memory-bounded 5-item FIFO eviction buffer).
-- **Recent Snips & Privacy**: Instant menu bar access to recent captures via lazy thumbnail startup loading in a private user-only cache (`0700`/`0600`), configurable retention (`Keep Last 20`, `Clear After 24h` with background expiration, pure in-memory zero-disk `Clear on Quit`, or `Don't Save`), an optional **Private Clipboard** toggle marking copies with both `org.nspasteboard.TransientType` and `org.nspasteboard.ConcealedType`, and safe history clearing that never erases third-party system clipboard contents.
+- **Recent Snips & Privacy**: Instant menu bar access to recent captures via lazy thumbnail startup loading in a private user-only cache (`0700`/`0600`), configurable retention (`Keep Last 20`, `Clear After 24h` with background expiration of both snip history and temporary pasteboard recordings, pure in-memory zero-disk `Clear on Quit`, or `Don't Save`), an optional **Private Clipboard** toggle marking copies with both `org.nspasteboard.TransientType` and `org.nspasteboard.ConcealedType`, automatic skipping of third-party `ConcealedType`/`TransientType` clipboard items (such as password managers), and safe history clearing that purges cached resources without erasing third-party system clipboard contents.
 
 ### 3. Record (Screen Recording — MP4, MOV & GIF)
-- **Hardware-Accelerated Video & Streaming GIF89a**: Record any region or full display to `MP4` (H.264), `MOV` (HEVC), or zero-dependency streaming `GIF89a` backed by an unlinked `F_NOCACHE` `0600` spool file (keeping finalization peak memory bounded and cancellation responsive) with a dark smoked Liquid Glass HUD, symmetric **Ready ↔ Smart Snip** quick switching preserving the exact selected region (`S`, toolbar Snip button, or global Snip hotkey), optional 3-second countdown (`Return` / `Space` skips straight into recording), adjustable recording border, and live menu bar countdown/timer.
-- **Dual Audio, Live Mic Meter & Pause/Resume**: Optional system audio and microphone narration with real-time vDSP-accelerated mixing, live HUD microphone RMS meter, true pause/resume timeline offsetting, graceful microphone fallback, and partial-recording salvage on display disconnect.
+- **Hardware-Accelerated Video & Streaming GIF89a**: Record any region or full display to `MP4` (H.264), `MOV` (HEVC), or zero-dependency streaming `GIF89a` backed by an unlinked `F_NOCACHE` `0600` spool file (keeping finalization peak memory bounded and cancellation/error handling responsive) with a dark smoked Liquid Glass HUD that resigns key focus during active capture (never stealing keyboard input from the recorded app), symmetric **Ready ↔ Smart Snip** quick switching preserving the exact selected region (`S`, toolbar Snip button, or global Snip hotkey), optional 3-second countdown (`Return` / `Space` skips straight into recording), adjustable recording border, and live menu bar countdown/timer.
+- **Dual Audio, Live Mic Meter & Pause/Resume**: Optional system audio and microphone narration with real-time vDSP-accelerated mixing, live HUD microphone RMS meter, true pause/resume timeline offsetting (releasing microphone capture while paused so the macOS mic indicator turns off and Bluetooth headsets exit HFP/SCO), graceful microphone fallback, and partial-recording salvage on display disconnect.
 - **Dedicated Recordings Folder**: Saves recordings by default to `~/Movies/CCX` (configurable in **Settings** and independent from PNG save locations), with quick-open access from the menu bar popover's **Record** tile and Settings.
-- **Non-Destructive Output & Discard Guards**: Completed recording toolbar with one-click Save (`⌘S`), Reveal in Finder (`⌘R`), Quick Save (`Return` / `⇧⌘S`), and Copy File (`⌘C`). Cancelling the Save As dialog preserves the temporary recording and restores the Completed HUD; discarding a recording once `>= 2s` has been captured or in the Completed state prompts for confirmation before deletion.
+- **Non-Destructive Output & Discard Guards**: Completed recording toolbar with one-click Save (`⌘S`), Reveal in Finder (`⌘R`), Quick Save (`Return` / `⇧⌘S`), and Copy File (`⌘C`). Cancelling the Save As dialog preserves the temporary recording and restores the Completed HUD; discarding a recording once `>= 2s` has been captured or in the Completed state pauses active capture before prompting for confirmation.
 
 ---
 
@@ -41,13 +41,13 @@
 
 ### Verified In-App Updates
 
-- **Seamless Background Updates**: CCX includes a built-in, zero-dependency updater that checks GitHub Releases automatically once per day (toggleable anytime in **Settings → Updates**, with an on-demand **Check** button). When automatic updates are enabled, new releases are pre-downloaded and verified quietly in the background, then installed seamlessly once CCX is completely idle (zero active Pins, captures, recordings, OCR tasks, save dialogs, or windows) or cleanly on disk when you quit — plus an instant zero-wait **Restart** button whenever you want to apply immediately.
+- **Lightweight Check-Only Default Updates (Opt-In Auto-Install)**: CCX includes a built-in, zero-dependency updater that checks GitHub Releases metadata once per day by default (toggleable anytime in **Settings → Updates**, with an on-demand **Check** button) without downloading archives or restarting automatically. Users can click **Update** to download and install on demand, or explicitly opt into **Auto-download & install when idle** so verified releases install seamlessly once CCX is completely idle (zero active Pins, captures, recordings, OCR tasks, save dialogs, or windows) or cleanly on quit. Any uninstalled staging directories in `$TMPDIR/CCXUpdates` are cleaned on quit and counted in **Settings → Resource Usage**.
 - **End-to-End Cryptographic Trust Chain**:
-  - Connects only over HTTPS to an allowlisted set of GitHub Releases hosts and CCX repository release paths (blocking `api.github.com` redirects on asset fetches and failing closed on unparseable host version metadata).
-  - Verifies `SHA256SUMS.txt` using optional fail-closed offline Ed25519 manifest signatures (`SHA256SUMS.txt.sig` via `CryptoKit` `Curve25519`) prior to downloading the `.zip` archive, followed by streaming SHA-256 verification.
+  - Connects only over HTTPS to an allowlisted set of GitHub Releases hosts and CCX repository release paths (restricting `api.github.com` redirects to `/repos/lizhichaox/ccx/`, blocking `api.github.com` redirects on asset/manifest fetches, and failing closed on unparseable host version metadata).
+  - Verifies `SHA256SUMS.txt` using optional fail-closed offline Ed25519 manifest signatures (`SHA256SUMS.txt.sig` via `CryptoKit` `Curve25519`, pinned at build time via `Info.plist` `CCXManifestSigningPublicKey` / `$(CCX_MANIFEST_SIGNING_PUBLIC_KEY)`) prior to downloading the `.zip` archive, followed by streaming SHA-256 verification.
   - Pre-validates `.zip` archives before extraction (strict extra-field allowlist blocking `0x7075` and ZIP64, sorted disjoint Local File Header spans with zero unvalidated slack bytes, APFS NFC/NFD and case-insensitive duplicate path checks, symlink/traversal/setuid checks, and bounded 64 KB streaming DEFLATE bomb verification via Apple `Compression`).
   - Validates the extracted `.app` bundle via Apple's `Security` framework (`SecStaticCodeCheckValidity`): Developer ID certificate chain, matching Bundle ID and Team ID, Hardened Runtime, strict entitlements allowlist (`com.apple.security.device.audio-input` and `com.apple.security.app-sandbox = false` only), trusted secure timestamp, certificate revocation checks (fail-closed when revoked, offline-tolerant when unreachable), and Apple Notarization.
-  - Runs the detached atomic swap helper with a minimal sanitized environment and positional arguments only, verifying staged bundle ownership (`-O`) and `codesign --verify --deep --strict -R` against the strict Developer ID requirement after process exit and before swapping into place.
+  - Runs the detached atomic swap helper with a minimal sanitized environment and positional arguments only, verifying staged bundle ownership (`-O`) and `codesign --verify --deep --strict -R` against the strengthened Developer ID requirement (including expected `CFBundleShortVersionString` and forbidden debug/escape entitlement exclusions) after process exit and before swapping into place.
 
 ---
 
@@ -137,12 +137,12 @@ CCX requests only the macOS permissions required for its three core features:
 | `⌘W` | Close pin (automatically commits any pending inline annotations first) |
 
 ### Screen Recording
-*Shortcuts during Recording/Paused apply when the Recording HUD is focused (or use the optional global Start/Stop Recording hotkey in Settings).*
+*During **Recording / Paused**, CCX resigns HUD key focus so all keyboard input stays in the recorded app; use the HUD buttons, menu bar controls, or the optional global Start/Stop Recording hotkey in Settings.*
 
-| Phase | Shortcuts |
+| Phase | Controls & Shortcuts |
 | --- | --- |
 | **Ready / Countdown** | `Return` or `Space`: Start recording (or skip active `3s` countdown immediately) · `S`, toolbar Snip button, or Snip hotkey (Ready): Switch back to Smart Snip (same region) · `← ↑ → ↓` / `⌥` + Arrows: Nudge / resize · `⌘A`: Full display · `Esc` / `⌘W`: Cancel immediately |
-| **Recording / Paused** | `Space`: Pause / resume · `Return`: Stop & finalize · `Esc` / `⌘W`: Discard (prompts confirmation once `>= 2s` recorded; when HUD is focused) |
+| **Recording / Paused** | HUD buttons or menu bar popover: Pause / resume, Stop & finalize, or Discard (pauses capture before prompting confirmation once `>= 2s` recorded) · Optional global **Record** hotkey stops recording from any app |
 | **Completed** | `Return` or `⇧⌘S`: Quick Save · `⌘C`: Copy file · `⌘S`: Save As dialog (Cancel preserves recording & restores HUD) · `⌘R`: Save & Reveal in Finder · `Esc` / `⌘W`: Discard (with confirmation) |
 
 ---
@@ -184,7 +184,7 @@ See [SECURITY.md](SECURITY.md) for details on what the hooks verify and how to r
 ### Public Release Packaging (Universal Binary + Hardened Runtime)
 ```bash
 # Bump version in project.yml when preparing a release:
-./scripts/bump-version.sh 0.12.0
+./scripts/bump-version.sh 0.12.1
 
 # Build signed Universal Binary (arm64 + x86_64), verify dylibs/codesign/entitlements,
 # and emit dist/CCX-<version>-macOS-universal.{dmg,zip} + dist/SHA256SUMS.txt:
@@ -194,7 +194,9 @@ See [SECURITY.md](SECURITY.md) for details on what the hooks verify and how to r
 ./scripts/package-release.sh --notarize "CCX-Notary"
 ./scripts/package-release.sh --notarize-env
 
-# Optional: also emit an offline Ed25519 signature (dist/SHA256SUMS.txt.sig) using a 0600/0400 local key:
+# Optional: pin CCX_MANIFEST_SIGNING_PUBLIC_KEY in untracked Config/LocalSigning.xcconfig
+# and emit an offline Ed25519 signature (dist/SHA256SUMS.txt.sig) using a 0600/0400 local key
+# (package-release.sh fails closed if the keypair does not match Info.plist):
 ./scripts/package-release.sh --notarize-env --sign-manifest-key ~/.config/ccx/release-ed25519.pem
 ```
 
