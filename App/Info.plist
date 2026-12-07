@@ -43,5 +43,7 @@
 	<string>CCX records system audio when you include it in a screen recording.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>CCX records your microphone when you enable voice narration in a screen recording.</string>
+	<key>CCXManifestSigningPublicKey</key>
+	<string>$(CCX_MANIFEST_SIGNING_PUBLIC_KEY)</string>
 </dict>
 </plist>

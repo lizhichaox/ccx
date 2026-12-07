@@ -245,6 +245,7 @@ final class PinAnnotationController: NSObject {
         let result: CGImage? = (commit && didMutate) ? bakedImage(baseSize: panel.baseSize) : nil
         mosaicCache?.clear()
         mosaicCache = nil
+        MosaicImageCache.clearSharedGPUCaches()
         if document.items.isEmpty {
             document.clear()
             liveBaseImage = nil
@@ -280,6 +281,7 @@ final class PinAnnotationController: NSObject {
         detachAndCloseToolbarPanel(from: panel)
         mosaicCache?.clear()
         mosaicCache = nil
+        MosaicImageCache.clearSharedGPUCaches()
         liveBaseImage = nil
         compressedBaseImagePNG = nil
         hostPanel = nil
@@ -332,8 +334,11 @@ final class PinAnnotationController: NSObject {
     }
 
     func handleParentWindowDidResignKey(for panel: PinPanel) {
-        mosaicCache?.clear()
-        mosaicCache = nil
+        if let cache = mosaicCache {
+            cache.clear()
+            mosaicCache = nil
+            MosaicImageCache.clearSharedGPUCaches()
+        }
         guard isToolbarVisible else { return }
         isCursorOverridePaused = true
         lastMouseCanvasPoint = nil

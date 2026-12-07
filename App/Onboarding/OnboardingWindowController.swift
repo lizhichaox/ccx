@@ -69,7 +69,7 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         snipCombo: HotKeyCombo = .defaultSnip,
         onComplete: @escaping () -> Void,
         onTrySnip: @escaping () -> Void,
-        onRelaunch: @escaping () -> Void = { _ = AppRelauncher.relaunch() },
+        onRelaunch: @escaping () -> Void = {},
         onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
         self.model = permissions

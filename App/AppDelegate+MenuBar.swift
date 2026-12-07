@@ -6,6 +6,48 @@ import CCXRecord
 // MARK: - Pin Actions, Auxiliary Windows & Relaunch
 
 extension AppDelegate {
+    static func makeTerminationRecordingAlert(isActiveRecording: Bool) -> NSAlert {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if isActiveRecording {
+            alert.messageText = CCXL10n.text("Recording in Progress", zh: "正在录屏")
+            alert.informativeText = CCXL10n.text(
+                "Quitting CCX now will discard the active recording.",
+                zh: "现在退出 CCX 将丢弃当前正在录制的内容。"
+            )
+            alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "继续录制"))
+        } else {
+            alert.messageText = CCXL10n.text("Unsaved Recording", zh: "未保存的录屏")
+            alert.informativeText = CCXL10n.text(
+                "Quitting CCX now will discard the unsaved recording.",
+                zh: "现在退出 CCX 将丢弃尚未保存的录屏。"
+            )
+            alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "保留录屏"))
+        }
+        let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
+        discardButton.hasDestructiveAction = true
+        // `.canJoinAllSpaces` and `.moveToActiveSpace` are mutually exclusive in AppKit;
+        // `.canJoinAllSpaces` + `.fullScreenAuxiliary` keeps the alert visible over full-screen Spaces.
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return alert
+    }
+
+    static func finalizeUpdateOnTerminate(
+        isRelaunching: Bool,
+        applyPreparedUpdate: (Bool) -> Bool,
+        cleanupUninstalledStaging: () -> Void,
+        spawnRelaunchHelper: () -> Void
+    ) {
+        if isRelaunching {
+            if !applyPreparedUpdate(true) {
+                cleanupUninstalledStaging()
+                spawnRelaunchHelper()
+            }
+        } else if !applyPreparedUpdate(false) {
+            cleanupUninstalledStaging()
+        }
+    }
+
     func pinFromClipboard() {
         switch pinManager.pinNextAvailable() {
         case .pinned:
@@ -136,21 +178,32 @@ extension AppDelegate {
         retentionPolicy: SnipHistoryRetention,
         historyDirectoryURL: URL = ClipboardStore.defaultHistoryDirectoryURL(),
         pasteboardDirectoryURL: URL = AppFileSaveCoordinator.defaultPasteboardRecordingsDirectoryURL(),
-        recordingStagingDirectoryURL: URL = RecordingCoordinator.stagingDirectoryURL()
+        recordingStagingDirectoryURL: URL = RecordingCoordinator.stagingDirectoryURL(),
+        updatesDirectoryURL: URL = AppUpdateInstaller.updatesRootDirectoryURL()
     ) -> SettingsResourceMetricsInput {
         SettingsResourceMetricsInput(
             historyCount: historyCount,
             maxHistoryCount: maxHistoryCount,
             activePinCount: activePinCount,
-            cacheDirectories: [historyDirectoryURL, pasteboardDirectoryURL, recordingStagingDirectoryURL],
+            cacheDirectories: [
+                historyDirectoryURL,
+                pasteboardDirectoryURL,
+                recordingStagingDirectoryURL,
+                updatesDirectoryURL,
+            ],
             retentionPolicy: retentionPolicy,
             measureDiskCacheBytes: {
                 let historyAndStagingBytes = AppResourceMonitor.totalRegularFilesByteSize(
                     in: [historyDirectoryURL, recordingStagingDirectoryURL]
                 )
                 let pasteboardBytes = AppFileSaveCoordinator.measurePasteboardCacheBytes(in: pasteboardDirectoryURL)
-                let (total, overflow) = historyAndStagingBytes.addingReportingOverflow(pasteboardBytes)
-                return overflow ? UInt64.max : total
+                let updatesBytes = AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesDirectoryURL])
+                let (subtotal, overflow1) = historyAndStagingBytes.addingReportingOverflow(pasteboardBytes)
+                if overflow1 {
+                    return UInt64.max
+                }
+                let (total, overflow2) = subtotal.addingReportingOverflow(updatesBytes)
+                return overflow2 ? UInt64.max : total
             }
         )
     }
@@ -352,7 +405,7 @@ extension AppDelegate: MenuBarControllerDelegate {
     func menuBarRequestedClearHistory() {
         clipboardStore.clearHistoryAndOwnedClipboard()
         pinManager.clearClosedPinHistory()
-        snipCoordinator.clearLastSelections()
+        snipCoordinator.purgeCachedResources()
         let hasActiveRecordingOrExport = activityArbiter.isActive(.recordingSession)
             || activityArbiter.isActive(.savePanel)
             || activityArbiter.isActive(.backgroundExport)

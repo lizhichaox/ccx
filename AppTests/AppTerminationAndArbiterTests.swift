@@ -542,4 +542,126 @@ final class AppTerminationAndArbiterTests: XCTestCase {
         toast.hide()
         XCTAssertFalse(toast.isShowingProgressForTesting)
     }
+
+    // MARK: - Termination Alerts, Update Staging Cleanup & Manifest Key Wiring
+
+    func testTerminationRecordingAlertsUseFullScreenAuxiliaryWithoutMoveToActiveSpace() {
+        for isActiveRecording in [true, false] {
+            let alert = AppDelegate.makeTerminationRecordingAlert(isActiveRecording: isActiveRecording)
+            XCTAssertTrue(alert.window.collectionBehavior.contains(.canJoinAllSpaces))
+            XCTAssertTrue(alert.window.collectionBehavior.contains(.fullScreenAuxiliary))
+            XCTAssertFalse(
+                alert.window.collectionBehavior.contains(.moveToActiveSpace),
+                "AppKit forbids combining .canJoinAllSpaces with .moveToActiveSpace"
+            )
+            XCTAssertEqual(alert.buttons.count, 2)
+            XCTAssertTrue(alert.buttons[1].hasDestructiveAction)
+        }
+    }
+
+    func testFinalizeUpdateOnTerminateCleansStagingWheneverUpdateNotApplied() {
+        // 1. Normal quit, update not applied -> cleans staging, does not spawn relaunch helper.
+        var events: [String] = []
+        AppDelegate.finalizeUpdateOnTerminate(
+            isRelaunching: false,
+            applyPreparedUpdate: { relaunch in
+                events.append("apply:\(relaunch)")
+                return false
+            },
+            cleanupUninstalledStaging: { events.append("cleanup") },
+            spawnRelaunchHelper: { events.append("relaunch") }
+        )
+        XCTAssertEqual(events, ["apply:false", "cleanup"])
+
+        // 2. Normal quit, update applied -> leaves staging for detached swap helper.
+        events.removeAll()
+        AppDelegate.finalizeUpdateOnTerminate(
+            isRelaunching: false,
+            applyPreparedUpdate: { relaunch in
+                events.append("apply:\(relaunch)")
+                return true
+            },
+            cleanupUninstalledStaging: { events.append("cleanup") },
+            spawnRelaunchHelper: { events.append("relaunch") }
+        )
+        XCTAssertEqual(events, ["apply:false"])
+
+        // 3. Relaunch quit, update not applied -> cleans staging BEFORE spawning relaunch helper.
+        events.removeAll()
+        AppDelegate.finalizeUpdateOnTerminate(
+            isRelaunching: true,
+            applyPreparedUpdate: { relaunch in
+                events.append("apply:\(relaunch)")
+                return false
+            },
+            cleanupUninstalledStaging: { events.append("cleanup") },
+            spawnRelaunchHelper: { events.append("relaunch") }
+        )
+        XCTAssertEqual(events, ["apply:true", "cleanup", "relaunch"])
+
+        // 4. Relaunch quit, update applied -> swap helper handles relaunch and cleanup.
+        events.removeAll()
+        AppDelegate.finalizeUpdateOnTerminate(
+            isRelaunching: true,
+            applyPreparedUpdate: { relaunch in
+                events.append("apply:\(relaunch)")
+                return true
+            },
+            cleanupUninstalledStaging: { events.append("cleanup") },
+            spawnRelaunchHelper: { events.append("relaunch") }
+        )
+        XCTAssertEqual(events, ["apply:true"])
+    }
+
+    func testInfoPlistWiresManifestSigningPublicKeyAndUpdaterDefaultsToCheckOnly() throws {
+        if Bundle.main.bundleIdentifier == "com.lizhichaox.ccx" {
+            XCTAssertNotNil(
+                Bundle.main.infoDictionary?[AppUpdateManager.manifestSigningPublicKeyInfoKey],
+                "CCX.app Info.plist must declare CCXManifestSigningPublicKey"
+            )
+        }
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .resolvingSymlinksInPath()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("App/Info.plist")
+        if FileManager.default.fileExists(atPath: plistURL.path) {
+            let data = try Data(contentsOf: plistURL)
+            let plist = try XCTUnwrap(
+                PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            )
+            XCTAssertEqual(
+                plist[AppUpdateManager.manifestSigningPublicKeyInfoKey] as? String,
+                "$(CCX_MANIFEST_SIGNING_PUBLIC_KEY)"
+            )
+        }
+        XCTAssertNil(
+            AppUpdateManager.loadPinnedManifestPublicKey(
+                from: [AppUpdateManager.manifestSigningPublicKeyInfoKey: ""]
+            )
+        )
+        XCTAssertNil(
+            AppUpdateManager.loadPinnedManifestPublicKey(
+                from: [AppUpdateManager.manifestSigningPublicKeyInfoKey: "$(CCX_MANIFEST_SIGNING_PUBLIC_KEY)"]
+            )
+        )
+        let sampleKey = Data(repeating: 0x2A, count: 32).base64EncodedString()
+        XCTAssertEqual(
+            AppUpdateManager.loadPinnedManifestPublicKey(
+                from: [AppUpdateManager.manifestSigningPublicKeyInfoKey: sampleKey]
+            ),
+            sampleKey
+        )
+
+        let suiteName = "com.lizhichaox.ccx.tests.updater-defaults.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = AppUpdateManager(userDefaults: defaults)
+        XCTAssertTrue(manager.automaticallyChecksForUpdates)
+        XCTAssertFalse(
+            manager.automaticallyInstallsUpdates,
+            "Fresh installs must default to check-only updates until the user opts into auto-install"
+        )
+    }
 }

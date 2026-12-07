@@ -248,6 +248,7 @@ private struct UpdateAvailableBanner: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .help(CCXL10n.text("Download, verify, and install update", zh: "下载、校验并安装更新"))
 
                     Button {
                         updateManager.dismissPopoverBanner()
@@ -330,6 +331,11 @@ private struct UpdateAvailableBanner: View {
                     }
                     .buttonStyle(.plain)
                     .fixedSize()
+                    .help(
+                        updateManager.automaticallyChecksForUpdates && updateManager.automaticallyInstallsUpdates
+                            ? CCXL10n.text("Restart now to update (or installs automatically when idle)", zh: "立即重启完成更新（或空闲时自动安装）")
+                            : CCXL10n.text("Restart now to finish updating", zh: "立即重启完成更新")
+                    )
 
                     Button {
                         updateManager.dismissPopoverBanner()

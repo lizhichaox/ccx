@@ -657,9 +657,16 @@ final class AppFileSaveCoordinator {
     }
 
     func scheduleStartupPasteboardCleanup(olderThan maxAge: TimeInterval = 86_400) {
+        schedulePruneExpiredPasteboardRecordings(olderThan: maxAge)
+    }
+
+    func schedulePruneExpiredPasteboardRecordings(
+        olderThan maxAge: TimeInterval = ClipboardStore.retention24HoursInterval,
+        now: Date = Date()
+    ) {
         let dir = pasteboardDirectoryProvider()
         Self.pasteboardCleanupQueue.async {
-            AtomicFileWriter.cleanupPrivateEntries(in: dir, olderThan: maxAge)
+            AtomicFileWriter.cleanupPrivateEntries(in: dir, olderThan: maxAge, now: now)
             AtomicFileWriter.prunePrivateEntries(in: dir, keepingLatest: Self.maxRetainedPasteboardRecordings)
         }
     }
@@ -685,6 +692,9 @@ final class AppFileSaveCoordinator {
     func clearPasteboardRecordingsIfNeededOnTerminate() {
         guard Self.shouldClearPasteboardRecordings(for: clipboardStore.retentionPolicy) else { return }
         clearPasteboardRecordingsSynchronously()
+        if clipboardStore.ownsCurrentPasteboardContent {
+            clipboardStore.clearClipboard()
+        }
     }
 
     func handleRetentionPolicyChanged(_ policy: SnipHistoryRetention) {

@@ -405,8 +405,9 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: disabledQuitFile.path))
     }
 
-    func testResourceMetricsInputIncludesRecordingStagingDirectoryAndRetentionPolicy() throws {
-        // Default wiring includes RecordingCoordinator.stagingDirectoryURL() and forwards retentionPolicy.
+    func testResourceMetricsInputIncludesRecordingStagingAndRecursiveUpdatesAccounting() throws {
+        // Default wiring includes RecordingCoordinator.stagingDirectoryURL(),
+        // AppUpdateInstaller.updatesRootDirectoryURL(), and forwards retentionPolicy.
         let defaultInput = AppDelegate.makeResourceMetricsInput(
             historyCount: 3,
             maxHistoryCount: 20,
@@ -418,17 +419,38 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             defaultInput.cacheDirectories.contains(RecordingCoordinator.stagingDirectoryURL()),
             "Settings Resource Usage cache directories must include RecordingCoordinator.stagingDirectoryURL()"
         )
+        XCTAssertTrue(
+            defaultInput.cacheDirectories.contains(AppUpdateInstaller.updatesRootDirectoryURL()),
+            "Settings Resource Usage cache directories must include AppUpdateInstaller.updatesRootDirectoryURL()"
+        )
 
-        // Custom directories verify disk cache byte measurement sums history + pasteboard + recording staging.
+        // Custom directories verify disk cache byte measurement sums history + pasteboard +
+        // recording staging + recursive nested CCXUpdates bundles (ignoring symlinks).
         let historyDir = tempRoot.appendingPathComponent("History", isDirectory: true)
         let pasteDir = tempRoot.appendingPathComponent("Pasteboard", isDirectory: true)
         let stagingDir = tempRoot.appendingPathComponent("Staging", isDirectory: true)
-        for dir in [historyDir, pasteDir, stagingDir] {
+        let updatesDir = tempRoot.appendingPathComponent("CCXUpdates", isDirectory: true)
+        let nestedAppBinDir = updatesDir
+            .appendingPathComponent("update-123", isDirectory: true)
+            .appendingPathComponent("extracted", isDirectory: true)
+            .appendingPathComponent("CCX.app", isDirectory: true)
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("MacOS", isDirectory: true)
+        for dir in [historyDir, pasteDir, stagingDir, nestedAppBinDir] {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
         try Data(repeating: 0x01, count: 1_200).write(to: historyDir.appendingPathComponent("h.png"))
         try Data(repeating: 0x02, count: 2_300).write(to: pasteDir.appendingPathComponent("p.mp4"))
         try Data(repeating: 0x03, count: 3_500).write(to: stagingDir.appendingPathComponent("s.mp4"))
+        try Data(repeating: 0x04, count: 4_500).write(to: nestedAppBinDir.appendingPathComponent("CCX"))
+
+        // Symlink inside updatesDir pointing outside must not inflate disk cache bytes.
+        let externalFile = tempRoot.appendingPathComponent("external-large.bin")
+        try Data(repeating: 0x05, count: 50_000).write(to: externalFile)
+        try FileManager.default.createSymbolicLink(
+            at: updatesDir.appendingPathComponent("symlink.bin"),
+            withDestinationURL: externalFile
+        )
 
         let customInput = AppDelegate.makeResourceMetricsInput(
             historyCount: 2,
@@ -437,10 +459,11 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             retentionPolicy: .clearOnQuit,
             historyDirectoryURL: historyDir,
             pasteboardDirectoryURL: pasteDir,
-            recordingStagingDirectoryURL: stagingDir
+            recordingStagingDirectoryURL: stagingDir,
+            updatesDirectoryURL: updatesDir
         )
-        XCTAssertEqual(customInput.cacheDirectories, [historyDir, pasteDir, stagingDir])
-        XCTAssertEqual(customInput.measureDiskCacheBytes?(), 7_000)
+        XCTAssertEqual(customInput.cacheDirectories, [historyDir, pasteDir, stagingDir, updatesDir])
+        XCTAssertEqual(customInput.measureDiskCacheBytes?(), 11_500)
 
         // SettingsWindowController propagates retentionPolicy into ResourceUsageSnapshot and retention-aware guide copy.
         let controller = SettingsWindowController(
@@ -470,5 +493,99 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             XCTAssertTrue(items[.memory]?.detail.contains("History off") == true)
             XCTAssertTrue(items[.storage]?.detail.contains("History disk cache off") == true)
         }
+    }
+
+    func testClearOnQuitTerminateClearsOwnedPasteboardAndPreservesThirdPartyPasteboard() async throws {
+        let pasteboard = InMemoryClipboardPasteboard()
+        let clipboardStore = ClipboardStore(pasteboard: pasteboard, userDefaults: userDefaults)
+        clipboardStore.retentionPolicy = .clearOnQuit
+        let arbiter = ActivityArbiter()
+        let pasteDir = tempRoot.appendingPathComponent("QuitOwnedPasteboard", isDirectory: true)
+
+        var updatedCount = 0
+        let coordinator = AppFileSaveCoordinator(
+            clipboardStore: clipboardStore,
+            activityArbiter: arbiter,
+            userDefaults: userDefaults,
+            pasteboardDirectoryProvider: { pasteDir }
+        )
+        coordinator.onClipboardOrHistoryUpdated = {
+            updatedCount += 1
+        }
+
+        // 1. Copy recording to pasteboard under .clearOnQuit, then terminate:
+        //    both the staged recording file AND CCX's owned pasteboard entry must be cleared.
+        let firstRecording = try makeRecordingResult(name: "quit-owned.mp4", format: .mp4, contents: "OWNED-VIDEO")
+        coordinator.copyRecordingToPasteboard(firstRecording)
+        await waitUntil { updatedCount == 1 && arbiter.canTerminateNow }
+
+        XCTAssertTrue(clipboardStore.ownsCurrentPasteboardContent)
+        XCTAssertTrue(clipboardStore.hasPasteboardContent)
+
+        coordinator.clearPasteboardRecordingsIfNeededOnTerminate()
+        let remainingAfterFirst = (try? FileManager.default.contentsOfDirectory(at: pasteDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(remainingAfterFirst.isEmpty)
+        XCTAssertFalse(clipboardStore.ownsCurrentPasteboardContent)
+        XCTAssertFalse(clipboardStore.hasPasteboardContent)
+
+        // 2. Copy recording, then third-party app overwrites pasteboard before terminate:
+        //    staged file is cleared, but third-party pasteboard content is strictly preserved.
+        let secondRecording = try makeRecordingResult(name: "quit-external.mp4", format: .mp4, contents: "SECOND-VIDEO")
+        coordinator.copyRecordingToPasteboard(secondRecording)
+        await waitUntil { updatedCount == 2 && arbiter.canTerminateNow }
+        XCTAssertTrue(clipboardStore.ownsCurrentPasteboardContent)
+
+        pasteboard.writeString("Third-Party Clipboard Text")
+        XCTAssertFalse(clipboardStore.ownsCurrentPasteboardContent)
+
+        coordinator.clearPasteboardRecordingsIfNeededOnTerminate()
+        let remainingAfterSecond = (try? FileManager.default.contentsOfDirectory(at: pasteDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(remainingAfterSecond.isEmpty)
+        XCTAssertTrue(clipboardStore.hasPasteboardContent)
+        XCTAssertEqual(pasteboard.string(), "Third-Party Clipboard Text")
+    }
+
+    func testExpiredEntriesPrunedCallbackPrunesAgedPasteboardRecordings() throws {
+        let pasteboard = InMemoryClipboardPasteboard()
+        let clipboardStore = ClipboardStore(pasteboard: pasteboard, userDefaults: userDefaults)
+        clipboardStore.retentionPolicy = .clearAfter24Hours
+        let arbiter = ActivityArbiter()
+        let pasteDir = tempRoot.appendingPathComponent("ExpiredPasteboard", isDirectory: true)
+        XCTAssertTrue(AtomicFileWriter.ensurePrivateDirectory(at: pasteDir))
+
+        let coordinator = AppFileSaveCoordinator(
+            clipboardStore: clipboardStore,
+            activityArbiter: arbiter,
+            userDefaults: userDefaults,
+            pasteboardDirectoryProvider: { pasteDir }
+        )
+
+        let recordingURL = pasteDir.appendingPathComponent("CCX-aged.mp4")
+        try Data("AGED-CLIP".utf8).write(to: recordingURL)
+        PrivateFileSecurity.restrictRegularFilePermissions(at: recordingURL, mode: 0o600)
+
+        let futureNow = Date().addingTimeInterval(ClipboardStore.retention24HoursInterval + 120)
+        var callbackCount = 0
+        clipboardStore.onExpiredEntriesPruned = {
+            callbackCount += 1
+            coordinator.schedulePruneExpiredPasteboardRecordings(
+                olderThan: ClipboardStore.retention24HoursInterval,
+                now: futureNow
+            )
+        }
+
+        // First verify a current-time prune keeps the fresh file intact.
+        coordinator.schedulePruneExpiredPasteboardRecordings(
+            olderThan: ClipboardStore.retention24HoursInterval,
+            now: Date()
+        )
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recordingURL.path))
+
+        // Triggering 24h expiry pruning fires onExpiredEntriesPruned and removes aged pasteboard recordings.
+        clipboardStore.pruneExpiredHistoryIfNeeded(now: futureNow)
+        coordinator.flushPasteboardCleanupForTesting()
+        XCTAssertEqual(callbackCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: recordingURL.path))
     }
 }

@@ -136,7 +136,51 @@ final class AppLocalizationLayoutTests: XCTestCase {
                 let retryW = measureWidth(SettingsCopy.retryButton, font: miniButtonFont) + 14 + 10
                 XCTAssertLessThanOrEqual(conflictHintW + retryW, subRowWidth)
 
-                // 7. Updates ready-to-install sub-row (hint + Notes link).
+                // 7. Updates idle subtitles, opt-in auto-install sub-row, and ready-to-install sub-row.
+                let checkButtonW = measureWidth(CCXL10n.text("Check", zh: "检查"), font: smallButtonFont) + 18
+                let updatesTrailingW = checkButtonW + 6 + 38
+                for autoCheck in [false, true] {
+                    for autoInstall in [false, true] {
+                        let subtitle = SettingsCopy.updatesIdleSubtitle(autoCheck: autoCheck, autoInstall: autoInstall)
+                        let textW = max(
+                            measureWidth(SettingsCopy.updatesTitle, font: titleFont),
+                            measureWidth(subtitle, font: subtitleFont)
+                        )
+                        let rowW = 24 + 9 + textW + 9 + updatesTrailingW
+                        XCTAssertLessThanOrEqual(
+                            rowW,
+                            cardInnerWidth,
+                            "[\(language.rawValue)] Updates idle row '\(subtitle)' measured \(rowW)pt > \(cardInnerWidth)pt"
+                        )
+                    }
+                }
+
+                // Opt-in auto-install sub-row: label + 6pt gap + mini switch (~32pt conservative).
+                let autoInstallSubRowW = measureWidth(SettingsCopy.autoInstallUpdatesTitle, font: subtitleFont) + 6 + 32
+                XCTAssertLessThanOrEqual(
+                    autoInstallSubRowW,
+                    subRowWidth,
+                    "[\(language.rawValue)] Auto-install sub-row '\(SettingsCopy.autoInstallUpdatesTitle)' measured \(autoInstallSubRowW)pt > \(subRowWidth)pt"
+                )
+
+                // Verify ready-to-install hint selection follows (autoCheck && autoInstall) semantics.
+                XCTAssertEqual(
+                    SettingsCopy.updateReadyHint(autoCheck: true, autoInstall: true),
+                    SettingsCopy.updateReadyAutoHint
+                )
+                XCTAssertEqual(
+                    SettingsCopy.updateReadyHint(autoCheck: true, autoInstall: false),
+                    SettingsCopy.updateReadyManualHint
+                )
+                XCTAssertEqual(
+                    SettingsCopy.updateReadyHint(autoCheck: false, autoInstall: true),
+                    SettingsCopy.updateReadyManualHint
+                )
+                XCTAssertEqual(
+                    SettingsCopy.updateReadyHint(autoCheck: false, autoInstall: false),
+                    SettingsCopy.updateReadyManualHint
+                )
+
                 let notesW = measureWidth(SettingsCopy.notesLink, font: NSFont.systemFont(ofSize: 10.5, weight: .medium))
                 for readyHint in [SettingsCopy.updateReadyAutoHint, SettingsCopy.updateReadyManualHint] {
                     let total = measureWidth(readyHint, font: subtitleFont) + 6 + notesW

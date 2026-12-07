@@ -79,7 +79,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         onClearHistory: @escaping () -> Void = {},
         onChangeHistoryRetention: @escaping @MainActor (SnipHistoryRetention) -> Void = { _ in },
         onToggleConcealClipboard: @escaping @MainActor (Bool) -> Void = { _ in },
-        onRelaunch: @escaping () -> Void = { _ = AppRelauncher.relaunch() },
+        onRelaunch: @escaping () -> Void = {},
         onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in }
     ) {
         self.permissions = permissions

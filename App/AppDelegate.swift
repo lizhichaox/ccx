@@ -262,6 +262,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.settingsController?.updateHasClearableHistory(self.hasClearableCCXHistory)
             self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
         }
+        clipboardStore.onExpiredEntriesPruned = { [weak self] in
+            guard let self else { return }
+            self.fileSaveCoordinator.schedulePruneExpiredPasteboardRecordings()
+            self.settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+        }
 
         recordingCoordinator.onStatusChanged = { [weak self] status in
             self?.menuBarController?.updateRecordingStatus(status)
@@ -369,32 +374,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         case .promptActiveRecording:
             NSApp.activate()
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = CCXL10n.text("Recording in Progress", zh: "正在录屏")
-            alert.informativeText = CCXL10n.text(
-                "Quitting CCX now will discard the active recording.",
-                zh: "现在退出 CCX 将丢弃当前正在录制的内容。"
-            )
-            alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "继续录制"))
-            let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
-            discardButton.hasDestructiveAction = true
+            let alert = Self.makeTerminationRecordingAlert(isActiveRecording: true)
             if alert.runModal() != .alertSecondButtonReturn {
                 return cancelTermination()
             }
 
         case .promptUnsavedRecording:
             NSApp.activate()
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = CCXL10n.text("Unsaved Recording", zh: "未保存的录屏")
-            alert.informativeText = CCXL10n.text(
-                "Quitting CCX now will discard the unsaved recording.",
-                zh: "现在退出 CCX 将丢弃尚未保存的录屏。"
-            )
-            alert.addButton(withTitle: CCXL10n.text("Keep Recording", zh: "保留录屏"))
-            let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard & Quit", zh: "丢弃并退出"))
-            discardButton.hasDestructiveAction = true
+            let alert = Self.makeTerminationRecordingAlert(isActiveRecording: false)
             if alert.runModal() != .alertSecondButtonReturn {
                 return cancelTermination()
             }
@@ -428,13 +415,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyCoordinator.unregisterAll()
         clipboardStore.handleApplicationWillTerminate()
         fileSaveCoordinator.clearPasteboardRecordingsIfNeededOnTerminate()
-        if isRelaunching {
-            if !updateManager.applyPreparedUpdateOnQuitIfReady(relaunch: true) {
+        Self.finalizeUpdateOnTerminate(
+            isRelaunching: isRelaunching,
+            applyPreparedUpdate: { relaunch in
+                updateManager.applyPreparedUpdateOnQuitIfReady(relaunch: relaunch)
+            },
+            cleanupUninstalledStaging: {
+                updateManager.cleanupUninstalledStagingOnTerminate()
+            },
+            spawnRelaunchHelper: {
                 _ = AppRelauncher.spawnRelaunchHelper()
             }
-        } else {
-            _ = updateManager.applyPreparedUpdateOnQuitIfReady()
-        }
+        )
     }
 
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {

@@ -73,6 +73,24 @@ enum SettingsCopy {
         CCXL10n.text("Local captures & OCR · Zero telemetry", zh: "本地截屏与 OCR · 零遥测")
     }
 
+    static var autoCheckUpdatesAccessibilityLabel: String {
+        CCXL10n.text("Check for Updates Automatically", zh: "自动检查更新")
+    }
+    static var autoCheckUpdatesTooltip: String {
+        CCXL10n.text(
+            "Check for new versions daily in the background",
+            zh: "每日在后台自动检查新版本"
+        )
+    }
+    static var autoInstallUpdatesTitle: String {
+        CCXL10n.text("Auto-download & install when idle", zh: "空闲时自动下载并安装")
+    }
+    static var autoInstallUpdatesTooltip: String {
+        CCXL10n.text(
+            "Automatically download verified updates and install when idle or quitting",
+            zh: "自动在后台下载并校验更新，在空闲或退出时平滑安装"
+        )
+    }
     static var updateReadyAutoHint: String {
         CCXL10n.text("Installs automatically when idle.", zh: "空闲或退出时自动平滑更新")
     }
@@ -80,6 +98,19 @@ enum SettingsCopy {
         CCXL10n.text("Ready to install on restart.", zh: "点击即可快速重启完成更新")
     }
     static var notesLink: String { CCXL10n.text("Notes ↗", zh: "日志 ↗") }
+
+    static func updatesIdleSubtitle(autoCheck: Bool, autoInstall: Bool) -> String {
+        guard autoCheck else {
+            return CCXL10n.text("Manual", zh: "手动检查")
+        }
+        return autoInstall
+            ? CCXL10n.text("Auto-install", zh: "自动安装")
+            : CCXL10n.text("Auto-check", zh: "自动检查")
+    }
+
+    static func updateReadyHint(autoCheck: Bool, autoInstall: Bool) -> String {
+        (autoCheck && autoInstall) ? updateReadyAutoHint : updateReadyManualHint
+    }
 
     static func liveRecordingLabel(for modifiers: NSEvent.ModifierFlags) -> String {
         var parts: [String] = []

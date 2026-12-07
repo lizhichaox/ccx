@@ -8,3 +8,6 @@
 // Do not commit the copied file: this repository is public.
 
 DEVELOPMENT_TEAM = XXXXXXXXXX
+
+// Optional: pin the Ed25519 public key used to verify SHA256SUMS.txt.sig on in-app updates:
+// CCX_MANIFEST_SIGNING_PUBLIC_KEY = <base64 Ed25519 public key>

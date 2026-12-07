@@ -466,9 +466,10 @@ private struct UpdatesSettingRow: View {
     private var statusSubtitle: String {
         switch updateManager.state {
         case .idle:
-            return updateManager.automaticallyChecksForUpdates
-                ? CCXL10n.text("Automatic", zh: "自动更新")
-                : CCXL10n.text("Manual", zh: "手动检查")
+            return SettingsCopy.updatesIdleSubtitle(
+                autoCheck: updateManager.automaticallyChecksForUpdates,
+                autoInstall: updateManager.automaticallyInstallsUpdates
+            )
         case .checking:
             return CCXL10n.text("Checking…", zh: "检查中…")
         case .upToDate:
@@ -506,6 +507,15 @@ private struct UpdatesSettingRow: View {
         }
     }
 
+    private var hasStatusSubRow: Bool {
+        switch updateManager.state {
+        case .available, .readyToInstall, .failed:
+            return true
+        case .idle, .checking, .upToDate, .downloading, .verifying, .installing:
+            return false
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 9) {
@@ -534,6 +544,27 @@ private struct UpdatesSettingRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
 
+            if updateManager.automaticallyChecksForUpdates {
+                HStack(spacing: 6) {
+                    Text(SettingsCopy.autoInstallUpdatesTitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Toggle("", isOn: $updateManager.automaticallyInstallsUpdates)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .accessibilityLabel(SettingsCopy.autoInstallUpdatesTitle)
+                        .help(SettingsCopy.autoInstallUpdatesTooltip)
+                }
+                .padding(.leading, 43)
+                .padding(.trailing, 10)
+                .padding(.bottom, hasStatusSubRow ? 2 : 7)
+            }
+
             switch updateManager.state {
             case .available(let release):
                 HStack(spacing: 6) {
@@ -557,9 +588,10 @@ private struct UpdatesSettingRow: View {
             case .readyToInstall(let release):
                 HStack(spacing: 6) {
                     Text(
-                        updateManager.automaticallyChecksForUpdates
-                            ? SettingsCopy.updateReadyAutoHint
-                            : SettingsCopy.updateReadyManualHint
+                        SettingsCopy.updateReadyHint(
+                            autoCheck: updateManager.automaticallyChecksForUpdates,
+                            autoInstall: updateManager.automaticallyInstallsUpdates
+                        )
                     )
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -698,11 +730,8 @@ private struct UpdatesSettingRow: View {
             .labelsHidden()
             .toggleStyle(.switch)
             .controlSize(.small)
-            .accessibilityLabel(CCXL10n.text("Automatic Updates", zh: "自动更新"))
-            .help(CCXL10n.text(
-                "Download and install updates automatically when idle",
-                zh: "空闲或退出时自动下载并平滑安装更新"
-            ))
+            .accessibilityLabel(SettingsCopy.autoCheckUpdatesAccessibilityLabel)
+            .help(SettingsCopy.autoCheckUpdatesTooltip)
     }
 }
 

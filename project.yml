@@ -3,12 +3,12 @@
 # Generate the project with `xcodegen generate` (or `scripts/build-and-run.sh`).
 # The generated CCX.xcodeproj is not tracked.
 #
-# Signing: this is a public repository, so no personal Team ID lives here.
-# Provide DEVELOPMENT_TEAM either on the xcodebuild command line
-# (`DEVELOPMENT_TEAM=XXXXXXXXXX`, done automatically by scripts/build-and-run.sh)
-# or through the untracked Config/LocalSigning.xcconfig
-# (copy Config/LocalSigning.xcconfig.example). DEVELOPMENT_TEAM must NOT be set
-# in the target settings below, because target settings override xcconfig values.
+# Signing: this is a public repository, so no personal Team ID or release signing key lives here.
+# Provide DEVELOPMENT_TEAM (and optional CCX_MANIFEST_SIGNING_PUBLIC_KEY) either on the
+# xcodebuild command line (`DEVELOPMENT_TEAM=XXXXXXXXXX`, done automatically by
+# scripts/build-and-run.sh) or through the untracked Config/LocalSigning.xcconfig
+# (copy Config/LocalSigning.xcconfig.example). Neither setting may be hardcoded in
+# target settings below, because target settings override xcconfig values.
 
 name: CCX
 
@@ -38,6 +38,7 @@ settings:
   base:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     SWIFT_VERSION: "6.0"
+    CCX_MANIFEST_SIGNING_PUBLIC_KEY: ""
 
 targets:
   CCX:
