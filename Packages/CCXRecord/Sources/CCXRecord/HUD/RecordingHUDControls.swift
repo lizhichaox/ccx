@@ -27,9 +27,24 @@ class HUDHoverButton: NSButton {
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            if let hoverArea {
+                removeTrackingArea(hoverArea)
+                self.hoverArea = nil
+            }
+            isHovering = false
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverArea { removeTrackingArea(hoverArea) }
+        if let hoverArea {
+            removeTrackingArea(hoverArea)
+            self.hoverArea = nil
+        }
+        guard window != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -243,9 +258,24 @@ final class FPSPickerControl: NSView {
         return bounds.contains(local) ? self : nil
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            if let hoverArea {
+                removeTrackingArea(hoverArea)
+                self.hoverArea = nil
+            }
+            isHovering = false
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let hoverArea { removeTrackingArea(hoverArea) }
+        if let hoverArea {
+            removeTrackingArea(hoverArea)
+            self.hoverArea = nil
+        }
+        guard window != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -542,9 +572,21 @@ final class ArrowCursorContainerView: NSView {
 
     override var mouseDownCanMoveWindow: Bool { true }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil, let cursorArea {
+            removeTrackingArea(cursorArea)
+            self.cursorArea = nil
+        }
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let cursorArea { removeTrackingArea(cursorArea) }
+        if let cursorArea {
+            removeTrackingArea(cursorArea)
+            self.cursorArea = nil
+        }
+        guard window != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],

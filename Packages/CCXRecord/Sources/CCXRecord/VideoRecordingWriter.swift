@@ -271,6 +271,12 @@ public final class VideoRecordingWriter: @unchecked Sendable {
     }
 
     deinit {
+        if finishedSummary == nil {
+            if writer.status == .writing {
+                writer.cancelWriting()
+            }
+            RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
+        }
         RecordingFileSecurity.removePrivateSubdirectoryIfPresent(at: tempDirectoryURL)
     }
 
@@ -463,16 +469,15 @@ public final class VideoRecordingWriter: @unchecked Sendable {
     public func cancel() {
         markCancelledOnGates()
         if hasAudioTrack {
-            audioQueue.async { [weak self] in
-                guard let self else { return }
+            audioQueue.async {
                 self.stopAudioOnAudioQueue()
-                self.videoQueue.async { [weak self] in
-                    self?.performCancelOnVideoQueue()
+                self.videoQueue.async {
+                    self.performCancelOnVideoQueue()
                 }
             }
         } else {
-            videoQueue.async { [weak self] in
-                self?.performCancelOnVideoQueue()
+            videoQueue.async {
+                self.performCancelOnVideoQueue()
             }
         }
     }

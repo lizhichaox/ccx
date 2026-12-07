@@ -84,8 +84,8 @@ enum RecordingFileSecurity {
         }
     }
 
-    /// Opens the parent directory of `url` and extracts its validated leaf filename, rejecting
-    /// symlinks along the leaf path.
+    /// Opens the immediate parent directory of `url` with `O_NOFOLLOW` and extracts its validated
+    /// leaf filename, rejecting symlinks on both the immediate parent directory and the leaf entry.
     private static func openParentDirectory(for url: URL) throws -> (parentFD: Int32, fileName: String) {
         guard url.isFileURL, !url.path.isEmpty else {
             throw RecordingError.writerInitializationFailed(
@@ -113,7 +113,7 @@ enum RecordingFileSecurity {
         }
 
         let parentPath = PrivateFileSecurity.normalizedPath(cleanURL.deletingLastPathComponent().path)
-        let parentFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        let parentFD = Darwin.open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard parentFD >= 0 else {
             throw RecordingError.writerInitializationFailed(
                 CCXL10n.text("Could not access the recording output location.", zh: "无法访问录屏输出位置。")

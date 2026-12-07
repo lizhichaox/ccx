@@ -44,6 +44,11 @@ public final class ScreenRecordingEngine {
     private var didCompleteSuccessfully = false
     private var isStopped: Bool { isStopping || isCancelled }
 
+    var onBeforeCreatePipelineForTesting: (@Sendable () async -> Void)?
+    var isStreamPausedForTesting: Bool { isStreamPaused }
+    var isCancelledForTesting: Bool { isCancelled }
+    var gifEncoderForTesting: GifRecordingEncoder? { gifEncoder }
+
     public init(region: RecordingRegion, settings: RecordingSettings, outputURL: URL) {
         self.region = region
         self.settings = settings
@@ -255,10 +260,28 @@ public final class ScreenRecordingEngine {
         onLimitReached = nil
         onMicrophoneLevel = nil
         onFinalizeProgress = nil
+        videoWriter?.onError = nil
         videoWriter?.onMicrophoneLevel = nil
+        activeFinalizingWriter?.onError = nil
         activeFinalizingWriter?.onMicrophoneLevel = nil
+        gifEncoder?.onError = nil
+        gifEncoder?.onLimitReached = nil
         gifEncoder?.onFinalizeProgress = nil
+        activeFinalizingEncoder?.onError = nil
+        activeFinalizingEncoder?.onLimitReached = nil
         activeFinalizingEncoder?.onFinalizeProgress = nil
+    }
+
+    static func applyPauseState(
+        _ paused: Bool,
+        to config: SCStreamConfiguration,
+        normalFrameInterval: CMTime,
+        runSettings: RecordingSettings
+    ) {
+        config.minimumFrameInterval = paused ? CMTime(value: 1, timescale: 1) : normalFrameInterval
+        config.captureMicrophone = runSettings.effectiveMicrophone ? !paused : false
+        // Keep `capturesAudio` unchanged during pause/resume to avoid SCStream audio reconfiguration quirks.
+        config.capturesAudio = runSettings.effectiveSystemAudio
     }
 
     private func scheduleStreamThrottleUpdate(paused: Bool) {
@@ -268,33 +291,56 @@ public final class ScreenRecordingEngine {
         else {
             return
         }
-        let targetInterval = paused ? CMTime(value: 1, timescale: 1) : normalInterval
+        let runSettings = effectiveSettings
         let previousTask = configUpdateTask
         configUpdateTask = Task { @MainActor [weak self] in
             await previousTask?.value
             guard let self, !self.isStopped, self.stream === activeStream else { return }
-            config.minimumFrameInterval = targetInterval
+            Self.applyPauseState(
+                paused,
+                to: config,
+                normalFrameInterval: normalInterval,
+                runSettings: runSettings
+            )
             try? await activeStream.updateConfiguration(config)
         }
     }
 
     // MARK: - Private Setup Helpers
 
+    func prepareOutputPipelineForTesting(for runSettings: RecordingSettings) async throws {
+        try await prepareOutputPipeline(for: runSettings)
+    }
+
     private func prepareOutputPipeline(for runSettings: RecordingSettings) async throws {
         let outputURL = self.outputURL
         let targetPixelSize = self.targetPixelSize
+        let beforeCreateHook = self.onBeforeCreatePipelineForTesting
 
         if runSettings.format == .gif {
             let encoder = try await Task.detached(priority: .userInitiated) {
-                try GifRecordingEncoder(
+                await beforeCreateHook?()
+                return try GifRecordingEncoder(
                     outputURL: outputURL,
                     pixelSize: targetPixelSize,
                     fps: runSettings.effectiveFPS
                 )
             }.value
             guard !isStopped else {
-                encoder.cancel()
+                await Task.detached(priority: .userInitiated) {
+                    encoder.cancelAndWait()
+                }.value
+                RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
                 throw CancellationError()
+            }
+            encoder.onError = { [weak self] error in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isStopped else { return }
+                    Self.logger.error("GIF encoder failed mid-recording: \(error.localizedDescription)")
+                    let report = self.onWriterError ?? self.onUnexpectedStop
+                    self.cancel()
+                    report?(error)
+                }
             }
             encoder.onLimitReached = { [weak self] in
                 Task { @MainActor [weak self] in
@@ -312,6 +358,7 @@ public final class ScreenRecordingEngine {
             videoWriter = nil
         } else {
             let writer = try await Task.detached(priority: .userInitiated) {
+                await beforeCreateHook?()
                 let candidate = try VideoRecordingWriter(
                     outputURL: outputURL,
                     format: runSettings.format,
@@ -324,18 +371,19 @@ public final class ScreenRecordingEngine {
                 return candidate
             }.value
             guard !isStopped else {
-                writer.cancel()
+                await Task.detached(priority: .userInitiated) {
+                    writer.cancelAndWait()
+                }.value
+                RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
                 throw CancellationError()
             }
             writer.onError = { [weak self] error in
                 Task { @MainActor [weak self] in
                     guard let self, !self.isStopped else { return }
                     Self.logger.error("Video writer failed mid-recording: \(error.localizedDescription)")
-                    if let onWriterError = self.onWriterError {
-                        onWriterError(error)
-                    } else {
-                        self.onUnexpectedStop?(error)
-                    }
+                    let report = self.onWriterError ?? self.onUnexpectedStop
+                    self.cancel()
+                    report?(error)
                 }
             }
             if runSettings.effectiveMicrophone {

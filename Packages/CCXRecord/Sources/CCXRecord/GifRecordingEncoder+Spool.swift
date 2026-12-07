@@ -1,9 +1,35 @@
 import Accelerate
 import CoreGraphics
+import CoreVideo
 import Darwin
 import Foundation
 
 extension GifRecordingEncoder {
+    static func validateBGRAPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> (width: Int, height: Int, bytesPerRow: Int)? {
+        guard !CVPixelBufferIsPlanar(pixelBuffer),
+              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA
+        else {
+            return nil
+        }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width > 0, height > 0,
+              width <= Self.maxSourcePixelDimension,
+              height <= Self.maxSourcePixelDimension
+        else {
+            return nil
+        }
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, bytesPerRow >= rowBytes else { return nil }
+        let (lastRowOffset, offsetOverflow) = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
+        let (minRequiredBytes, totalOverflow) = lastRowOffset.addingReportingOverflow(rowBytes)
+        guard !offsetOverflow, !totalOverflow, minRequiredBytes > 0 else { return nil }
+        let dataSize = CVPixelBufferGetDataSize(pixelBuffer)
+        guard dataSize == 0 || dataSize >= minRequiredBytes else { return nil }
+        return (width, height, bytesPerRow)
+    }
+
     func ensureScaleContext() -> CGContext? {
         if let lazyScaleContext { return lazyScaleContext }
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -83,24 +109,31 @@ extension GifRecordingEncoder {
         let startOffset = nextSpoolOffset
         var totalWritten = 0
         var writeErrno: Int32 = 0
-        let succeeded = currentFrameBuffer.withUnsafeBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while totalWritten < frameByteCount {
-                let n = Darwin.write(spoolFD, base.advanced(by: totalWritten), frameByteCount - totalWritten)
-                if n > 0 {
-                    totalWritten += n
-                } else if n < 0 && errno == EINTR {
-                    continue
-                } else {
-                    writeErrno = errno != 0 ? errno : EIO
-                    return false
+        let succeeded: Bool
+        if let simulatedErrno = gate.withLock({ $0.simulatedSpoolWriteErrnoForTesting }) {
+            writeErrno = simulatedErrno
+            succeeded = false
+        } else {
+            succeeded = currentFrameBuffer.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                while totalWritten < frameByteCount {
+                    let n = Darwin.write(spoolFD, base.advanced(by: totalWritten), frameByteCount - totalWritten)
+                    if n > 0 {
+                        totalWritten += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        writeErrno = errno != 0 ? errno : EIO
+                        return false
+                    }
                 }
+                return true
             }
-            return true
         }
         guard succeeded else {
-            spoolWriteError = NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
-            gate.withLock { state in
+            let failure = NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno))
+            spoolWriteError = failure
+            let errorCallback: (@Sendable (Error) -> Void)? = gate.withLock { state in
                 state.isAcceptingInput = false
                 state.items.removeAll { item in
                     switch item {
@@ -110,7 +143,11 @@ extension GifRecordingEncoder {
                 }
                 state.pendingVideoCount = 0
                 state.pendingImageCount = 0
+                guard !state.didReportError, !state.isCancelled else { return nil }
+                state.didReportError = true
+                return state.onError
             }
+            errorCallback?(failure)
             return nil
         }
         nextSpoolOffset += Int64(frameByteCount)
@@ -189,5 +226,48 @@ extension GifRecordingEncoder {
             }
         }
         return Double(totalDiff) / Double(lhs.count) <= identicalMeanChannelDelta
+    }
+
+    // MARK: - Testing Diagnostics
+
+    func debugSpoolDescriptorInfo() async -> (isOpen: Bool, permissions: mode_t, linkCount: Int) {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self, self.spoolFD >= 0 else {
+                    continuation.resume(returning: (false, 0, 0))
+                    return
+                }
+                var st = stat()
+                guard fstat(self.spoolFD, &st) == 0 else {
+                    continuation.resume(returning: (false, 0, 0))
+                    return
+                }
+                continuation.resume(returning: (true, st.st_mode & 0o777, Int(st.st_nlink)))
+            }
+        }
+    }
+
+    func debugMaterializedFrameCount() async -> Int {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                continuation.resume(returning: self?.materializedFrameCount ?? 0)
+            }
+        }
+    }
+
+    func debugIsDestinationReleased() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                continuation.resume(returning: self?.activeWriter == nil && (self?.currentFrameBuffer.isEmpty ?? true))
+            }
+        }
+    }
+
+    func debugHasAllocatedScaleContext() async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                continuation.resume(returning: self?.lazyScaleContext != nil)
+            }
+        }
     }
 }

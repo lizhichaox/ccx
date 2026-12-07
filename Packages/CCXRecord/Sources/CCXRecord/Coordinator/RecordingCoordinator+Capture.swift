@@ -245,6 +245,8 @@ extension RecordingCoordinator {
                 self.lastEmittedElapsedSecond = 0
                 self.phase = .recording
                 self.refreshChrome()
+                self.borderPanel?.resignKeyFocusIfNeeded()
+                self.controlPanel?.resignKeyFocusIfNeeded()
                 self.startElapsedTimer()
                 self.emitMenuBarStatus(elapsed: 0)
             } catch {

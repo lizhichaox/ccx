@@ -20,21 +20,56 @@ extension RecordingCoordinator {
         guard isSessionActive, !isSavePanelInFlight, !isDiscardConfirmationInFlight else { return }
         if requiresDiscardConfirmation {
             let generation = sessionGeneration
-            let currentPhase = phase
+            let originalPhase = phase
+            let previousApp = Self.frontmostExternalApplication()
+            let pausedForDiscardPrompt: Bool
+            if case .recording = originalPhase {
+                pauseActiveRecording()
+                pausedForDiscardPrompt = true
+            } else {
+                pausedForDiscardPrompt = false
+            }
+
             isDiscardConfirmationInFlight = true
-            let confirmed = confirmDiscardHandler?() ?? Self.presentDiscardConfirmationAlert(for: currentPhase)
-            isDiscardConfirmationInFlight = false
+            let confirmed = confirmDiscardHandler?() ?? Self.presentDiscardConfirmationAlert(for: originalPhase)
+            if sessionGeneration == generation {
+                isDiscardConfirmationInFlight = false
+            }
             guard isSessionActive, sessionGeneration == generation else { return }
             guard confirmed else {
-                controlPanel?.makeKeyAndOrderFront(nil)
+                if pausedForDiscardPrompt, case .paused = phase {
+                    resumePausedRecording()
+                }
+                if isRecordingOrPaused {
+                    controlPanel?.resignKeyFocusIfNeeded()
+                    reactivatePreviousApplication(previousApp)
+                } else {
+                    controlPanel?.makeKeyAndOrderFront(nil)
+                }
                 return
             }
         }
         tearDown(outcome: .cancelled, deleteStagedFile: true)
     }
 
-    private static func presentDiscardConfirmationAlert(for phase: RecordingPhase) -> Bool {
-        NSApp.activate()
+    private static func frontmostExternalApplication() -> NSRunningApplication? {
+        guard let frontmost = NSWorkspace.shared.frontmostApplication,
+              frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier
+        else {
+            return nil
+        }
+        return frontmost
+    }
+
+    private func reactivatePreviousApplication(_ app: NSRunningApplication?) {
+        if let handler = reactivatePreviousAppHandlerForTesting {
+            handler(app)
+            return
+        }
+        _ = app?.activate(options: [])
+    }
+
+    static func makeDiscardConfirmationAlert(for phase: RecordingPhase) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = CCXL10n.text("Discard Recording?", zh: "丢弃录屏？")
@@ -53,6 +88,13 @@ extension RecordingCoordinator {
         let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard", zh: "丢弃"))
         discardButton.hasDestructiveAction = true
         alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return alert
+    }
+
+    private static func presentDiscardConfirmationAlert(for phase: RecordingPhase) -> Bool {
+        let alert = makeDiscardConfirmationAlert(for: phase)
+        NSApp.activate()
         return alert.runModal() == .alertSecondButtonReturn
     }
 

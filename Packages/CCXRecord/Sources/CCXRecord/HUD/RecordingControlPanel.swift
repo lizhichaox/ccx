@@ -115,7 +115,14 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             .map { $0.convert($0.bounds, to: contentContainer) }
     }
 
-    override var canBecomeKey: Bool { true }
+    override var canBecomeKey: Bool {
+        switch renderedPhase {
+        case .ready, .countdown, .completed:
+            true
+        case .recording, .paused, .finalizing:
+            false
+        }
+    }
     override var canBecomeMain: Bool { false }
 
     init(captureRect: CGRect, visibleFrame: CGRect, settings: RecordingSettings) {
@@ -133,7 +140,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         )
         // Keep the control HUD strictly above the full-display interactive border panel.
         isFloatingPanel = true
-        level = .statusBarLevelPlusOne
+        level = Self.panelLevel
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -141,6 +148,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         isMovableByWindowBackground = true
+        animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         appearance = NSAppearance(named: .darkAqua)
         delegate = self
@@ -207,6 +215,19 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         ignoresMouseEvents = hidden
     }
 
+    /// Releases key window focus whenever the HUD is in a non-key capture phase so user
+    /// typing and shortcuts (`Space`, `Return`, `Esc`, `⌘W`) go strictly to the recorded app.
+    func resignKeyFocusIfNeeded() {
+        guard !canBecomeKey else { return }
+        makeFirstResponder(nil)
+        guard isKeyWindow else { return }
+        resignKey()
+        if isVisible {
+            orderOut(nil)
+            orderFrontRegardless()
+        }
+    }
+
     func updateElapsedSeconds(_ elapsedSeconds: TimeInterval) {
         guard renderedPhase == .recording || renderedPhase == .paused else { return }
         let formatted = RecordingResult.formatDuration(elapsedSeconds)
@@ -247,8 +268,11 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         if !phaseChanged, lastRenderedSettings == settings {
             switch phase {
             case .recording, .paused:
+                resignKeyFocusIfNeeded()
                 updateElapsedSeconds(elapsedSeconds)
-            case .ready, .countdown, .finalizing, .completed:
+            case .finalizing:
+                resignKeyFocusIfNeeded()
+            case .ready, .countdown, .completed:
                 break
             }
             return
@@ -368,6 +392,9 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         }
 
         resizeToFitActiveRow(recenter: phaseChanged)
+        if !canBecomeKey {
+            resignKeyFocusIfNeeded()
+        }
     }
 
     private func startRecordingPulse() {
@@ -391,14 +418,6 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
     private func stopRecordingPulse() {
         statusDot.layer?.removeAnimation(forKey: Self.pulseAnimationKey)
         statusDot.layer?.opacity = 1
-    }
-
-    private static func clampedFrame(_ rect: CGRect, within bounds: CGRect) -> CGRect {
-        let maxX = max(bounds.minX + 8, bounds.maxX - rect.width - 8)
-        let maxY = max(bounds.minY + 6, bounds.maxY - rect.height - 6)
-        let clampedX = min(max(rect.minX, bounds.minX + 8), maxX)
-        let clampedY = min(max(rect.minY, bounds.minY + 6), maxY)
-        return CGRect(x: clampedX.rounded(), y: clampedY.rounded(), width: rect.width, height: rect.height)
     }
 
     // MARK: - Test & Control Helpers
@@ -446,24 +465,6 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         updated.countdownSeconds = (updated.countdownSeconds == 3) ? 0 : 3
         settings = updated
         onSettingsChanged?(updated)
-    }
-
-    private func badgeSummary(for settings: RecordingSettings, paused: Bool) -> String {
-        if paused {
-            return CCXL10n.text("\(settings.format.label) · Paused", zh: "\(settings.format.label) · 已暂停")
-        }
-        let fps = settings.effectiveFPS
-        guard settings.format.supportsAudio else { return "GIF · \(fps)fps" }
-        switch (settings.effectiveSystemAudio, settings.effectiveMicrophone) {
-        case (true, true):
-            return CCXL10n.text("\(settings.format.label) · \(fps)fps · Sys+Mic", zh: "\(settings.format.label) · \(fps)fps · 系统+麦")
-        case (true, false):
-            return CCXL10n.text("\(settings.format.label) · \(fps)fps · Audio", zh: "\(settings.format.label) · \(fps)fps · 音频")
-        case (false, true):
-            return CCXL10n.text("\(settings.format.label) · \(fps)fps · Mic", zh: "\(settings.format.label) · \(fps)fps · 麦克风")
-        case (false, false):
-            return CCXL10n.text("\(settings.format.label) · \(fps)fps · Mute", zh: "\(settings.format.label) · \(fps)fps · 静音")
-        }
     }
 
     // MARK: - Layout & Construction
@@ -633,7 +634,10 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         infoStack.spacing = 6
         infoStack.setHuggingPriority(.required, for: .horizontal)
 
-        pauseResumeButton.onTap = { [weak self] in self?.onTogglePause?() }
+        pauseResumeButton.onTap = { [weak self] in
+            self?.onTogglePause?()
+            self?.resignKeyFocusIfNeeded()
+        }
 
         let stopButton = PrimaryPillButton(
             symbol: "stop.fill",
@@ -642,9 +646,11 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             tooltip: CCXL10n.text("Stop Recording (Return)", zh: "停止录制 (Return)")
         ) { [weak self] in
             self?.onStop?()
+            self?.resignKeyFocusIfNeeded()
         }
         let discardButton = CloseIconButton(tooltip: CCXL10n.text("Cancel Recording (Esc)", zh: "取消录制 (Esc)")) { [weak self] in
             self?.onCancel?()
+            self?.resignKeyFocusIfNeeded()
         }
 
         recordingRow.addArrangedSubview(statusDot)
@@ -758,38 +764,4 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         completedRow.addArrangedSubview(copyButton)
         completedRow.addArrangedSubview(discardButton)
     }
-
-    private static func makeDivider() -> NSView {
-        let divider = CCXLiquidGlassSurface.makeHairlineDivider(
-            height: 18,
-            wrapperWidth: 9,
-            wrapperHeight: 20,
-            color: NSColor.white.withAlphaComponent(0.24)
-        )
-        divider.setContentHuggingPriority(.required, for: .horizontal)
-        divider.setContentCompressionResistancePriority(.required, for: .horizontal)
-        return divider
-    }
-
-    static func frame(for captureRect: CGRect, size: CGSize, visibleFrame: CGRect) -> CGRect {
-        let gap: CGFloat = 8
-        var origin = CGPoint(x: (captureRect.midX - size.width / 2).rounded(), y: captureRect.minY - gap - size.height)
-        if origin.y < visibleFrame.minY + 6 {
-            let aboveY = captureRect.maxY + gap
-            if aboveY + size.height <= visibleFrame.maxY - 6 {
-                origin.y = aboveY
-            } else {
-                origin.y = visibleFrame.minY + 14
-            }
-        }
-        let maxX = max(visibleFrame.minX + 8, visibleFrame.maxX - size.width - 8)
-        let maxY = max(visibleFrame.minY + 6, visibleFrame.maxY - size.height - 6)
-        origin.x = min(max(origin.x, visibleFrame.minX + 8), maxX)
-        origin.y = min(max(origin.y, visibleFrame.minY + 6), maxY)
-        return CGRect(origin: origin, size: size)
-    }
-}
-
-private extension NSWindow.Level {
-    static let statusBarLevelPlusOne = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
 }

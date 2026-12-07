@@ -93,6 +93,7 @@ public final class RecordingCoordinator {
     var screenLookupForTesting: ((CGDirectDisplayID) -> NSScreen?)?
     var stopHandlerForTesting: (() -> Void)?
     var startCaptureHandlerForTesting: ((RecordingRegion, RecordingSettings) -> Void)?
+    var reactivatePreviousAppHandlerForTesting: ((NSRunningApplication?) -> Void)?
     var countdownStepDurationForTesting: Duration = .seconds(1)
 
     // MARK: - Lock-Backed Teardown Resource Accessors
@@ -324,28 +325,40 @@ public final class RecordingCoordinator {
     public func togglePause() {
         switch phase {
         case .recording:
-            stopElapsedTimer()
-            lastEmittedElapsedSecond = nil
-            engine?.pause()
-            if let start = activeSegmentStartTime {
-                accumulatedElapsed += max(0, ProcessInfo.processInfo.systemUptime - start)
-                activeSegmentStartTime = nil
-            }
-            phase = .paused
-            refreshChrome()
-            emitMenuBarStatus()
+            pauseActiveRecording()
         case .paused:
-            engine?.resume()
-            activeSegmentStartTime = ProcessInfo.processInfo.systemUptime
-            phase = .recording
-            let elapsed = currentElapsedSeconds()
-            lastEmittedElapsedSecond = max(0, Int(elapsed.rounded(.down)))
-            refreshChrome()
-            startElapsedTimer()
-            emitMenuBarStatus(elapsed: elapsed)
+            resumePausedRecording()
         case .ready, .countdown, .finalizing, .completed:
             break
         }
+    }
+
+    func pauseActiveRecording() {
+        guard case .recording = phase else { return }
+        stopElapsedTimer()
+        lastEmittedElapsedSecond = nil
+        engine?.pause()
+        if let start = activeSegmentStartTime {
+            accumulatedElapsed += max(0, ProcessInfo.processInfo.systemUptime - start)
+            activeSegmentStartTime = nil
+        }
+        phase = .paused
+        refreshChrome()
+        controlPanel?.resignKeyFocusIfNeeded()
+        emitMenuBarStatus()
+    }
+
+    func resumePausedRecording() {
+        guard case .paused = phase else { return }
+        engine?.resume()
+        activeSegmentStartTime = ProcessInfo.processInfo.systemUptime
+        phase = .recording
+        let elapsed = currentElapsedSeconds()
+        lastEmittedElapsedSecond = max(0, Int(elapsed.rounded(.down)))
+        refreshChrome()
+        controlPanel?.resignKeyFocusIfNeeded()
+        startElapsedTimer()
+        emitMenuBarStatus(elapsed: elapsed)
     }
 
     public func stopActiveRecording() {
@@ -425,6 +438,7 @@ public final class RecordingCoordinator {
             savePanelRequestID &+= 1
             let generation = sessionGeneration
             let requestID = savePanelRequestID
+            borderPanel?.orderOut(nil)
             controlPanel?.setTemporarilyHidden(true)
             controlPanel?.orderOut(nil)
             requestSavePanel(result) { [weak self] didSave in
@@ -440,6 +454,9 @@ public final class RecordingCoordinator {
                 if didSave {
                     self.tearDown(outcome: .cancelled, deleteStagedFile: false)
                 } else {
+                    if !self.isBorderHiddenForDisconnectedDisplay {
+                        self.borderPanel?.orderFrontRegardless()
+                    }
                     self.controlPanel?.setTemporarilyHidden(false)
                     self.controlPanel?.makeKeyAndOrderFront(nil)
                 }
@@ -609,6 +626,15 @@ public final class RecordingCoordinator {
     var controlPanelForTesting: RecordingControlPanel? { controlPanel }
     var isSavePanelInFlightForTesting: Bool { isSavePanelInFlight }
     var isBorderHiddenForDisconnectedDisplayForTesting: Bool { isBorderHiddenForDisconnectedDisplay }
+    var hasActiveElapsedTimerForTesting: Bool { elapsedTimer != nil }
+
+    func setEngineForTesting(_ testEngine: ScreenRecordingEngine?) {
+        self.engine = testEngine
+    }
+
+    func startElapsedTimerForTesting() {
+        startElapsedTimer()
+    }
 
     static func isActiveStagedURLForTesting(_ url: URL) -> Bool {
         let standardized = url.standardizedFileURL

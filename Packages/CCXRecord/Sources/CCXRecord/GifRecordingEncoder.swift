@@ -20,7 +20,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     public static let defaultMaxBufferedBytes = defaultMaxSpoolBytes
 
     private static let maxDimension = 4_096
-    private static let maxSourcePixelDimension = 16_384
+    static let maxSourcePixelDimension = 16_384
     private static let maxFPS = 60
     private static let maxFrameDelay: TimeInterval = 4.0
     private static let minFrameDelay: TimeInterval = 0.02
@@ -69,10 +69,13 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         var droppedVideoFrames = 0
         var onLimitReached: (@Sendable () -> Void)?
         var onFinalizeProgress: (@Sendable (Double) -> Void)?
+        var onError: (@Sendable (Error) -> Void)?
+        var didReportError = false
         var onBeforeEncodeFrameForTesting: (@Sendable (Int) -> Void)?
+        var simulatedSpoolWriteErrnoForTesting: Int32?
     }
 
-    private let queue = DispatchQueue(label: "com.lizhichaox.ccx.gif-encoder", qos: .userInitiated)
+    let queue = DispatchQueue(label: "com.lizhichaox.ccx.gif-encoder", qos: .userInitiated)
     let gate: OSAllocatedUnfairLock<GateState>
     private let outputURL: URL
     private let spoolURL: URL
@@ -89,7 +92,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     private var spooledFrames: [SpooledFrameMeta] = []
     var spoolWriteError: Error?
 
-    private var activeWriter: StreamingGifWriter?
+    var activeWriter: StreamingGifWriter?
     var lazyScaleContext: CGContext?
     let rgbColorSpace: CGColorSpace
 
@@ -101,7 +104,7 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     private var lastObservedPTS: TimeInterval = 0
     private var delayCarry: TimeInterval = 0
     private var writtenFrames = 0
-    private var materializedFrameCount = 0
+    var materializedFrameCount = 0
     private var isFinished = false
     private var finishedDuration: TimeInterval = 0
     private var finishedError: Error?
@@ -116,9 +119,19 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         set { gate.withLock { $0.onFinalizeProgress = newValue } }
     }
 
+    public var onError: (@Sendable (Error) -> Void)? {
+        get { gate.withLock { $0.onError } }
+        set { gate.withLock { $0.onError = newValue } }
+    }
+
     var onBeforeEncodeFrameForTesting: (@Sendable (Int) -> Void)? {
         get { gate.withLock { $0.onBeforeEncodeFrameForTesting } }
         set { gate.withLock { $0.onBeforeEncodeFrameForTesting = newValue } }
+    }
+
+    var simulatedSpoolWriteErrnoForTesting: Int32? {
+        get { gate.withLock { $0.simulatedSpoolWriteErrnoForTesting } }
+        set { gate.withLock { $0.simulatedSpoolWriteErrnoForTesting = newValue } }
     }
 
     var droppedVideoFrameCountForTesting: Int {
@@ -134,7 +147,8 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         maxFrameCount: Int = GifRecordingEncoder.defaultMaxFrameCount,
         maxBufferedBytes: Int = GifRecordingEncoder.defaultMaxBufferedBytes,
         onLimitReached: (@Sendable () -> Void)? = nil,
-        onFinalizeProgress: (@Sendable (Double) -> Void)? = nil
+        onFinalizeProgress: (@Sendable (Double) -> Void)? = nil,
+        onError: (@Sendable (Error) -> Void)? = nil
     ) throws {
         guard pixelSize.width.isFinite, pixelSize.height.isFinite,
               pixelSize.width > 0, pixelSize.height > 0
@@ -167,7 +181,11 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         let budgetFrames = max(1, max(1, maxBufferedBytes) / max(1, totalBytes))
         self.maxFrames = max(1, min(max(1, maxFrameCount), budgetFrames))
         self.gate = OSAllocatedUnfairLock(
-            initialState: GateState(onLimitReached: onLimitReached, onFinalizeProgress: onFinalizeProgress)
+            initialState: GateState(
+                onLimitReached: onLimitReached,
+                onFinalizeProgress: onFinalizeProgress,
+                onError: onError
+            )
         )
         let fingerprintLength = Self.fingerprintGrid * Self.fingerprintGrid * 3
         self.pendingFingerprint = [UInt8](repeating: 0, count: fingerprintLength)
@@ -189,31 +207,9 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             _ = Darwin.close(spoolFD)
             spoolFD = -1
         }
-    }
-
-    static func validateBGRAPixelBuffer(_ pixelBuffer: CVPixelBuffer) -> (width: Int, height: Int, bytesPerRow: Int)? {
-        guard !CVPixelBufferIsPlanar(pixelBuffer),
-              CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA
-        else {
-            return nil
+        if !isFinished {
+            RecordingFileSecurity.removeRegularFileIfPresent(at: outputURL)
         }
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
-        guard width > 0, height > 0,
-              width <= Self.maxSourcePixelDimension,
-              height <= Self.maxSourcePixelDimension
-        else {
-            return nil
-        }
-        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
-        guard !rowOverflow, bytesPerRow >= rowBytes else { return nil }
-        let (lastRowOffset, offsetOverflow) = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
-        let (minRequiredBytes, totalOverflow) = lastRowOffset.addingReportingOverflow(rowBytes)
-        guard !offsetOverflow, !totalOverflow, minRequiredBytes > 0 else { return nil }
-        let dataSize = CVPixelBufferGetDataSize(pixelBuffer)
-        guard dataSize == 0 || dataSize >= minRequiredBytes else { return nil }
-        return (width, height, bytesPerRow)
     }
 
     public func appendVideo(pixelBuffer: CVPixelBuffer, pts: CMTime) {
@@ -330,16 +326,29 @@ public final class GifRecordingEncoder: @unchecked Sendable {
     }
 
     public func cancel() {
+        markCancelledOnGate()
+        queue.async {
+            guard !self.isFinished else { return }
+            self.abortForCancellation()
+        }
+    }
+
+    /// Synchronously cancels encoding and removes the partial output file and spool descriptor.
+    func cancelAndWait() {
+        markCancelledOnGate()
+        queue.sync {
+            guard !isFinished else { return }
+            abortForCancellation()
+        }
+    }
+
+    private func markCancelledOnGate() {
         gate.withLock { state in
             state.isAcceptingInput = false
             state.isCancelled = true
             state.items.removeAll()
             state.pendingVideoCount = 0
             state.pendingImageCount = 0
-        }
-        queue.async { [weak self] in
-            guard let self, !self.isFinished else { return }
-            self.abortForCancellation()
         }
     }
 
@@ -362,11 +371,19 @@ public final class GifRecordingEncoder: @unchecked Sendable {
             continuation.resume(throwing: CancellationError())
             return
         }
+        if let spoolFailure = spoolWriteError {
+            failFastForSpoolError(spoolFailure, continuation: continuation)
+            return
+        }
 
         drainPending()
         if gate.withLock({ $0.isCancelled }) {
             abortForCancellation()
             continuation.resume(throwing: CancellationError())
+            return
+        }
+        if let spoolFailure = spoolWriteError {
+            failFastForSpoolError(spoolFailure, continuation: continuation)
             return
         }
 
@@ -526,6 +543,17 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         continuation.resume(returning: (duration, writtenFrames))
     }
 
+    private func failFastForSpoolError(
+        _ error: Error,
+        continuation: CheckedContinuation<(duration: TimeInterval, frameCount: Int), Error>
+    ) {
+        isFinished = true
+        pendingFrame = nil
+        cleanupFinalizeArtifacts(removeOutput: true)
+        finishedError = error
+        continuation.resume(throwing: error)
+    }
+
     private func abortForCancellation() {
         isFinished = true
         finishedError = CancellationError()
@@ -550,49 +578,6 @@ public final class GifRecordingEncoder: @unchecked Sendable {
         if spoolFD >= 0 {
             _ = Darwin.close(spoolFD)
             spoolFD = -1
-        }
-    }
-
-    // MARK: - Testing Diagnostics
-
-    func debugSpoolDescriptorInfo() async -> (isOpen: Bool, permissions: mode_t, linkCount: Int) {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                guard let self, self.spoolFD >= 0 else {
-                    continuation.resume(returning: (false, 0, 0))
-                    return
-                }
-                var st = stat()
-                guard fstat(self.spoolFD, &st) == 0 else {
-                    continuation.resume(returning: (false, 0, 0))
-                    return
-                }
-                continuation.resume(returning: (true, st.st_mode & 0o777, Int(st.st_nlink)))
-            }
-        }
-    }
-
-    func debugMaterializedFrameCount() async -> Int {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                continuation.resume(returning: self?.materializedFrameCount ?? 0)
-            }
-        }
-    }
-
-    func debugIsDestinationReleased() async -> Bool {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                continuation.resume(returning: self?.activeWriter == nil && (self?.currentFrameBuffer.isEmpty ?? true))
-            }
-        }
-    }
-
-    func debugHasAllocatedScaleContext() async -> Bool {
-        await withCheckedContinuation { continuation in
-            queue.async { [weak self] in
-                continuation.resume(returning: self?.lazyScaleContext != nil)
-            }
         }
     }
 

@@ -58,12 +58,8 @@ final class RecordingBorderPanel: NSPanel {
         contentView = borderView
         initialFirstResponder = borderView
 
-        borderView.onRegionChanged = { [weak self] updated in
-            self?.onRegionChanged?(updated)
-        }
-        borderView.onInteractionStateChanged = { [weak self] active in
-            self?.onInteractionStateChanged?(active)
-        }
+        borderView.onRegionChanged = { [weak self] in self?.onRegionChanged?($0) }
+        borderView.onInteractionStateChanged = { [weak self] in self?.onInteractionStateChanged?($0) }
         setFrame(region.displayFrame, display: true)
     }
 
@@ -129,19 +125,28 @@ final class RecordingBorderPanel: NSPanel {
         return borderView.cancelActiveAdjustment()
     }
 
+    /// Releases key window focus once the border panel enters non-interactive capture chrome.
+    func resignKeyFocusIfNeeded() {
+        guard !isInteractive else { return }
+        makeFirstResponder(nil)
+        guard isKeyWindow else { return }
+        resignKey()
+        if isVisible {
+            orderOut(nil)
+            orderFrontRegardless()
+        }
+    }
+
     private func applyCaptureChrome(phase: RecordingPhase, region: RecordingRegion) {
         let wasInteractive = isInteractive
         isInteractive = false
         ignoresMouseEvents = true
         acceptsMouseMovedEvents = false
         let outsetRect = region.screenRect.insetBy(dx: -4, dy: -4)
-        if frame != outsetRect {
-            setFrame(outsetRect, display: true)
-        }
+        if frame != outsetRect { setFrame(outsetRect, display: true) }
         borderView.applyCaptureChrome(phase: phase, region: region)
-        if wasInteractive {
-            NSCursor.arrow.set()
-        }
+        resignKeyFocusIfNeeded()
+        if wasInteractive { NSCursor.arrow.set() }
     }
 }
 
@@ -782,10 +787,8 @@ private final class RecordingBorderView: NSView {
     }
 
     private func rectsNearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
-        abs(lhs.minX - rhs.minX) < 0.25 &&
-            abs(lhs.minY - rhs.minY) < 0.25 &&
-            abs(lhs.width - rhs.width) < 0.25 &&
-            abs(lhs.height - rhs.height) < 0.25
+        abs(lhs.minX - rhs.minX) < 0.25 && abs(lhs.minY - rhs.minY) < 0.25
+            && abs(lhs.width - rhs.width) < 0.25 && abs(lhs.height - rhs.height) < 0.25
     }
 }
 
