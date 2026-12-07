@@ -2,6 +2,28 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.12.1] - 2026-12-07
+
+### Improved
+- **Lightweight Resident Memory & Hot-Path Performance (`CCXCore`, `CCXAnnotate`, `CCXCapture`, `CCXPin`, `CCXRecord`, `App`)**:
+  - Added non-lazy `MosaicImageCache.clearSharedGPUCaches()` and `AnnotationItem.clearTextMeasureCache()` hooks invoked via `SnipOverlayController.close()`, `PinAnnotationController`, and `SnipCoordinator.purgeCachedResources()` (on Clear History), while evicting full-display blur buffers on ROI entry and preventing 6K cache thrashing.
+  - Lazily instantiated floating-pin Liquid Glass auxiliary subviews (`hoverToolbarControl`, `clickThroughBadge`, `hudView`), compressed committed pin `baseImage` bitmaps into compact PNGs while trimming 60-step undo history when idle, pixel-bounded direct-drawn `.text`/`.color` pin `CABackingStore` area for Retina displays, and sliced `PinManager.closeAllPins()` to the retained 5-item FIFO tail before PNG encoding.
+  - Cached polyline bounding boxes (`cachedPolylineBounds`), introduced a bounded `ScrollBGRABufferPool` (max 3 buffers) with progressive per-slice `autoreleasepool` release in `ScrollImageStitcher`, eliminated multi-display 120Hz `clearHover()` cursor IPC churn, detached oversized `IOSurface`-backed crops, and applied rounded-window corner masks in-place during annotation baking.
+  - Fixed `ClipboardStore.recordAndCopyImage` `changeCount` ordering to restore Pin's zero-decode fast path, skipped redundant `@MainActor` PNG re-decoding on compact images, fixed narrow-tall thumbnail `CGDataProvider` retention, and paused the hourly `clearAfter24Hours` timer when history is empty.
+  - Added adaptive per-PID slow-query pacing in `AXQueryWorker` and per-call deadline checks in `AXElementReader`'s single-attribute fallback paths.
+
+### Fixed
+- **Zero-Interference Focus, Keyboard, Cursor, Audio & Full-Screen Space Handling (`App`, `CCXCapture`, `CCXPin`, `CCXRecord`)**:
+  - Resigned key focus on `RecordingBorderPanel` and `RecordingControlPanel` when entering `.recording`/`.paused`/`.finalizing` so typing and shortcuts (`Space`, `Return`, `Esc`, `⌘W`) always go to the recorded app, hid `RecordingBorderPanel` while Save As is open, and disabled `captureMicrophone` during recording pause so the orange mic indicator turns off and Bluetooth headsets exit HFP/SCO.
+  - Paused `ScreenRecordingEngine` and elapsed ticking before showing live recording discard confirmation alerts (preventing self-recorded dialogs), applied `[.canJoinAllSpaces, .fullScreenAuxiliary]` across all confirmation alerts (recording, pin annotation, scroll discard, and termination) to prevent full-screen Space yanks, and restored the previous frontmost app upon dismissal.
+  - Fixed `[weak view]` capture in `SnipOverlayController`'s AX completion closure to eliminate off-main-thread `NSView` deallocation risk, switched `ScrollCaptureController` HUD presentation to `orderFrontRegardless()` to preserve document keyboard scrolling, paused pin annotation cursor overrides when non-key, and added `GifRecordingEncoder.onError` + fail-fast `ENOSPC` termination plus deterministic staged-file cleanup on mid-init cancellation.
+
+### Security
+- **Privacy Clipboard Boundary, Check-Only Default Updates & Hardened Primitives (`CCXCore`, `App`, `CCXRecord`, `scripts`)**:
+  - Skipped third-party `org.nspasteboard.ConcealedType` and `org.nspasteboard.TransientType` clipboard items (e.g., password managers) across `peekPinBadge()`, `readPinPayload()`, `readImage()`, and `cachedClipboardIdentityIfKnown()`, bounded peek string reads to 64 KB UTF-8, and avoided remote-mount UTI probes on extensionless file URLs.
+  - Made background update checks metadata-only by default (`AppUpdateManager.automaticallyInstallsUpdates`, default `false`, with an opt-in Settings toggle), wired `CCXManifestSigningPublicKey` (`App/Info.plist` + `project.yml` + `Config/LocalSigning.xcconfig.example`) with fail-closed public/private key verification in `scripts/package-release.sh`, tightened `api.github.com` / `*.githubusercontent.com` URL rules, strengthened post-exit `codesign -R` requirements, added `cleanupUninstalledStagingOnTerminate()`, and included `$TMPDIR/CCXUpdates` recursively in Settings → Resource Usage.
+  - Added `O_NOFOLLOW` to `RecordingFileSecurity.openParentDirectory`, `O_CLOEXEC` to remaining `AtomicFileWriter` / `ClipboardImageCodec` opens, `lstat` directory pruning, `StreamingUpdateSessionDelegate.deinit` FD cleanup, UID checks in `SnipHistoryPersistence`, lock-free `PermissionManager.runProcess` termination with `SIGKILL` escalation, 5s timeout on `verifyScreenRecordingLive`, and 24h / `.clearOnQuit` pasteboard recording synchronization.
+
 ## [0.12.0] - 2026-12-06
 
 ### Added
