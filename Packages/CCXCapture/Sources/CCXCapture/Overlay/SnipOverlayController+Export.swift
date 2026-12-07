@@ -334,29 +334,19 @@ extension SnipOverlayController {
         return SnipResult(image: finalImage, scale: scale, screenRect: screenRect)
     }
 
-    /// Copies `cropped` into a tightly-sized standalone `CGImage` when smaller than `fullImage`
-    /// (or `forceDetach` is `true`) so pinned snips and scroll sessions do not retain full-display
-    /// `IOSurface` framebuffers.
+    /// Copies `cropped` into a tightly-sized standalone 8-bit RGBA `CGImage` so pinned snips,
+    /// history items, and scroll sessions never retain full-display GPU `IOSurface` framebuffers
+    /// (including large `>= 75%` or HDR crops).
     nonisolated static func detachCroppedImage(
         _ cropped: CGImage,
         from fullImage: CGImage,
         forceDetach: Bool = false
     ) -> CGImage {
+        _ = (fullImage, forceDetach)
         let cropW = cropped.width
         let cropH = cropped.height
         let (cropPixels, cropOverflow) = cropW.multipliedReportingOverflow(by: cropH)
         guard !cropOverflow, cropPixels > 0, cropPixels <= 150_000_000 else { return cropped }
-
-        if !forceDetach {
-            let (fullPixels, fullOverflow) = fullImage.width.multipliedReportingOverflow(by: fullImage.height)
-            guard !fullOverflow, fullPixels > 0 else { return cropped }
-            // Detach when crop is < 75% of the full display pixel area.
-            let (cropTimes4, c4Overflow) = cropPixels.multipliedReportingOverflow(by: 4)
-            let (fullTimes3, f3Overflow) = fullPixels.multipliedReportingOverflow(by: 3)
-            if !c4Overflow && !f3Overflow && cropTimes4 >= fullTimes3 {
-                return cropped
-            }
-        }
 
         guard let context = WindowCornerMaskExtractor.makeOutputRGBAContext(
             width: cropW,
@@ -372,8 +362,8 @@ extension SnipOverlayController {
     }
 
     /// Crops the exact backing pixels, bakes any committed annotations at full Retina resolution,
-    /// and applies any resolved adaptive window-corner mask after baking so annotations crossing
-    /// rounded corners are cleanly clipped too.
+    /// and applies any resolved adaptive window-corner mask in-place inside the bake context so
+    /// annotations crossing rounded corners are clipped without a second full-crop bitmap allocation.
     static func makeResult(
         localRect: CGRect,
         snapshot: DisplaySnapshot,
@@ -393,31 +383,68 @@ extension SnipOverlayController {
             )
         }
         let imageSize = CGSize(width: snapshot.image.width, height: snapshot.image.height)
-        let pixelRect = CoordinateConverter.appKitLocalRectToImagePixelRect(
+        let rawPixelRect = CoordinateConverter.appKitLocalRectToImagePixelRect(
             localRect,
             screenSize: snapshot.screenFrame.size,
             imageSize: imageSize
         ).integral
-        guard pixelRect.width >= 1, pixelRect.height >= 1 else { return nil }
+        let imageBounds = CGRect(origin: .zero, size: imageSize)
+        let pixelRect = rawPixelRect.standardized.intersection(imageBounds).integral
+        guard !pixelRect.isNull, pixelRect.width >= 1, pixelRect.height >= 1 else { return nil }
+
+        let scale = snapshot.screenFrame.width > 0 ? imageSize.width / snapshot.screenFrame.width : snapshot.backingScaleFactor
+        let screenRect = localRect.offsetBy(dx: snapshot.screenFrame.minX, dy: snapshot.screenFrame.minY)
+
+        // Pre-extract tiny corner patches (<= 72pt) so they can modulate the bake context in-place
+        // without allocating a second full-crop bitmap buffer after baking.
+        let extractedPatches: WindowCornerMaskExtractor.ExtractedCornerPatches?
+        if cornerMask == nil,
+           let cornerTarget,
+           let windowSilhouette,
+           Self.silhouetteMatchesTarget(windowSilhouette, target: cornerTarget) {
+            extractedPatches = WindowCornerMaskExtractor.extractCornerPatches(
+                windowImage: windowSilhouette.image,
+                windowFrame: cornerTarget.backingWindowFrame,
+                selectionRect: screenRect,
+                eligibleCorners: cornerTarget.eligibleCorners,
+                outputPixelSize: (width: Int(pixelRect.width), height: Int(pixelRect.height)),
+                displayScale: windowSilhouette.pointPixelScale
+            )
+        } else {
+            extractedPatches = nil
+        }
+
+        var appliedMaskInPlace = false
         guard let baked = AnnotationRenderer.bake(
             baseImage: snapshot.image,
             localSelectionRect: localRect,
             pixelCropRect: pixelRect,
             screenSize: snapshot.screenFrame.size,
             document: document,
-            mosaicCache: mosaicCache
+            mosaicCache: mosaicCache,
+            postProcessContext: extractedPatches.map { patches in
+                { context in
+                    appliedMaskInPlace = WindowCornerMaskExtractor.applyExtractedPatches(patches, in: context)
+                }
+            }
         ) else {
             return nil
         }
-        let scale = snapshot.screenFrame.width > 0 ? imageSize.width / snapshot.screenFrame.width : snapshot.backingScaleFactor
-        let screenRect = localRect.offsetBy(dx: snapshot.screenFrame.minX, dy: snapshot.screenFrame.minY)
-        let finalImage = applyAdaptiveCornerMaskIfNeeded(
-            to: baked,
-            globalRect: screenRect,
-            cornerTarget: cornerTarget,
-            windowSilhouette: windowSilhouette,
-            cornerMask: cornerMask
-        )
+
+        let finalImage: CGImage
+        if let cornerMask {
+            finalImage = WindowCornerMaskExtractor.applyMask(cornerMask, to: baked)
+        } else if appliedMaskInPlace {
+            finalImage = baked
+        } else {
+            finalImage = applyAdaptiveCornerMaskIfNeeded(
+                to: baked,
+                globalRect: screenRect,
+                cornerTarget: cornerTarget,
+                windowSilhouette: windowSilhouette,
+                cornerMask: nil
+            )
+        }
         return SnipResult(image: finalImage, scale: scale, screenRect: screenRect)
     }
 

@@ -1177,4 +1177,95 @@ struct ScrollImageStitcherTests {
         }
         #expect(stitcher.stitchedFrameCount == 0 && stitcher.totalStitchedHeight == 0)
     }
+
+    @Test func scrollBGRABufferPoolReusesBoundedBuffersAcrossFramesHandlesPaddingGeometryChangeAndDrain() throws {
+        let width = 320
+        let viewportH = 240
+        let shifts = (0..<12).map { $0 * 48 }
+        let docHeight = shifts.last! + viewportH
+        let doc = try renderSyntheticDocument(width: width, height: docHeight)
+
+        func makePaddedPixelBuffer(from image: CGImage) throws -> CVPixelBuffer {
+            let source = try #require(ScrollFrameBuffer(cgImage: image))
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [kCVPixelBufferBytesPerRowAlignmentKey as String: 256]
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault,
+                source.width,
+                source.height,
+                kCVPixelFormatType_32BGRA,
+                attrs as CFDictionary,
+                &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+            let dstBase = try #require(CVPixelBufferGetBaseAddress(pixelBuffer)).assumingMemoryBound(to: UInt8.self)
+            let dstBPR = CVPixelBufferGetBytesPerRow(pixelBuffer)
+            source.bgraData.withUnsafeBytes { raw in
+                guard let srcBase = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for y in 0..<source.height {
+                    dstBase.advanced(by: y * dstBPR)
+                        .update(from: srcBase.advanced(by: y * source.bytesPerRow), count: source.bytesPerRow)
+                }
+            }
+            return pixelBuffer
+        }
+
+        let pool = ScrollBGRABufferPool(maxPooledBuffers: 3)
+        let filter = ScrollPixelBufferFingerprintFilter(bufferPool: pool)
+        let stitcher = ScrollImageStitcher(scale: 2)
+
+        for (idx, offset) in shifts.enumerated() {
+            try autoreleasepool {
+                let pb = try makePaddedPixelBuffer(from: try renderViewport(from: doc, scrollY: offset, viewportHeight: viewportH))
+                guard case let .copied(frame) = filter.copyFrameIfChanged(pixelBuffer: pb, extractColorSpace: idx == 0) else {
+                    Issue.record("Expected distinct scrolled frame #\(idx) to be copied")
+                    return
+                }
+                #expect(stitcher.append(frame))
+            }
+        }
+
+        // Across 12 full frames, bounded reuse keeps raw allocations <= 3 and serves the rest from pool hits.
+        #expect(filter.copiedFrameCount == shifts.count)
+        #expect(pool.totalAllocationsForTesting <= 3)
+        #expect(pool.poolHitsForTesting >= shifts.count - 3)
+        #expect(pool.pooledCountForTesting <= 3)
+
+        // Drain + close before finalizing releases idle buffers immediately and keeps stitched output pixel-exact.
+        filter.drainBufferPool(close: true)
+        #expect(pool.pooledCountForTesting == 0)
+        let final = try #require(stitcher.consumeAndBuildFinalImage())
+        #expect(try maxPixelChannelDiff(final, doc) == 0)
+        #expect(pool.pooledCountForTesting == 0)
+
+        // Geometry change evicts stale mismatched-size idle buffers and preserves exact pixels.
+        let resizePool = ScrollBGRABufferPool(maxPooledBuffers: 3)
+        let resizeFilter = ScrollPixelBufferFingerprintFilter(bufferPool: resizePool)
+        try autoreleasepool {
+            let pbA = try makePaddedPixelBuffer(from: try renderViewport(from: doc, scrollY: 0, viewportHeight: viewportH))
+            guard case .copied = resizeFilter.copyFrameIfChanged(pixelBuffer: pbA, extractColorSpace: false) else {
+                Issue.record("Expected initial geometry frame to copy")
+                return
+            }
+        }
+        #expect(resizePool.pooledCountForTesting == 1)
+
+        var retainedSmallFrame: ScrollFrameBuffer?
+        let smallDoc = try renderSyntheticDocument(width: 240, height: 180)
+        let pbSmall = try makePaddedPixelBuffer(from: smallDoc)
+        if case let .copied(smallFrame) = resizeFilter.copyFrameIfChanged(pixelBuffer: pbSmall, extractColorSpace: false) {
+            retainedSmallFrame = smallFrame
+        }
+        let small = try #require(retainedSmallFrame)
+        #expect(resizePool.pooledCountForTesting == 0)
+        #expect(small.width == 240 && small.height == 180)
+
+        // Closing while a frame is still retained keeps its bytes valid and prevents re-entry on release.
+        resizeFilter.drainBufferPool(close: true)
+        #expect(small.bgraData.count == 240 * 180 * 4)
+        retainedSmallFrame = nil
+        #expect(resizePool.pooledCountForTesting == 0)
+    }
 }

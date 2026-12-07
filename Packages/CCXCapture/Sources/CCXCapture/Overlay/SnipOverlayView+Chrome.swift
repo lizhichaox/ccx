@@ -433,9 +433,6 @@ extension SnipOverlayView {
 
     func updateCursor() {
         guard let point = lastMousePoint else {
-            if machine.isHovering {
-                applyCursor(.crosshair, cursor: .crosshair)
-            }
             return
         }
         if isEditingText, let editor = inlineEditor, editor.frame.contains(point) {
@@ -536,6 +533,9 @@ extension SnipOverlayView {
         lastAppliedCursor = cursor
         guard kind != lastCursorKind || NSCursor.current != cursor else { return }
         lastCursorKind = kind
+        guard window != nil else { return }
+        didSetSystemCursor = true
+        systemCursorSetCountForTesting += 1
         cursor.set()
     }
 

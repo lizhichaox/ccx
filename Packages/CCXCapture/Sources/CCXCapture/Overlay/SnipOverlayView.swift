@@ -98,10 +98,12 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     var editingOriginalStyle: AnnotationStyle?
     var cheatSheetView: ShortcutCheatSheetView?
     var lastAppliedCursor: NSCursor?
+    var didSetSystemCursor = false
 
     internal var isCheatSheetVisibleForTesting: Bool { cheatSheetView != nil }
     internal var cheatSheetEntriesForTesting: [ShortcutCheatSheetEntry]? { cheatSheetView?.entries }
     internal var currentCursorForTesting: NSCursor? { lastAppliedCursor }
+    internal var systemCursorSetCountForTesting = 0
     internal var colorFormatForTesting: ColorFormat { colorFormat }
     internal var refreshCountForTesting = 0
 
@@ -323,6 +325,10 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func cursorUpdate(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if containsPoint(local, allowClosedEdge: true) {
+            lastMousePoint = local
+        }
         invalidateCursor()
     }
 
@@ -339,6 +345,13 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         dismissCheatSheet()
         cancelInlineTextEditor()
         sizeHUD.hideImmediately()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+            self.trackingArea = nil
+        }
+        lastCursorKind = nil
+        lastAppliedCursor = nil
+        didSetSystemCursor = false
         toolbar.cancelDragging()
         toolbar.onAction = nil
         toolbar.onToolSelected = nil

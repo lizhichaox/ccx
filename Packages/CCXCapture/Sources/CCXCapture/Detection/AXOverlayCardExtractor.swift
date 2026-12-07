@@ -41,7 +41,12 @@ enum AXOverlayCardExtractor {
                 let appElement = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(appElement, perCallTimeout)
                 var readTimedOut = false
-                let axWindows = AXElementReader.readWindows(of: appElement, timedOut: &readTimedOut)
+                let axWindows = AXElementReader.readWindows(
+                    of: appElement,
+                    deadline: overlayDeadline,
+                    isCancelled: isCancelled,
+                    timedOut: &readTimedOut
+                )
                 appEntry = (appElement, axWindows, readTimedOut)
                 cachedWindowsByPID[pid] = appEntry
             }
@@ -86,7 +91,9 @@ enum AXOverlayCardExtractor {
             let rootAttrs = AXElementReader.readNodeAttributes(
                 axWindow,
                 primaryScreenHeight: primaryScreenHeight,
-                timeout: perCallTimeout
+                timeout: perCallTimeout,
+                deadline: deadline,
+                isCancelled: isCancelled
             )
             if rootAttrs.timedOut {
                 sawTimeout = true
@@ -181,7 +188,9 @@ enum AXOverlayCardExtractor {
         let attrs = AXElementReader.readNodeAttributes(
             element,
             primaryScreenHeight: primaryScreenHeight,
-            timeout: perCallTimeout
+            timeout: perCallTimeout,
+            deadline: deadline,
+            isCancelled: isCancelled
         )
         if attrs.timedOut {
             sawTimeout = true
@@ -276,6 +285,8 @@ enum AXOverlayCardExtractor {
                 of: element,
                 role: attrs.role,
                 maxCount: remainingBudget,
+                deadline: deadline,
+                isCancelled: isCancelled,
                 timedOut: &sawTimeout
             )
             let isSingleChild = children.count == 1

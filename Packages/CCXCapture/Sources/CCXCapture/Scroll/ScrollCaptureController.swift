@@ -264,7 +264,9 @@ final class ScrollCaptureController {
         if presentPanels {
             border.orderFrontRegardless()
             preview?.orderFrontRegardless()
-            hud.makeKeyAndOrderFront(nil)
+            // Keep keyboard focus in the target document so immediate Down Arrow / Page Down / Space
+            // scrolling works without stealing focus until the user explicitly interacts with the HUD.
+            hud.orderFrontRegardless()
         }
 
         hud.updateMetrics(

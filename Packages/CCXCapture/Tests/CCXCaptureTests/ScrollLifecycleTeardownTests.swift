@@ -424,4 +424,37 @@ struct ScrollLifecycleTeardownTests {
             }
         }
     }
+
+    @Test func scrollCaptureStartOrdersHUDWithoutStealingKeyFocusAndButtonsAcceptFirstMouse() throws {
+        let image = try makeSolidImage(width: 240, height: 180)
+        let request = ScrollCaptureRequest(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            screenRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            scale: 1,
+            initialImage: image
+        )
+
+        var outcomes: [SnipOutcome] = []
+        let controller = ScrollCaptureController(
+            request: request,
+            engineStarterForTesting: { _ in },
+            onFinish: { outcomes.append($0) }
+        )
+        defer { controller.cancel() }
+
+        controller.start(presentPanels: true)
+        let hud = try #require(controller.hudPanelForTesting)
+        // HUD must order front without making itself key so immediate Down Arrow / Page Down / Space
+        // scrolling stays with the underlying document until the user clicks the HUD.
+        #expect(!hud.isKeyWindow)
+        #expect(hud.canBecomeKey)
+        #expect(!hud.canBecomeMain)
+        #expect(hud.autoButtonForTesting.acceptsFirstMouse(for: nil))
+        #expect(hud.actionButtonsForTesting.count == 5)
+        for button in hud.actionButtonsForTesting {
+            #expect(button.acceptsFirstMouse(for: nil))
+        }
+    }
 }

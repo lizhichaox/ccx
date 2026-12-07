@@ -12,6 +12,7 @@ public final class SnipCoordinator {
     private var overlay: SnipOverlayController?
     private var scrollController: ScrollCaptureController?
     private var captureTask: Task<Void, Never>?
+    private var overlayPrepTask: Task<Void, Never>?
     private var completion: (@MainActor (SnipOutcome) -> Void)?
     private var lastAnnotationStyle = AnnotationStyle()
     private var lastSelectionByDisplay: [CGDirectDisplayID: CGRect] = [:]
@@ -20,6 +21,10 @@ public final class SnipCoordinator {
     /// Invoked whenever Scroll Capture starts (`true`) or ends/cancels (`false`).
     public var onScrollCaptureStateChanged: ((Bool) -> Void)?
     internal var scrollCaptureStarterForTesting: ((ScrollCaptureRequest, @escaping @MainActor (SnipOutcome) -> Void) -> Void)?
+    internal var sessionCapturerForTesting: (@Sendable () async throws -> ScreenSnapshotEngine.DisplayCaptureSession)?
+    internal var overlayPrepRunnerForTesting: (@MainActor (SmartElementDetector) async -> Void)?
+    internal var overlayPrepTaskForTesting: Task<Void, Never>? { overlayPrepTask }
+    internal var lastSelectionCountForTesting: Int { lastSelectionByDisplay.count }
 
     /// Whether a snip session is currently capturing or showing its overlay.
     public private(set) var isSessionActive = false
@@ -45,18 +50,37 @@ public final class SnipCoordinator {
         let detector = SmartElementDetector()
         detector.refreshWindowList(screenFrames: geometries.values.map(\.frame))
 
-        captureTask = Task { [weak self] in
-            let overlayPrepTask = Task { @MainActor in
+        let prepRunner = overlayPrepRunnerForTesting
+        let prepTask = Task { @MainActor in
+            if let prepRunner {
+                await prepRunner(detector)
+            } else {
                 await detector.prepareOverlayElements()
             }
-            defer { overlayPrepTask.cancel() }
+        }
+        overlayPrepTask = prepTask
+
+        let customCapturer = sessionCapturerForTesting
+        captureTask = Task { [weak self] in
+            defer {
+                prepTask.cancel()
+                if let self, self.overlayPrepTask == prepTask {
+                    self.overlayPrepTask = nil
+                }
+            }
             do {
-                let session = try await ScreenSnapshotEngine.captureSession(
-                    geometries: geometries,
-                    includeShareableWindows: mode == .snip
-                )
+                let session: ScreenSnapshotEngine.DisplayCaptureSession
+                if let customCapturer {
+                    session = try await customCapturer()
+                } else {
+                    session = try await ScreenSnapshotEngine.captureSession(
+                        geometries: geometries,
+                        includeShareableWindows: mode == .snip
+                    )
+                }
+                guard !Task.isCancelled else { return }
                 // Bound waiting on overlay AX pre-capture so a hung WidgetKit XPC can never stall snip launch.
-                let prepCompleted = await Self.awaitTask(overlayPrepTask, timeoutNanoseconds: 160_000_000)
+                let prepCompleted = await Self.awaitTask(prepTask, timeoutNanoseconds: 160_000_000)
                 if !prepCompleted {
                     detector.finalizePendingOverlayFallbackIfNeeded()
                 }
@@ -108,6 +132,18 @@ public final class SnipCoordinator {
     /// Clears remembered per-display selection bounds so prior regions cannot be recalled.
     public func clearLastSelections() {
         lastSelectionByDisplay.removeAll()
+    }
+
+    /// Purges remembered selection regions and shared annotation/GPU caches (e.g., on Clear History).
+    public func purgeCachedResources() {
+        lastSelectionByDisplay.removeAll()
+        AnnotationItem.clearTextMeasureCache()
+        BrushCursorCache.shared.clear()
+        MosaicImageCache.clearSharedGPUCaches()
+    }
+
+    internal func recordSelectionForTesting(displayID: CGDirectDisplayID, rect: CGRect) {
+        lastSelectionByDisplay[displayID] = rect
     }
 
     private func presentOverlay(
@@ -181,6 +217,8 @@ public final class SnipCoordinator {
         isSessionActive = false
         captureTask?.cancel()
         captureTask = nil
+        overlayPrepTask?.cancel()
+        overlayPrepTask = nil
         overlay?.close()
         overlay = nil
         scrollController?.cancel()

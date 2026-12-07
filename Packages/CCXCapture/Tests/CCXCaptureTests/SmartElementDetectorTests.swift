@@ -1218,6 +1218,144 @@ struct SmartElementDetectorTests {
         #expect(elapsed < .milliseconds(150))
     }
 
+    @Test @MainActor func axQueryWorkerAdaptivelyPacesConsistentlySlowPIDWithoutStallingFastPID() async {
+        let slowPID: pid_t = 9101
+        let fastPID: pid_t = 9102
+        let slowWin = AXQueryWorker.WindowTarget(windowID: 301, pid: slowPID, containerFrame: CGRect(x: 0, y: 0, width: 500, height: 400))
+        let fastWin = AXQueryWorker.WindowTarget(windowID: 302, pid: fastPID, containerFrame: CGRect(x: 500, y: 0, width: 500, height: 400))
+
+        let syntheticNow = OSAllocatedUnfairLock<TimeInterval>(initialState: 100.0)
+        let simulatedDuration = OSAllocatedUnfairLock<TimeInterval>(initialState: 0.045)
+        let clock = AXQueryWorker.UptimeClock { syntheticNow.withLock { $0 } }
+
+        let worker = AXQueryWorker(
+            excludedPID: 1,
+            minimumInterval: AXQueryWorker.minimumInterval,
+            slowQueryThreshold: AXQueryWorker.slowQueryLatencyThreshold,
+            clock: clock
+        ) { request, _ in
+            let duration = simulatedDuration.withLock { $0 }
+            syntheticNow.withLock { $0 += duration }
+            return AXQueryWorker.QueryResult(
+                rect: CGRect(x: request.point.x - 10, y: request.point.y - 10, width: 80, height: 30),
+                isOverlay: false,
+                timedOut: false
+            )
+        }
+
+        func runQuery(on target: AXQueryWorker.WindowTarget, x: CGFloat) async {
+            // Advance virtual clock well past pacing interval so enqueue dispatches immediately in the test.
+            syntheticNow.withLock { $0 += 1.0 }
+            let done = DispatchSemaphore(value: 0)
+            worker.enqueue(AXQueryWorker.Request(point: CGPoint(x: x, y: 40), primaryScreenHeight: 982, targetWindow: target, overlayFallback: nil)) { _, _, _ in
+                done.signal()
+            }
+            await waitOnBackground(done)
+        }
+
+        // 1. First near-budget query (45ms >= 39ms threshold) records slowCount=1 without overreacting.
+        await runQuery(on: slowWin, x: 50)
+        #expect(worker.slowQueryCountForTesting(pid: slowPID) == 1)
+        #expect(worker.effectiveIntervalForTesting(pid: slowPID) == AXQueryWorker.minimumInterval)
+
+        // 2. Second & third consecutive slow queries (without `.cannotComplete`) engage adaptive pacing.
+        await runQuery(on: slowWin, x: 60)
+        #expect(worker.slowQueryCountForTesting(pid: slowPID) == 2)
+        let secondInterval = worker.effectiveIntervalForTesting(pid: slowPID)
+        #expect(secondInterval >= 0.13) // 45ms * 3.0 = 135ms -> <= 25% duty cycle
+
+        await runQuery(on: slowWin, x: 70)
+        #expect(worker.slowQueryCountForTesting(pid: slowPID) == 3)
+        let thirdInterval = worker.effectiveIntervalForTesting(pid: slowPID)
+        #expect(thirdInterval > secondInterval)
+        #expect(thirdInterval <= AXQueryWorker.maxSlowPacingInterval)
+
+        // 3. Switching to a different PID suffers zero slowdown from slowPID's pacing state and executes promptly.
+        #expect(worker.effectiveIntervalForTesting(pid: fastPID) == AXQueryWorker.minimumInterval)
+        simulatedDuration.withLock { $0 = 0.005 }
+        await runQuery(on: fastWin, x: 540)
+        #expect(worker.slowQueryCountForTesting(pid: fastPID) == 0)
+        #expect(worker.slowQueryCountForTesting(pid: slowPID) == 3)
+
+        // 4. Once slowPID answers quickly (< threshold), its adaptive pacing resets immediately.
+        await runQuery(on: slowWin, x: 80)
+        #expect(worker.slowQueryCountForTesting(pid: slowPID) == 0)
+        #expect(worker.effectiveIntervalForTesting(pid: slowPID) == AXQueryWorker.minimumInterval)
+    }
+
+    @Test func axElementReaderRunFallbackReadersEnforcesDeadlineCancellationAndTimeoutBetweenCalls() {
+        // 1. Deadline reached after 2 sequential fallback calls stops immediately and marks `timedOut = true`.
+        var virtualTime: TimeInterval = 10.0
+        var deadlineTimedOut = false
+        var deadlineSteps: [Int] = []
+        let executedBeforeDeadline = AXElementReader.runFallbackReaders(
+            deadline: 10.06,
+            uptimeProvider: { virtualTime },
+            isCancelled: { false },
+            timedOut: &deadlineTimedOut,
+            readers: (1...7).map { step in
+                { _ in
+                    deadlineSteps.append(step)
+                    virtualTime += 0.035
+                }
+            }
+        )
+        #expect(executedBeforeDeadline == 2)
+        #expect(deadlineSteps == [1, 2])
+        #expect(deadlineTimedOut)
+
+        // 2. Cancellation between fallback calls stops cleanly without spuriously marking `timedOut`.
+        var cancelledFlag = false
+        var cancelTimedOut = false
+        var cancelSteps: [Int] = []
+        let executedBeforeCancel = AXElementReader.runFallbackReaders(
+            deadline: 20.0,
+            uptimeProvider: { 10.0 },
+            isCancelled: { cancelledFlag },
+            timedOut: &cancelTimedOut,
+            readers: (1...7).map { step in
+                { _ in
+                    cancelSteps.append(step)
+                    if step == 1 { cancelledFlag = true }
+                }
+            }
+        )
+        #expect(executedBeforeCancel == 1)
+        #expect(cancelSteps == [1])
+        #expect(!cancelTimedOut)
+
+        // 3. Individual fallback call setting `timedOut = true` stops remaining attribute reads.
+        var stepTimedOut = false
+        var timeoutSteps: [Int] = []
+        let executedBeforeStepTimeout = AXElementReader.runFallbackReaders(
+            deadline: 20.0,
+            uptimeProvider: { 10.0 },
+            isCancelled: { false },
+            timedOut: &stepTimedOut,
+            readers: (1...7).map { step in
+                { timedOut in
+                    timeoutSteps.append(step)
+                    if step == 3 { timedOut = true }
+                }
+            }
+        )
+        #expect(executedBeforeStepTimeout == 3)
+        #expect(timeoutSteps == [1, 2, 3])
+        #expect(stepTimedOut)
+
+        // 4. Within deadline and uncancelled executes all 7 single-attribute fallback calls.
+        var okTimedOut = false
+        let executedAll = AXElementReader.runFallbackReaders(
+            deadline: 20.0,
+            uptimeProvider: { 10.0 },
+            isCancelled: { false },
+            timedOut: &okTimedOut,
+            readers: (1...7).map { _ in { _ in } }
+        )
+        #expect(executedAll == 7)
+        #expect(!okTimedOut)
+    }
+
     @Test @MainActor func sanitizationGuardsNaNInfHugeRectsAndOversizedAXStrings() {
         // 1. parseWindowList drops NaN/Inf alpha, non-finite screen height, huge magnitudes, and NaN bounds.
         let validEntry = entry(id: 100, pid: 42, layer: 0, x: 40, y: 60, width: 320, height: 220, alpha: 1.0, owner: "ValidApp")

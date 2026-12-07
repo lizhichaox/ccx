@@ -81,6 +81,39 @@ enum AXElementReader {
         status == .notImplemented || status == .illegalArgument
     }
 
+    /// Runs sequential single-attribute fallback readers while enforcing cancellation and the
+    /// shared wall-clock `deadline` between every IPC so slow fallbacks cannot multiply budget.
+    @discardableResult
+    internal static func runFallbackReaders(
+        deadline: TimeInterval?,
+        uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        isCancelled: () -> Bool = { false },
+        timedOut: inout Bool,
+        readers: [(_ timedOut: inout Bool) -> Void]
+    ) -> Int {
+        var executed = 0
+        for reader in readers {
+            guard !timedOut, !isCancelled() else { break }
+            if let deadline, uptimeProvider() >= deadline {
+                timedOut = true
+                break
+            }
+            reader(&timedOut)
+            executed += 1
+        }
+        return executed
+    }
+
+    private static func hasExceededDeadline(
+        _ deadline: TimeInterval?,
+        uptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        timedOut: inout Bool
+    ) -> Bool {
+        guard let deadline, uptimeProvider() >= deadline else { return false }
+        timedOut = true
+        return true
+    }
+
     static func convertQuartzFrame(
         position: CGPoint,
         size: CGSize,
@@ -125,7 +158,9 @@ enum AXElementReader {
         _ element: AXUIElement,
         primaryScreenHeight: CGFloat,
         timeout: Float,
-        includeParent: Bool = false
+        includeParent: Bool = false,
+        deadline: TimeInterval? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> NodeAttributes {
         AXUIElementSetMessagingTimeout(element, timeout)
         var pid: pid_t = 0
@@ -161,15 +196,23 @@ enum AXElementReader {
                 parent = extractElement(from: array[6])
             }
         } else if shouldFallbackFromMultiCopy(status) {
-            role = copyString(element, attribute: "AXRole", timedOut: &timedOut)
-            if !timedOut { subrole = copyString(element, attribute: "AXSubrole", timedOut: &timedOut) }
-            if !timedOut { identifier = copyString(element, attribute: "AXIdentifier", timedOut: &timedOut) }
-            if !timedOut { roleDescription = copyString(element, attribute: "AXRoleDescription", timedOut: &timedOut) }
-            if !timedOut { position = copyPoint(element, attribute: "AXPosition", timedOut: &timedOut) }
-            if !timedOut { size = copySize(element, attribute: "AXSize", timedOut: &timedOut) }
-            if !timedOut && includeParent {
-                parent = copyElement(element, attribute: "AXParent", timedOut: &timedOut)
+            var fallbackReaders: [(_ timedOut: inout Bool) -> Void] = [
+                { role = copyString(element, attribute: "AXRole", timedOut: &$0) },
+                { subrole = copyString(element, attribute: "AXSubrole", timedOut: &$0) },
+                { identifier = copyString(element, attribute: "AXIdentifier", timedOut: &$0) },
+                { roleDescription = copyString(element, attribute: "AXRoleDescription", timedOut: &$0) },
+                { position = copyPoint(element, attribute: "AXPosition", timedOut: &$0) },
+                { size = copySize(element, attribute: "AXSize", timedOut: &$0) },
+            ]
+            if includeParent {
+                fallbackReaders.append { parent = copyElement(element, attribute: "AXParent", timedOut: &$0) }
             }
+            runFallbackReaders(
+                deadline: deadline,
+                isCancelled: isCancelled,
+                timedOut: &timedOut,
+                readers: fallbackReaders
+            )
         } else if status == .cannotComplete {
             timedOut = true
         }
@@ -196,7 +239,9 @@ enum AXElementReader {
     static func readLightAttributesWithParent(
         _ element: AXUIElement,
         primaryScreenHeight: CGFloat,
-        timeout: Float
+        timeout: Float,
+        deadline: TimeInterval? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> LightElementAttributes {
         AXUIElementSetMessagingTimeout(element, timeout)
         var pid: pid_t = 0
@@ -221,10 +266,17 @@ enum AXElementReader {
             size = extractSize(from: array[2])
             parent = extractElement(from: array[3])
         } else if shouldFallbackFromMultiCopy(status) {
-            role = copyString(element, attribute: "AXRole", timedOut: &timedOut)
-            if !timedOut { position = copyPoint(element, attribute: "AXPosition", timedOut: &timedOut) }
-            if !timedOut { size = copySize(element, attribute: "AXSize", timedOut: &timedOut) }
-            if !timedOut { parent = copyElement(element, attribute: "AXParent", timedOut: &timedOut) }
+            runFallbackReaders(
+                deadline: deadline,
+                isCancelled: isCancelled,
+                timedOut: &timedOut,
+                readers: [
+                    { role = copyString(element, attribute: "AXRole", timedOut: &$0) },
+                    { position = copyPoint(element, attribute: "AXPosition", timedOut: &$0) },
+                    { size = copySize(element, attribute: "AXSize", timedOut: &$0) },
+                    { parent = copyElement(element, attribute: "AXParent", timedOut: &$0) },
+                ]
+            )
         } else if status == .cannotComplete {
             timedOut = true
         }
@@ -245,16 +297,22 @@ enum AXElementReader {
         )
     }
 
-    static func readWindows(of appElement: AXUIElement, timedOut: inout Bool) -> [AXUIElement] {
+    static func readWindows(
+        of appElement: AXUIElement,
+        deadline: TimeInterval? = nil,
+        isCancelled: () -> Bool = { false },
+        timedOut: inout Bool
+    ) -> [AXUIElement] {
+        guard !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
         if let windows = copyElementArray(appElement, attribute: "AXWindows", timedOut: &timedOut), !windows.isEmpty {
             return windows
         }
-        guard !timedOut else { return [] }
+        guard !timedOut, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
         var fallback: [AXUIElement] = []
         if let focused = copyElement(appElement, attribute: "AXFocusedWindow", timedOut: &timedOut) {
             fallback.append(focused)
         }
-        guard !timedOut else { return fallback }
+        guard !timedOut, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return fallback }
         if let main = copyElement(appElement, attribute: "AXMainWindow", timedOut: &timedOut),
            !fallback.contains(where: { CFEqual($0, main) }) {
             fallback.append(main)
@@ -266,9 +324,11 @@ enum AXElementReader {
         of element: AXUIElement,
         role: String?,
         maxCount: Int = defaultMaxElementArrayCount,
+        deadline: TimeInterval? = nil,
+        isCancelled: () -> Bool = { false },
         timedOut: inout Bool
     ) -> [AXUIElement] {
-        guard maxCount > 0 else { return [] }
+        guard maxCount > 0, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
         if let role, leafRolesToSkipChildren.contains(role) {
             return []
         }
@@ -276,11 +336,11 @@ enum AXElementReader {
             if let visible = copyElementArray(element, attribute: "AXVisibleChildren", maxCount: maxCount, timedOut: &timedOut), !visible.isEmpty {
                 return visible
             }
-            guard !timedOut else { return [] }
+            guard !timedOut, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
             if let children = copyElementArray(element, attribute: "AXChildren", maxCount: maxCount, timedOut: &timedOut), !children.isEmpty {
                 return children
             }
-            guard !timedOut else { return [] }
+            guard !timedOut, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
             if role == "AXScrollArea", let contents = copyElementArray(element, attribute: "AXContents", maxCount: maxCount, timedOut: &timedOut) {
                 return contents
             }
@@ -289,7 +349,7 @@ enum AXElementReader {
         if let children = copyElementArray(element, attribute: "AXChildren", maxCount: maxCount, timedOut: &timedOut), !children.isEmpty {
             return children
         }
-        guard !timedOut else { return [] }
+        guard !timedOut, !isCancelled(), !hasExceededDeadline(deadline, timedOut: &timedOut) else { return [] }
         if let visible = copyElementArray(element, attribute: "AXVisibleChildren", maxCount: maxCount, timedOut: &timedOut), !visible.isEmpty {
             return visible
         }
@@ -336,7 +396,9 @@ enum AXElementReader {
                 node,
                 primaryScreenHeight: primaryScreenHeight,
                 timeout: timeout,
-                includeParent: true
+                includeParent: true,
+                deadline: deadline,
+                isCancelled: isCancelled
             )
             if attrs.timedOut {
                 timedOut = true

@@ -26,6 +26,22 @@ final class SnipOverlayController {
         let token: UncheckedSendableBox<NSObjectProtocol>
     }
 
+    private struct TeardownState: Sendable {
+        var screenParametersObserver: ObserverBox?
+        var finishTask: Task<Void, Never>?
+        var previewUpdateTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+        var silhouetteTasks: [CGWindowID: Task<CapturedWindowSilhouette?, Never>] = [:]
+        var panels: [UncheckedSendableBox<SnipOverlayPanel>] = []
+        var views: [UncheckedSendableBox<SnipOverlayView>] = []
+        var detector: UncheckedSendableBox<SmartElementDetector>?
+
+        mutating func takeAll() -> TeardownState {
+            let current = self
+            self = TeardownState()
+            return current
+        }
+    }
+
     var snapshots: [DisplaySnapshot]
     let detector: SmartElementDetector
     var shareableWindows: [CGWindowID: UncheckedSendableBox<SCWindow>]
@@ -39,20 +55,48 @@ final class SnipOverlayController {
     let onSelectionCommitted: ((CGDirectDisplayID, CGRect) -> Void)?
     private let onRequestScrollCapture: ((ScrollCaptureRequest) -> Void)?
     let onFinish: (SnipOutcome) -> Void
-    var panels: [SnipOverlayPanel] = []
-    private var views: [SnipOverlayView] = []
-    private let screenParametersObserverLock = OSAllocatedUnfairLock<ObserverBox?>(initialState: nil)
-    var silhouetteTasks: [CGWindowID: Task<CapturedWindowSilhouette?, Never>] = [:]
+    private let teardownState = OSAllocatedUnfairLock<TeardownState>(initialState: TeardownState())
+    private let teardownBag = TeardownBag()
     var resolvedSilhouettes: [CGWindowID: CapturedWindowSilhouette?] = [:]
     var resolvedSilhouetteBytes: [CGWindowID: Int] = [:]
     var totalCachedSilhouetteBytes = 0
     var resolvedSilhouetteOrder: [CGWindowID] = []
-    var previewUpdateTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
-    var finishTask: Task<Void, Never>?
     var isFinishing = false
     private var isScrollConfirmationInFlight = false
     var isClosed = false
     internal var confirmScrollDiscardAnnotationsHandler: ((Int) -> Bool)?
+    internal var cursorResetHandlerForTesting: (@MainActor @Sendable () -> Void)?
+
+    var panels: [SnipOverlayPanel] {
+        get { teardownState.withLock { $0.panels.map(\.value) } }
+        set {
+            let boxed = newValue.map(UncheckedSendableBox.init)
+            teardownState.withLock { $0.panels = boxed }
+        }
+    }
+
+    private var views: [SnipOverlayView] {
+        get { teardownState.withLock { $0.views.map(\.value) } }
+        set {
+            let boxed = newValue.map(UncheckedSendableBox.init)
+            teardownState.withLock { $0.views = boxed }
+        }
+    }
+
+    var silhouetteTasks: [CGWindowID: Task<CapturedWindowSilhouette?, Never>] {
+        get { teardownState.withLock { $0.silhouetteTasks } }
+        set { teardownState.withLock { $0.silhouetteTasks = newValue } }
+    }
+
+    var previewUpdateTasks: [ObjectIdentifier: Task<Void, Never>] {
+        get { teardownState.withLock { $0.previewUpdateTasks } }
+        set { teardownState.withLock { $0.previewUpdateTasks = newValue } }
+    }
+
+    var finishTask: Task<Void, Never>? {
+        get { teardownState.withLock { $0.finishTask } }
+        set { teardownState.withLock { $0.finishTask = newValue } }
+    }
 
     init(
         snapshots: [DisplaySnapshot],
@@ -82,10 +126,16 @@ final class SnipOverlayController {
         self.onSelectionCommitted = onSelectionCommitted
         self.onRequestScrollCapture = onRequestScrollCapture
         self.onFinish = onFinish
+        let detectorBox = UncheckedSendableBox(detector)
+        teardownState.withLock { $0.detector = detectorBox }
+        let stateLock = self.teardownState
+        teardownBag.register {
+            Self.drainTeardownState(stateLock, cursorReset: nil)
+        }
     }
 
     deinit {
-        removeScreenParametersObserver()
+        teardownBag.drain()
     }
 
     func show() {
@@ -126,57 +176,7 @@ final class SnipOverlayController {
                 initialStyle: initialStyle,
                 previousSelectionRect: previousSelections[snapshot.displayID]
             )
-            view.hoverTargetProvider = { [weak self] global in
-                self?.detector.hoverLookup(at: global) ?? (nil, false)
-            }
-            view.hoverRectProvider = { [weak self] global in self?.detector.windowRect(at: global) }
-            view.shouldQueryElementRect = { [weak self] global in
-                self?.detector.shouldRequestElementRect(at: global) ?? false
-            }
-            view.elementRectRequester = { [weak self, weak view] global in
-                guard let self, let view else { return }
-                let epoch = view.axEpoch
-                self.detector.requestElementRect(at: global) { rect, point, isOverlay in
-                    view.applyRefinedElementRect(
-                        rect,
-                        forGlobalPoint: point,
-                        isOverlayElement: isOverlay,
-                        epoch: epoch
-                    )
-                }
-            }
-            view.cancelElementRectRequests = { [weak self] in
-                self?.detector.cancelPendingRequests()
-            }
-            view.onStyleUpdated = { [weak self] style in
-                self?.onStyleUpdated?(style)
-            }
-            view.onHoverActive = { [weak self, weak view] in
-                guard let self, let view else { return }
-                for other in self.views where other !== view && other.machine.isHovering {
-                    other.clearHover()
-                }
-            }
-            view.hasSiblingSelection = { [weak self, weak view] in
-                guard let self, let view else { return false }
-                return self.views.contains { $0 !== view && !$0.machine.isHovering }
-            }
-            view.onBeginInteraction = { [weak self, weak view] in
-                guard let self, let view else { return }
-                for other in self.views where other !== view { other.resetSelection() }
-            }
-            view.shouldBecomeKeyOnHover = { [weak self] in
-                guard let self else { return true }
-                return !self.views.contains { !$0.machine.isHovering }
-            }
-            view.onSelectionChanged = { [weak self, weak view] localRect in
-                guard let self, let view else { return }
-                self.handleSelectionChanged(localRect, on: view)
-            }
-            view.onFinish = { [weak self, weak view] action in
-                guard let self, let view else { return }
-                self.finish(action, from: view)
-            }
+            wireViewCallbacks(view)
             panel.contentView = view
             panel.initialFirstResponder = view
             panel.makeFirstResponder(view)
@@ -221,17 +221,73 @@ final class SnipOverlayController {
             center: UncheckedSendableBox(notificationCenter),
             token: UncheckedSendableBox(observer)
         )
-        screenParametersObserverLock.withLock { $0 = box }
+        teardownState.withLock { $0.screenParametersObserver = box }
     }
 
     private nonisolated func removeScreenParametersObserver() {
-        let existing = screenParametersObserverLock.withLock { state -> ObserverBox? in
-            let current = state
-            state = nil
+        let existing = teardownState.withLock { state -> ObserverBox? in
+            let current = state.screenParametersObserver
+            state.screenParametersObserver = nil
             return current
         }
         if let existing {
             existing.center.value.removeObserver(existing.token.value)
+        }
+    }
+
+    private func wireViewCallbacks(_ view: SnipOverlayView) {
+        view.hoverTargetProvider = { [weak self] global in
+            self?.detector.hoverLookup(at: global) ?? (nil, false)
+        }
+        view.hoverRectProvider = { [weak self] global in self?.detector.windowRect(at: global) }
+        view.shouldQueryElementRect = { [weak self] global in
+            self?.detector.shouldRequestElementRect(at: global) ?? false
+        }
+        view.elementRectRequester = { [weak self, weak view] global in
+            guard let self, let view else { return }
+            let epoch = view.axEpoch
+            // Capture `view` weakly inside the AX completion so closing the overlay mid-IPC can
+            // never retain or deallocate `SnipOverlayView` (and its snapshot) on AXQueryWorker's queue.
+            self.detector.requestElementRect(at: global) { [weak view] rect, point, isOverlay in
+                view?.applyRefinedElementRect(
+                    rect,
+                    forGlobalPoint: point,
+                    isOverlayElement: isOverlay,
+                    epoch: epoch
+                )
+            }
+        }
+        view.cancelElementRectRequests = { [weak self] in
+            self?.detector.cancelPendingRequests()
+        }
+        view.onStyleUpdated = { [weak self] style in
+            self?.onStyleUpdated?(style)
+        }
+        view.onHoverActive = { [weak self, weak view] in
+            guard let self, let view else { return }
+            for other in self.views where other !== view && other.machine.isHovering && other.hasActiveHoverState {
+                other.clearHover()
+            }
+        }
+        view.hasSiblingSelection = { [weak self, weak view] in
+            guard let self, let view else { return false }
+            return self.views.contains { $0 !== view && !$0.machine.isHovering }
+        }
+        view.onBeginInteraction = { [weak self, weak view] in
+            guard let self, let view else { return }
+            for other in self.views where other !== view { other.resetSelection() }
+        }
+        view.shouldBecomeKeyOnHover = { [weak self] in
+            guard let self else { return true }
+            return !self.views.contains { !$0.machine.isHovering }
+        }
+        view.onSelectionChanged = { [weak self, weak view] localRect in
+            guard let self, let view else { return }
+            self.handleSelectionChanged(localRect, on: view)
+        }
+        view.onFinish = { [weak self, weak view] action in
+            guard let self, let view else { return }
+            self.finish(action, from: view)
         }
     }
 
@@ -273,15 +329,7 @@ final class SnipOverlayController {
 
     /// Wires a view directly to this controller without ordering screen-covering panels on screen.
     internal func attachViewForTesting(_ view: SnipOverlayView) {
-        view.hoverRectProvider = { [weak self] global in self?.detector.windowRect(at: global) }
-        view.onSelectionChanged = { [weak self, weak view] localRect in
-            guard let self, let view else { return }
-            self.handleSelectionChanged(localRect, on: view)
-        }
-        view.onFinish = { [weak self, weak view] action in
-            guard let self, let view else { return }
-            self.finish(action, from: view)
-        }
+        wireViewCallbacks(view)
         views.append(view)
     }
 
@@ -289,46 +337,83 @@ final class SnipOverlayController {
     func close() {
         isClosed = true
         isFinishing = true
-        finishTask?.cancel()
-        finishTask = nil
-        for task in previewUpdateTasks.values { task.cancel() }
-        previewUpdateTasks.removeAll()
-        for task in silhouetteTasks.values { task.cancel() }
-        silhouetteTasks.removeAll()
         resolvedSilhouettes.removeAll()
         resolvedSilhouetteBytes.removeAll()
         totalCachedSilhouetteBytes = 0
         resolvedSilhouetteOrder.removeAll()
         shareableWindows.removeAll()
         snapshots.removeAll()
-
-        removeScreenParametersObserver()
         confirmScrollDiscardAnnotationsHandler = nil
-        detector.cancelPendingRequests()
-        NSCursor.arrow.set()
-        for view in views {
-            view.tearDown()
-            view.onFinish = nil
-            view.onSelectionChanged = nil
-            view.onBeginInteraction = nil
-            view.onHoverActive = nil
-            view.hasSiblingSelection = nil
-            view.shouldBecomeKeyOnHover = nil
-            view.hoverTargetProvider = nil
-            view.hoverRectProvider = nil
-            view.shouldQueryElementRect = nil
-            view.elementRectRequester = nil
-            view.cancelElementRectRequests = nil
-            view.onStyleUpdated = nil
+
+        let resetCursor: @MainActor @Sendable () -> Void = cursorResetHandlerForTesting ?? { NSCursor.arrow.set() }
+        Self.drainTeardownState(teardownState, cursorReset: resetCursor, clearGPUCaches: false)
+        teardownBag.drain()
+        MosaicImageCache.clearSharedGPUCaches()
+    }
+
+    private nonisolated static func drainTeardownState(
+        _ lock: OSAllocatedUnfairLock<TeardownState>,
+        cursorReset: (@MainActor @Sendable () -> Void)?,
+        clearGPUCaches: Bool = true
+    ) {
+        let state = lock.withLock { $0.takeAll() }
+        state.finishTask?.cancel()
+        for task in state.previewUpdateTasks.values { task.cancel() }
+        for task in state.silhouetteTasks.values { task.cancel() }
+        if let observer = state.screenParametersObserver {
+            observer.center.value.removeObserver(observer.token.value)
         }
-        for panel in panels {
-            panel.makeFirstResponder(nil)
-            panel.orderOut(nil)
-            panel.contentView = nil
-            panel.close()
+
+        let hasMainResources = state.detector != nil || !state.views.isEmpty || !state.panels.isEmpty
+        guard hasMainResources else { return }
+
+        let cleanupMain: @Sendable () -> Void = {
+            MainActor.assumeIsolated {
+                state.detector?.value.cancelPendingRequests()
+                let shouldRestoreCursor = state.views.contains {
+                    let view = $0.value
+                    return view.didSetSystemCursor && view.lastAppliedCursor !== NSCursor.arrow
+                }
+                for boxedView in state.views {
+                    let view = boxedView.value
+                    view.tearDown()
+                    view.onFinish = nil
+                    view.onSelectionChanged = nil
+                    view.onBeginInteraction = nil
+                    view.onHoverActive = nil
+                    view.hasSiblingSelection = nil
+                    view.shouldBecomeKeyOnHover = nil
+                    view.hoverTargetProvider = nil
+                    view.hoverRectProvider = nil
+                    view.shouldQueryElementRect = nil
+                    view.elementRectRequester = nil
+                    view.cancelElementRectRequests = nil
+                    view.onStyleUpdated = nil
+                }
+                if shouldRestoreCursor {
+                    if let cursorReset {
+                        cursorReset()
+                    } else {
+                        NSCursor.arrow.set()
+                    }
+                }
+                for boxedPanel in state.panels {
+                    let panel = boxedPanel.value
+                    panel.makeFirstResponder(nil)
+                    panel.orderOut(nil)
+                    panel.contentView = nil
+                    panel.close()
+                }
+                if clearGPUCaches && !state.views.isEmpty {
+                    MosaicImageCache.clearSharedGPUCaches()
+                }
+            }
         }
-        panels.removeAll()
-        views.removeAll()
+        if Thread.isMainThread {
+            cleanupMain()
+        } else {
+            DispatchQueue.main.async(execute: cleanupMain)
+        }
     }
 
     // MARK: - Action Dispatch
@@ -422,8 +507,7 @@ final class SnipOverlayController {
         }
     }
 
-    private static func presentScrollDiscardAnnotationsAlert() -> Bool {
-        NSApp.activate()
+    internal static func makeScrollDiscardAnnotationsAlert() -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = CCXL10n.text(
@@ -437,7 +521,30 @@ final class SnipOverlayController {
         _ = alert.addButton(withTitle: CCXL10n.text("Cancel", zh: "取消"))
         let continueButton = alert.addButton(withTitle: CCXL10n.text("Continue", zh: "继续"))
         continueButton.hasDestructiveAction = true
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
-        return alert.runModal() == .alertSecondButtonReturn
+        return alert
+    }
+
+    internal static func runScrollDiscardAnnotationsAlert(
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
+        activateSelf: () -> Void = { NSApp.activate() },
+        runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        reactivatePrevious: (NSRunningApplication) -> Void = { $0.activate() }
+    ) -> Bool {
+        let candidate = frontmostApplication()
+        let previousApp = (candidate?.processIdentifier != ownPID) ? candidate : nil
+        let alert = makeScrollDiscardAnnotationsAlert()
+        activateSelf()
+        let confirmed = runModal(alert) == .alertSecondButtonReturn
+        if let previousApp, !previousApp.isTerminated {
+            reactivatePrevious(previousApp)
+        }
+        return confirmed
+    }
+
+    private static func presentScrollDiscardAnnotationsAlert() -> Bool {
+        runScrollDiscardAnnotationsAlert()
     }
 }

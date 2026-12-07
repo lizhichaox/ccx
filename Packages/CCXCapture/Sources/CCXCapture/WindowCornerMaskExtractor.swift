@@ -180,20 +180,41 @@ public enum WindowCornerMaskExtractor {
             displayScale: displayScale
         ) else { return nil }
 
-        guard let context = makeOutputRGBAContext(width: outW, height: outH, matching: image),
-              let baseAddress = context.data
-        else { return nil }
+        guard let context = makeOutputRGBAContext(width: outW, height: outH, matching: image) else {
+            return nil
+        }
 
         let fullRect = CGRect(x: 0, y: 0, width: outW, height: outH)
         context.setBlendMode(.copy)
         context.interpolationQuality = .none
         context.draw(image, in: fullRect)
 
-        let bytesPerRow = context.bytesPerRow
-        guard bytesPerRow >= outW * 4 else { return nil }
-        let dstBytes = baseAddress.assumingMemoryBound(to: UInt8.self)
+        guard applyExtractedPatches(extracted, in: context) else {
+            return nil
+        }
+        return context.makeImage()
+    }
 
+    /// Modulates 1–4 extracted exterior corner patches directly in-place inside an existing
+    /// 8-bit 4-byte-per-pixel premultiplied RGBA `CGContext`, avoiding a second full-crop allocation.
+    @discardableResult
+    nonisolated static func applyExtractedPatches(
+        _ extracted: ExtractedCornerPatches,
+        in context: CGContext
+    ) -> Bool {
+        let outW = context.width
+        let outH = context.height
+        let bytesPerRow = context.bytesPerRow
+        guard outW > 0, outH > 0,
+              context.bitsPerComponent == 8,
+              context.bitsPerPixel == 32,
+              bytesPerRow >= outW * 4,
+              let baseAddress = context.data
+        else { return false }
+
+        let dstBytes = baseAddress.assumingMemoryBound(to: UInt8.self)
         for (corner, patch) in extracted.patches {
+            guard patch.width <= outW, patch.height <= outH else { return false }
             let (originX, originY) = patchOrigin(
                 for: corner,
                 patchWidth: patch.width,
@@ -226,8 +247,7 @@ public enum WindowCornerMaskExtractor {
                 }
             }
         }
-
-        return context.makeImage()
+        return true
     }
 
     /// Lightweight helper that extracts only the measured per-corner radii (without allocating

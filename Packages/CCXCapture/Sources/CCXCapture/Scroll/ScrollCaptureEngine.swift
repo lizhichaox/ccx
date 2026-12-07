@@ -148,6 +148,7 @@ public final class ScrollCaptureEngine {
             try await candidateStream.startCapture()
         } catch {
             try? candidateStream.removeStreamOutput(handler, type: .screen)
+            handler.drainBufferPool(close: true)
             throw error
         }
 
@@ -155,6 +156,7 @@ public final class ScrollCaptureEngine {
         guard !isStopped else {
             try? candidateStream.removeStreamOutput(handler, type: .screen)
             try? await candidateStream.stopCapture()
+            handler.drainBufferPool(close: true)
             return
         }
 
@@ -181,6 +183,8 @@ public final class ScrollCaptureEngine {
             }
             try? await activeStream.stopCapture()
         }
+        // Release idle pooled BGRA frame buffers before `finalizeImage()` allocates the output context.
+        activeOutput?.drainBufferPool(close: true)
         return await worker.finalizeImage() ?? fallbackInitialImage
     }
 
@@ -195,6 +199,7 @@ public final class ScrollCaptureEngine {
         let activeOutput = streamOutput
         stream = nil
         streamOutput = nil
+        activeOutput?.drainBufferPool(close: true)
         if let activeStream {
             if let activeOutput {
                 try? activeStream.removeStreamOutput(activeOutput, type: .screen)
@@ -440,6 +445,10 @@ private final class StreamOutputHandler: NSObject, SCStreamOutput, SCStreamDeleg
         case .unchanged, .invalid:
             worker.releaseReservedSlot()
         }
+    }
+
+    func drainBufferPool(close: Bool = true) {
+        fingerprintFilter.drainBufferPool(close: close)
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {

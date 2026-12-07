@@ -14,6 +14,7 @@ final class ScrollAutoPillButton: NSButton {
     private var hasConfiguredState = false
 
     override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -43,11 +44,22 @@ final class ScrollAutoPillButton: NSButton {
         return NSSize(width: width, height: Self.pillHeight)
     }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            for area in trackingAreas {
+                removeTrackingArea(area)
+            }
+            isHovered = false
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas {
             removeTrackingArea(area)
         }
+        guard window != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -187,6 +199,7 @@ final class ScrollHUDIconButton: NSButton {
     private var isHovered = false
 
     override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override var isEnabled: Bool {
         didSet {
@@ -242,11 +255,22 @@ final class ScrollHUDIconButton: NSButton {
 
     required init?(coder: NSCoder) { nil }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            for area in trackingAreas {
+                removeTrackingArea(area)
+            }
+            isHovered = false
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for area in trackingAreas {
             removeTrackingArea(area)
         }
+        guard window != nil else { return }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],

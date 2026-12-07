@@ -1,6 +1,8 @@
+import CCXCore
 import CoreGraphics
 import CoreVideo
 import Foundation
+import os
 
 /// Canonical `32BGRA` (little-endian `[B, G, R, X]`) frame buffer with precomputed horizontal
 /// row signatures and gradient energy for fast, low-allocation vertical scroll stitching.
@@ -132,19 +134,28 @@ public struct ScrollFrameBuffer: Sendable {
         height: Int,
         srcBytesPerRow: Int,
         dstBytesPerRow: Int,
-        byteCount: Int
+        byteCount: Int,
+        bufferPool: ScrollBGRABufferPool? = nil
     ) -> Data {
+        let fill: (UnsafeMutableRawPointer) -> Void = { rawStorage in
+            if srcBytesPerRow == dstBytesPerRow {
+                rawStorage.copyMemory(from: baseAddress, byteCount: byteCount)
+            } else {
+                for y in 0..<height {
+                    rawStorage.advanced(by: y * dstBytesPerRow)
+                        .copyMemory(from: baseAddress.advanced(by: y * srcBytesPerRow), byteCount: dstBytesPerRow)
+                }
+            }
+        }
+        if let bufferPool {
+            return bufferPool.makeCopiedData(byteCount: byteCount, fill: fill)
+        }
         // Avoid zero-filling 10–25 MB before immediately overwriting every byte at 20 Hz.
         if srcBytesPerRow == dstBytesPerRow {
             return Data(bytes: baseAddress, count: byteCount)
         }
         let rawStorage = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
-        let dstPtr = rawStorage.assumingMemoryBound(to: UInt8.self)
-        let srcPtr = baseAddress.assumingMemoryBound(to: UInt8.self)
-        for y in 0..<height {
-            dstPtr.advanced(by: y * dstBytesPerRow)
-                .initialize(from: srcPtr.advanced(by: y * srcBytesPerRow), count: dstBytesPerRow)
-        }
+        fill(rawStorage)
         return Data(bytesNoCopy: rawStorage, count: byteCount, deallocator: .custom { ptr, _ in
             ptr.deallocate()
         })
@@ -390,6 +401,116 @@ public enum ScrollAppendResult: Equatable, Sendable {
     case dimensionMismatch
 }
 
+/// Bounded, thread-safe pool of raw BGRA frame buffers reused across 20 Hz scroll capture frames
+/// to eliminate repeated 10–25 MB allocation and page-fault churn while keeping memory strictly bounded.
+internal final class ScrollBGRABufferPool: Sendable {
+    static let defaultMaxPooledBuffers = 3
+
+    private struct BufferEntry: Sendable {
+        let pointer: UncheckedSendableBox<UnsafeMutableRawPointer>
+        let byteCount: Int
+    }
+
+    private struct State: Sendable {
+        var idleBuffers: [BufferEntry] = []
+        var isClosed = false
+        var totalAllocations = 0
+        var poolHits = 0
+    }
+
+    private let maxPooledBuffers: Int
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(maxPooledBuffers: Int = ScrollBGRABufferPool.defaultMaxPooledBuffers) {
+        self.maxPooledBuffers = max(1, maxPooledBuffers)
+    }
+
+    deinit {
+        drain(close: true)
+    }
+
+    internal var totalAllocationsForTesting: Int {
+        state.withLock { $0.totalAllocations }
+    }
+
+    internal var poolHitsForTesting: Int {
+        state.withLock { $0.poolHits }
+    }
+
+    internal var pooledCountForTesting: Int {
+        state.withLock { $0.idleBuffers.count }
+    }
+
+    /// Acquires a buffer of `byteCount` bytes, populates it before wrapping in `Data`, and returns
+    /// a `Data` whose custom deallocator recycles the buffer back to the pool once unreferenced.
+    func makeCopiedData(byteCount: Int, fill: (UnsafeMutableRawPointer) -> Void) -> Data {
+        guard byteCount > 0 else { return Data() }
+        let pointer = acquire(byteCount: byteCount)
+        fill(pointer)
+        return Data(bytesNoCopy: pointer, count: byteCount, deallocator: .custom { [weak self] ptr, count in
+            if let self {
+                self.recycle(pointer: ptr, byteCount: count)
+            } else {
+                ptr.deallocate()
+            }
+        })
+    }
+
+    /// Releases all currently idle pooled buffers. Passing `close: true` prevents in-flight buffers
+    /// from re-entering the pool when they finish, returning memory directly to the OS.
+    func drain(close: Bool = false) {
+        let toFree: [BufferEntry] = state.withLock { state in
+            if close {
+                state.isClosed = true
+            }
+            let existing = state.idleBuffers
+            state.idleBuffers.removeAll(keepingCapacity: false)
+            return existing
+        }
+        for entry in toFree {
+            entry.pointer.value.deallocate()
+        }
+    }
+
+    private func acquire(byteCount: Int) -> UnsafeMutableRawPointer {
+        let (reused, staleToFree): (UncheckedSendableBox<UnsafeMutableRawPointer>?, [BufferEntry]) = state.withLock { state in
+            if let matchIdx = state.idleBuffers.lastIndex(where: { $0.byteCount == byteCount }) {
+                let entry = state.idleBuffers.remove(at: matchIdx)
+                state.poolHits += 1
+                return (entry.pointer, [])
+            }
+            let stale = state.idleBuffers
+            state.idleBuffers.removeAll(keepingCapacity: false)
+            state.totalAllocations += 1
+            return (nil, stale)
+        }
+        for entry in staleToFree {
+            entry.pointer.value.deallocate()
+        }
+        if let reused {
+            return reused.value
+        }
+        return UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+    }
+
+    private func recycle(pointer: UnsafeMutableRawPointer, byteCount: Int) {
+        let boxed = UncheckedSendableBox(pointer)
+        let shouldDeallocate: Bool = state.withLock { state in
+            guard !state.isClosed, state.idleBuffers.count < maxPooledBuffers else {
+                return true
+            }
+            if let existing = state.idleBuffers.first, existing.byteCount != byteCount {
+                return true
+            }
+            state.idleBuffers.append(BufferEntry(pointer: boxed, byteCount: byteCount))
+            return false
+        }
+        if shouldDeallocate {
+            pointer.deallocate()
+        }
+    }
+}
+
 /// Zero-allocation pre-copy change filter operating directly on a locked `CVPixelBuffer` base
 /// address on `streamQueue`.
 ///
@@ -413,6 +534,7 @@ internal final class ScrollPixelBufferFingerprintFilter {
     private static let maxLocalizedTotalChangedSamples = 4
     private static let maxLocalizedMeanChannelDiff: Double = 1.0
 
+    private let bufferPool: ScrollBGRABufferPool
     private var hasReference = false
     private var referenceWidth = 0
     private var referenceHeight = 0
@@ -423,6 +545,15 @@ internal final class ScrollPixelBufferFingerprintFilter {
 
     internal private(set) var unchangedDropCount = 0
     internal private(set) var copiedFrameCount = 0
+    internal var bufferPoolForTesting: ScrollBGRABufferPool { bufferPool }
+
+    init(bufferPool: ScrollBGRABufferPool = ScrollBGRABufferPool()) {
+        self.bufferPool = bufferPool
+    }
+
+    func drainBufferPool(close: Bool = false) {
+        bufferPool.drain(close: close)
+    }
 
     func copyFrameIfChanged(
         pixelBuffer: CVPixelBuffer,
@@ -494,7 +625,8 @@ internal final class ScrollPixelBufferFingerprintFilter {
             height: height,
             srcBytesPerRow: srcBytesPerRow,
             dstBytesPerRow: layout.bytesPerRow,
-            byteCount: layout.byteCount
+            byteCount: layout.byteCount,
+            bufferPool: bufferPool
         )
         let (colorSpaceName, iccProfileData) = ScrollFrameBuffer.extractColorSpaceMetadata(
             from: pixelBuffer,

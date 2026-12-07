@@ -46,6 +46,8 @@ final class AXQueryWorker: Sendable {
         var lastOverlayWindowID: CGWindowID?
         var consecutiveTimeoutsByPID: [pid_t: Int] = [:]
         var cooldownUntilByPID: [pid_t: TimeInterval] = [:]
+        var consecutiveSlowQueriesByPID: [pid_t: Int] = [:]
+        var lastSlowQueryDurationByPID: [pid_t: TimeInterval] = [:]
     }
 
     /// Minimum interval between AX queries (~30 Hz).
@@ -54,21 +56,37 @@ final class AXQueryWorker: Sendable {
     static let messagingTimeout: Float = 0.04
     /// Hard wall-clock budget for one live Tier 2 AX query across all ancestor hops.
     static let perQueryBudget: TimeInterval = 0.06
+    /// Non-timeout query duration at or above which adaptive per-PID pacing kicks in (65% of budget).
+    static let slowQueryLatencyThreshold: TimeInterval = perQueryBudget * 0.65
+    /// Upper bound on adaptive inter-query spacing for consistently slow PIDs.
+    static let maxSlowPacingInterval: TimeInterval = 0.28
     private static let maxTrackedPIDs = 64
+
+    struct UptimeClock: Sendable {
+        let now: @Sendable () -> TimeInterval
+
+        static let system = UptimeClock { ProcessInfo.processInfo.systemUptime }
+    }
 
     private let queue = DispatchQueue(label: "com.lizhichaox.ccx.ax-detector", qos: .userInteractive)
     private let excludedPID: pid_t
     private let minimumInterval: TimeInterval
+    private let slowQueryThreshold: TimeInterval
+    private let clock: UptimeClock
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let customQueryHandler: (@Sendable (Request, @Sendable () -> Bool) -> QueryResult)?
 
     init(
         excludedPID: pid_t,
         minimumInterval: TimeInterval = AXQueryWorker.minimumInterval,
+        slowQueryThreshold: TimeInterval = AXQueryWorker.slowQueryLatencyThreshold,
+        clock: UptimeClock = .system,
         queryHandler: (@Sendable (Request, @Sendable () -> Bool) -> QueryResult)? = nil
     ) {
         self.excludedPID = excludedPID
         self.minimumInterval = minimumInterval
+        self.slowQueryThreshold = slowQueryThreshold
+        self.clock = clock
         self.customQueryHandler = queryHandler
     }
 
@@ -105,7 +123,7 @@ final class AXQueryWorker: Sendable {
                 completion: completion
             )
             guard !state.isDraining else { return nil }
-            let now = ProcessInfo.processInfo.systemUptime
+            let now = clock.now()
             let delay = computeDelayLocked(state, for: request, now: now)
             let desiredWake = now + delay
             if let existing = state.scheduledWorkItem {
@@ -151,13 +169,28 @@ final class AXQueryWorker: Sendable {
         request.overlayFallback?.pid ?? request.targetWindow?.pid
     }
 
-    private func computeDelayLocked(_ state: State, for request: Request?, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval {
-        let pid = request.flatMap(Self.primaryPID(for:))
+    private func effectiveIntervalLocked(_ state: State, for pid: pid_t?) -> TimeInterval {
         let pidTimeouts = pid.flatMap { state.consecutiveTimeoutsByPID[$0] } ?? 0
-        let backoffMultiplier = pidTimeouts > 0
+        let timeoutMultiplier = pidTimeouts > 0
             ? min(Double(1 << min(pidTimeouts, 2)), 4.0)
             : 1.0
-        let effectiveInterval = min(0.15, minimumInterval * backoffMultiplier)
+        var effectiveInterval = min(0.15, minimumInterval * timeoutMultiplier)
+
+        if let pid, let slowCount = state.consecutiveSlowQueriesByPID[pid], slowCount >= 2 {
+            let lastSlowDuration = state.lastSlowQueryDurationByPID[pid] ?? slowQueryThreshold
+            let slowMultiplier = min(Double(slowCount) * 1.5, 6.0)
+            let slowPacedInterval = min(
+                Self.maxSlowPacingInterval,
+                max(minimumInterval, lastSlowDuration) * slowMultiplier
+            )
+            effectiveInterval = max(effectiveInterval, slowPacedInterval)
+        }
+        return effectiveInterval
+    }
+
+    private func computeDelayLocked(_ state: State, for request: Request?, now: TimeInterval) -> TimeInterval {
+        let pid = request.flatMap(Self.primaryPID(for:))
+        let effectiveInterval = effectiveIntervalLocked(state, for: pid)
         let elapsed = now - state.lastQueryEndTime
         var delay = max(0, effectiveInterval - elapsed)
         if let pid, let cooldownUntil = state.cooldownUntilByPID[pid], cooldownUntil > now {
@@ -194,6 +227,7 @@ final class AXQueryWorker: Sendable {
             state.withLock { $0.cancelGeneration != workGen }
         }
 
+        let queryStart = clock.now()
         let result: QueryResult
         if let customQueryHandler {
             result = customQueryHandler(work.request, isCancelled)
@@ -204,8 +238,10 @@ final class AXQueryWorker: Sendable {
         let (shouldDeliver, nextSchedule): (Bool, (item: UncheckedSendableBox<DispatchWorkItem>, delay: TimeInterval)?) = state.withLock { state in
             state.isDraining = false
             // Stamp end-time after IPC completes so slow apps get real cooldown instead of 100% saturation.
-            let now = ProcessInfo.processInfo.systemUptime
+            let now = clock.now()
+            let queryDuration = max(0, now - queryStart)
             state.lastQueryEndTime = now
+            let stillValid = state.cancelGeneration == workGen
             if let pid = Self.primaryPID(for: work.request) {
                 if result.timedOut {
                     let count = min((state.consecutiveTimeoutsByPID[pid] ?? 0) + 1, 4)
@@ -219,12 +255,27 @@ final class AXQueryWorker: Sendable {
                         state.consecutiveTimeoutsByPID[pid] = count
                     }
                 } else {
-                    state.consecutiveTimeoutsByPID.removeValue(forKey: pid)
-                    state.cooldownUntilByPID.removeValue(forKey: pid)
+                    if stillValid {
+                        state.consecutiveTimeoutsByPID.removeValue(forKey: pid)
+                        state.cooldownUntilByPID.removeValue(forKey: pid)
+                    }
+                    if queryDuration >= slowQueryThreshold {
+                        let slowCount = min((state.consecutiveSlowQueriesByPID[pid] ?? 0) + 1, 4)
+                        state.consecutiveSlowQueriesByPID[pid] = slowCount
+                        state.lastSlowQueryDurationByPID[pid] = queryDuration
+                        if state.consecutiveSlowQueriesByPID.count > Self.maxTrackedPIDs {
+                            state.consecutiveSlowQueriesByPID.removeAll()
+                            state.lastSlowQueryDurationByPID.removeAll()
+                            state.consecutiveSlowQueriesByPID[pid] = slowCount
+                            state.lastSlowQueryDurationByPID[pid] = queryDuration
+                        }
+                    } else if stillValid {
+                        state.consecutiveSlowQueriesByPID.removeValue(forKey: pid)
+                        state.lastSlowQueryDurationByPID.removeValue(forKey: pid)
+                    }
                 }
             }
 
-            let stillValid = state.cancelGeneration == workGen
             let hasNewerPending = state.pending != nil
 
             let scheduled: (item: UncheckedSendableBox<DispatchWorkItem>, delay: TimeInterval)?
@@ -343,7 +394,9 @@ final class AXQueryWorker: Sendable {
             let attrs = AXElementReader.readLightAttributesWithParent(
                 node,
                 primaryScreenHeight: primaryScreenHeight,
-                timeout: Self.messagingTimeout
+                timeout: Self.messagingTimeout,
+                deadline: deadline,
+                isCancelled: isCancelled
             )
             if attrs.timedOut {
                 timedOut = true
@@ -378,5 +431,13 @@ final class AXQueryWorker: Sendable {
 
     internal func timeoutCountForTesting(pid: pid_t) -> Int {
         state.withLock { $0.consecutiveTimeoutsByPID[pid] ?? 0 }
+    }
+
+    internal func slowQueryCountForTesting(pid: pid_t) -> Int {
+        state.withLock { $0.consecutiveSlowQueriesByPID[pid] ?? 0 }
+    }
+
+    internal func effectiveIntervalForTesting(pid: pid_t) -> TimeInterval {
+        state.withLock { effectiveIntervalLocked($0, for: pid) }
     }
 }

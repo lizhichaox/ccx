@@ -3,8 +3,28 @@ import AppKit
 extension SnipOverlayView {
     // MARK: - Hover Tracking & Tier 2 AX Refinement
 
+    /// Returns whether this view currently displays or tracks any active hover highlight, magnifier, or AX state.
+    var hasActiveHoverState: Bool {
+        lastMousePoint != nil
+            || lastTier1LocalRect != nil
+            || lastRefinedLocalRect != nil
+            || lastRefinedIsOverlayElement
+            || lastAXQueryPoint != nil
+            || hasInFlightAXQuery
+            || lastSampledPixel != nil
+            || currentSample != nil
+            || pendingShiftColorCycle
+            || (machine.isHovering && machine.highlightedRect != nil)
+            || !magnifier.isHidden
+            || !sizeLabel.isHidden
+    }
+
     /// Clears hover highlights, magnifier, and AX state when the cursor leaves this display.
     func clearHover() {
+        guard hasActiveHoverState else {
+            lastCursorKind = nil
+            return
+        }
         pendingShiftColorCycle = false
         bumpAXEpoch(cancelPending: hasInFlightAXQuery)
         lastMousePoint = nil
@@ -14,6 +34,8 @@ extension SnipOverlayView {
         lastAXQueryPoint = nil
         lastSampledPixel = nil
         lastCursorKind = nil
+        lastAppliedCursor = nil
+        didSetSystemCursor = false
         if machine.isHovering {
             machine.updateHover(detectedRect: nil)
         }
