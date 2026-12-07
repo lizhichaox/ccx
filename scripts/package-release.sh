@@ -416,6 +416,107 @@ if [[ -n "$SIGN_MANIFEST_KEY" ]]; then
   validate_manifest_signing_key "$SIGN_MANIFEST_KEY"
 fi
 
+verify_manifest_key_against_plist() {
+  local key_path="$1"
+  local plist_path="$2"
+  local embedded_key=""
+
+  if [[ ! -f "$plist_path" ]]; then
+    echo "error: Info.plist not found for manifest key verification: $plist_path" >&2
+    exit 1
+  fi
+
+  embedded_key="$(plutil -extract CCXManifestSigningPublicKey raw -o - "$plist_path" 2>/dev/null || true)"
+  if [[ -z "$embedded_key" ]]; then
+    return 0
+  fi
+
+  swift - "$key_path" "$embedded_key" <<'SWIFT_VERIFY_KEY_EOF'
+import CryptoKit
+import Darwin
+import Foundation
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+    exit(1)
+}
+
+guard CommandLine.arguments.count == 3 else {
+    fail("usage: verify-key <key-path> <embedded-public-key>")
+}
+let keyPath = CommandLine.arguments[1]
+let embeddedRaw = CommandLine.arguments[2].trimmingCharacters(in: .whitespacesAndNewlines)
+if embeddedRaw.isEmpty {
+    exit(0)
+}
+let upper = embeddedRaw.uppercased()
+if upper.contains("REPLACE_ME")
+    || upper.contains("PLACEHOLDER")
+    || upper.contains("TODO")
+    || upper.contains("CHANGEME")
+    || embeddedRaw.hasPrefix("$(")
+    || (embeddedRaw.hasPrefix("<") && embeddedRaw.hasSuffix(">"))
+{
+    exit(0)
+}
+
+guard let embeddedBytes = Data(base64Encoded: embeddedRaw),
+      embeddedBytes.count == 32,
+      let embeddedPublicKey = try? Curve25519.Signing.PublicKey(rawRepresentation: embeddedBytes)
+else {
+    fail("CCXManifestSigningPublicKey in Info.plist is not a valid base64 32-byte Ed25519 public key")
+}
+
+let keyFD = Darwin.open(keyPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+guard keyFD >= 0 else { fail("unable to open manifest signing key without following symlinks") }
+defer { _ = Darwin.close(keyFD) }
+var keyStat = stat()
+guard Darwin.fstat(keyFD, &keyStat) == 0,
+      (keyStat.st_mode & S_IFMT) == S_IFREG,
+      (keyStat.st_mode & 0o077) == 0,
+      keyStat.st_size > 0,
+      keyStat.st_size <= 8192
+else {
+    fail("manifest signing key must be a regular 0600/0400 file")
+}
+
+let keyHandle = FileHandle(fileDescriptor: keyFD, closeOnDealloc: false)
+let keyData = (try? keyHandle.readToEnd()) ?? Data()
+
+func parseEd25519PrivateKey(_ raw: Data) throws -> Curve25519.Signing.PrivateKey {
+    if raw.count == 32 {
+        return try Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+    }
+    if let text = String(data: raw, encoding: .utf8) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pemBeginHeader = "-----BEGIN " + "PRIVATE KEY-----"
+        if trimmed.contains(pemBeginHeader) {
+            let body = trimmed
+                .split(whereSeparator: \.isNewline)
+                .filter { !$0.hasPrefix("-----") }
+                .joined()
+            if let der = Data(base64Encoded: body),
+               der.count == 48,
+               der.prefix(16) == Data([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20])
+            {
+                return try Curve25519.Signing.PrivateKey(rawRepresentation: der.suffix(32))
+            }
+        } else if let decoded = Data(base64Encoded: trimmed), decoded.count == 32 {
+            return try Curve25519.Signing.PrivateKey(rawRepresentation: decoded)
+        }
+    }
+    fail("unsupported Ed25519 private key format (expected 32-byte raw, base64 32-byte raw, or PKCS#8 PEM)")
+}
+
+guard let privateKey = try? parseEd25519PrivateKey(keyData) else {
+    fail("invalid Ed25519 private key")
+}
+guard privateKey.publicKey.rawRepresentation == embeddedPublicKey.rawRepresentation else {
+    fail("manifest signing key public key does not match CCXManifestSigningPublicKey embedded in Info.plist")
+}
+SWIFT_VERIFY_KEY_EOF
+}
+
 sign_checksums_manifest() {
   local key_path="$1"
   local sums_path="$2"
@@ -787,6 +888,11 @@ echo "==> Verifying built bundle"
 # (a) Validate Info.plist syntax.
 plutil -lint "$INFO_PLIST" >/dev/null
 echo "    [ok] Info.plist valid"
+
+if [[ -n "$SIGN_MANIFEST_KEY" ]]; then
+  verify_manifest_key_against_plist "$SIGN_MANIFEST_KEY" "$INFO_PLIST"
+  echo "    [ok] Manifest signing key matches CCXManifestSigningPublicKey in Info.plist (if embedded)"
+fi
 
 # (b) Verify requested architecture(s).
 FILE_INFO="$(file "$APP_BIN")"

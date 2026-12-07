@@ -97,6 +97,57 @@ public enum AppCodeSignatureVerifier {
         return "anchor apple generic and identifier \"\(bundleID)\" and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"\(teamID)\""
     }
 
+    /// Debug and Hardened Runtime escape entitlements forbidden on verified CCX release bundles,
+    /// enforced in both `validateEntitlements` and the post-exit `codesign -R` requirement string.
+    internal static let forbiddenPostExitEntitlementKeys: [String] = [
+        "com.apple.security.get-task-allow",
+        "com.apple.security.cs.disable-library-validation",
+        "com.apple.security.cs.allow-dyld-environment-variables",
+        "com.apple.security.cs.allow-unsigned-executable-memory",
+        "com.apple.security.cs.allow-jit",
+        "com.apple.security.cs.debugger",
+    ]
+
+    /// Reads the semantic version from `appURL/Contents/Info.plist` without following symlinks.
+    internal static func readBundleSemanticVersion(at appURL: URL) -> AppSemanticVersion? {
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let infoPlistURL = contentsURL.appendingPathComponent("Info.plist", isDirectory: false)
+        guard PrivateFileSecurity.isOwnedRealDirectory(at: contentsURL),
+              let data = PrivateFileSecurity.readOwnedRegularFile(
+                  at: infoPlistURL,
+                  maxBytes: 1024 * 1024,
+                  selfHealPermissions: false
+              ),
+              let plistObject = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let plist = plistObject as? [String: Any],
+              let rawVersion = plist["CFBundleShortVersionString"] as? String
+        else {
+            return nil
+        }
+        return AppSemanticVersion(parsing: rawVersion)
+    }
+
+    /// Builds a strengthened post-exit Developer ID requirement string for `codesign --verify --deep --strict -R`
+    /// pinning `bundleID`, `teamID`, target `expectedVersion` (`info [CFBundleShortVersionString]` to prevent
+    /// rollback swaps), and the absence of debug/Hardened-Runtime escape entitlements across all architectures.
+    public static func buildPostExitDeveloperIDRequirementString(
+        bundleID: String,
+        teamID: String,
+        expectedVersion: AppSemanticVersion?
+    ) -> String? {
+        guard let base = buildDeveloperIDRequirementString(bundleID: bundleID, teamID: teamID) else {
+            return nil
+        }
+        var clauses: [String] = [base]
+        if let expectedVersion {
+            clauses.append("info [CFBundleShortVersionString] = \"\(expectedVersion.description)\"")
+        }
+        for key in forbiddenPostExitEntitlementKeys {
+            clauses.append("!(entitlement [\"\(key)\"] exists)")
+        }
+        return clauses.joined(separator: " and ")
+    }
+
     /// Raw `CSSMERR_TP_CERT_REVOKED` status value (`-2147409652`) checked without referencing
     /// deprecated CSSM C headers under `-warnings-as-errors`.
     internal static let cssmCertRevokedStatus: OSStatus = -2_147_409_652

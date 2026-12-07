@@ -1013,6 +1013,8 @@ final class AppUpdaterTests: XCTestCase {
         )
 
         XCTAssertTrue(manager.automaticallyChecksForUpdates)
+        XCTAssertFalse(manager.automaticallyInstallsUpdates)
+        manager.automaticallyInstallsUpdates = true
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
         manager.checkForUpdatesInBackgroundIfDue(now: t0)
         await manager.waitForActiveTask()
@@ -1070,6 +1072,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { false },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1120,6 +1123,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { canInstallSilently.value },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1177,6 +1181,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { canInstallSilently.value },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1227,19 +1232,27 @@ final class AppUpdaterTests: XCTestCase {
             },
             canInstallSilentlyNow: { false }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
         XCTAssertEqual(verifyCount.value, 1)
 
-        // Auto-update OFF -> quit hook cleanly no-ops
+        // Auto-check OFF -> quit hook cleanly no-ops
         manager.automaticallyChecksForUpdates = false
         XCTAssertFalse(manager.applyPreparedUpdateOnQuitIfReady())
         XCTAssertEqual(verifyCount.value, 1)
         XCTAssertEqual(relaunchFlags.value, [])
 
-        // Auto-update ON -> quit hook synchronously re-verifies and installs with relaunch: false
+        // Auto-check ON but auto-install OFF -> quit hook cleanly no-ops
         manager.automaticallyChecksForUpdates = true
+        manager.automaticallyInstallsUpdates = false
+        XCTAssertFalse(manager.applyPreparedUpdateOnQuitIfReady())
+        XCTAssertEqual(verifyCount.value, 1)
+        XCTAssertEqual(relaunchFlags.value, [])
+
+        // Both auto-check and auto-install ON -> quit hook synchronously re-verifies and installs with relaunch: false
+        manager.automaticallyInstallsUpdates = true
         XCTAssertTrue(manager.applyPreparedUpdateOnQuitIfReady())
         XCTAssertEqual(verifyCount.value, 2)
         XCTAssertEqual(relaunchFlags.value, [false])
@@ -1283,6 +1296,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { false },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1341,6 +1355,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { false },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1387,6 +1402,7 @@ final class AppUpdaterTests: XCTestCase {
                 reportedErrors.value.append(message)
             }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1426,6 +1442,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { true },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1943,6 +1960,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { false },
             terminateHandler: {}
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -1990,6 +2008,7 @@ final class AppUpdaterTests: XCTestCase {
             },
             canInstallSilentlyNow: { false }
         )
+        manager2.automaticallyInstallsUpdates = true
 
         manager2.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager2.waitForActiveTask()
@@ -2201,6 +2220,7 @@ final class AppUpdaterTests: XCTestCase {
             verifyHandler: { _, _, _, _ in },
             canInstallSilentlyNow: { false }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -2264,6 +2284,7 @@ final class AppUpdaterTests: XCTestCase {
             canInstallSilentlyNow: { canInstallSilently.value },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -2356,6 +2377,7 @@ final class AppUpdaterTests: XCTestCase {
             onBlockedByActiveSession: { blockedCount.value += 1 },
             terminateHandler: { terminateCount.value += 1 }
         )
+        manager.automaticallyInstallsUpdates = true
 
         manager.checkForUpdatesInBackgroundIfDue(now: Date())
         await manager.waitForActiveTask()
@@ -2955,6 +2977,7 @@ final class AppUpdaterTests: XCTestCase {
             verifyHandler: { _, _, _, _ in },
             canInstallSilentlyNow: { false }
         )
+        validManager.automaticallyInstallsUpdates = true
         validManager.checkForUpdates(userInitiated: true)
         await validManager.waitForActiveTask()
         guard case .readyToInstall = validManager.state else {
@@ -2990,6 +3013,7 @@ final class AppUpdaterTests: XCTestCase {
             transport: tamperedTransport,
             canInstallSilentlyNow: { false }
         )
+        tamperedManager.automaticallyInstallsUpdates = true
         tamperedManager.checkForUpdates(userInitiated: true)
         await tamperedManager.waitForActiveTask()
         guard case .failed(let tamperedMsg, _) = tamperedManager.state else {
@@ -3023,6 +3047,7 @@ final class AppUpdaterTests: XCTestCase {
             transport: missingSigTransport,
             canInstallSilentlyNow: { false }
         )
+        missingSigManager.automaticallyInstallsUpdates = true
         missingSigManager.checkForUpdates(userInitiated: true)
         await missingSigManager.waitForActiveTask()
         guard case .failed(let missingSigMsg, _) = missingSigManager.state else {

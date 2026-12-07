@@ -93,7 +93,7 @@ public enum AtomicFileWriter {
         let dirURL = URL(fileURLWithPath: dirPath, isDirectory: true)
         let tempURL = dirURL.appendingPathComponent(".ccx-save-\(UUID().uuidString).tmp", isDirectory: false)
         let tempPath = tempURL.path
-        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        let fd = Darwin.open(tempPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
         guard fd >= 0 else {
             throw mapPOSIXWriteError(errno)
         }
@@ -154,7 +154,7 @@ public enum AtomicFileWriter {
                     continue
                 }
                 // Volumes without hard-link support (e.g. FAT32/exFAT): exclusive create directly.
-                let directFD = Darwin.open(candidatePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+                let directFD = Darwin.open(candidatePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
                 if directFD >= 0 {
                     let directWrite = writeAllBytes(data, to: directFD)
                     let directClose = Darwin.close(directFD)
@@ -360,17 +360,17 @@ public enum AtomicFileWriter {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.creationDateKey],
+            includingPropertiesForKeys: nil,
             options: []
         ) else { return }
 
-        let sorted = urls.sorted { lhs, rhs in
-            let lDate = (try? lhs.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
-            let rDate = (try? rhs.resourceValues(forKeys: [.creationDateKey]))?.creationDate ?? .distantPast
-            return lDate > rDate
+        // Read creation timestamps via `lstat` (never symlink-following `resourceValues`).
+        let datedEntries: [(url: URL, date: Date)] = urls.map { url in
+            (url, symlinkSafeCreationDate(at: url) ?? .distantPast)
         }
-        for url in sorted.dropFirst(max(0, maxKeep)) {
-            unlinkOwnedEntry(at: url)
+        let sorted = datedEntries.sorted { $0.date > $1.date }
+        for entry in sorted.dropFirst(max(0, maxKeep)) {
+            unlinkOwnedEntry(at: entry.url)
         }
     }
 
@@ -398,7 +398,7 @@ public enum AtomicFileWriter {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.creationDateKey],
+            includingPropertiesForKeys: nil,
             options: []
         ) else { return }
         let cutoff = now.addingTimeInterval(-maxAge)

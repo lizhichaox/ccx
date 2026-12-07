@@ -7,6 +7,8 @@ import os
 @MainActor
 public final class AppUpdateManager: ObservableObject {
     public static let autoCheckKey = "CCXAutoCheckUpdates"
+    public static let autoInstallKey = "CCXAutoInstallUpdates"
+    public nonisolated static let manifestSigningPublicKeyInfoKey = "CCXManifestSigningPublicKey"
     public static let lastCheckDateKey = "CCXLastUpdateCheckDate"
     public static let dismissedBannerVersionKey = "CCXDismissedUpdateBannerVersion"
 
@@ -53,50 +55,25 @@ public final class AppUpdateManager: ObservableObject {
     @Published public var automaticallyChecksForUpdates: Bool {
         didSet {
             userDefaults.set(automaticallyChecksForUpdates, forKey: Self.autoCheckKey)
-            if !automaticallyChecksForUpdates {
-                cancelIdleInstallTask()
-                if let pending = pendingInstallOnTerminate, pending.initiatedSilently {
-                    pendingInstallOnTerminate = nil
-                    if case .installing(let release) = state, release.version == pending.release.version {
-                        if let prepared = preparedUpdate,
-                           prepared.release.version == release.version,
-                           FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
-                        {
-                            state = .readyToInstall(release)
-                        } else {
-                            clearPreparedUpdate()
-                            state = .available(release)
-                        }
-                    }
-                }
-                return
-            }
-            guard hasValidCurrentVersion else {
-                cancelIdleInstallTask()
-                return
-            }
-            switch state {
-            case .readyToInstall:
-                scheduleSilentInstallIfIdle()
-            case .available(let release):
-                if let prepared = preparedUpdate, prepared.release.version == release.version {
-                    state = .readyToInstall(release)
-                    scheduleSilentInstallIfIdle()
-                } else if case .canInstallInPlace(let targetAppURL) = installEligibilityProvider(currentBundleURL) {
-                    startDownloadAndVerify(
-                        release: release,
-                        targetAppURL: targetAppURL,
-                        autoInstallImmediately: false,
-                        silentFailure: true
-                    )
-                }
-            case .idle, .checking, .upToDate, .downloading, .verifying, .installing, .failed:
-                break
-            }
+            handleAutoInstallPolicyChanged()
+        }
+    }
+    /// Opt-in policy controlling whether discovered updates are automatically pre-downloaded in
+    /// the background and silently installed on idle/quit. Defaults to `false` so automatic checks
+    /// only fetch release metadata and surface `.available(release)` until the user clicks Update
+    /// or explicitly opts in.
+    @Published public var automaticallyInstallsUpdates: Bool {
+        didSet {
+            userDefaults.set(automaticallyInstallsUpdates, forKey: Self.autoInstallKey)
+            handleAutoInstallPolicyChanged()
         }
     }
     @Published public internal(set) var lastCheckDate: Date?
     @Published public internal(set) var dismissedBannerVersion: String?
+
+    internal var shouldAutoDownloadAndInstall: Bool {
+        automaticallyChecksForUpdates && automaticallyInstallsUpdates
+    }
 
     /// Closure checked before installing and again before terminating to prevent interrupting
     /// an active recording or save dialog.
@@ -173,7 +150,7 @@ public final class AppUpdateManager: ObservableObject {
         currentTeamIDProvider: @escaping @Sendable () -> String? = {
             AppCodeSignatureVerifier.currentAppSigningIdentity()?.teamID
         },
-        manifestSigningPublicKeyBase64: String? = nil,
+        manifestSigningPublicKeyBase64: String? = AppUpdateManager.loadPinnedManifestPublicKey(),
         transport: any AppUpdateTransport = URLSessionAppUpdateTransport(),
         checkInterval: TimeInterval = 86_400,
         idleInstallDebounceInterval: TimeInterval = 3.0,
@@ -234,9 +211,10 @@ public final class AppUpdateManager: ObservableObject {
         self.verifyHandler = verifyHandler
         self.installHandler = installHandler ?? { verifiedAppURL, targetAppURL, cleanupDirectoryURL, relaunch in
             guard let teamID = currentTeamIDProvider(),
-                  let designatedRequirement = AppCodeSignatureVerifier.buildDeveloperIDRequirementString(
+                  let designatedRequirement = AppCodeSignatureVerifier.buildPostExitDeveloperIDRequirementString(
                       bundleID: resolveBundleID(),
-                      teamID: teamID
+                      teamID: teamID,
+                      expectedVersion: AppCodeSignatureVerifier.readBundleSemanticVersion(at: verifiedAppURL)
                   )
             else {
                 throw AppUpdateError.unsignedCurrentApp
@@ -268,6 +246,11 @@ public final class AppUpdateManager: ObservableObject {
             self.automaticallyChecksForUpdates = true
         } else {
             self.automaticallyChecksForUpdates = userDefaults.bool(forKey: Self.autoCheckKey)
+        }
+        if userDefaults.object(forKey: Self.autoInstallKey) == nil {
+            self.automaticallyInstallsUpdates = false
+        } else {
+            self.automaticallyInstallsUpdates = userDefaults.bool(forKey: Self.autoInstallKey)
         }
         self.lastCheckDate = userDefaults.object(forKey: Self.lastCheckDateKey) as? Date
         self.dismissedBannerVersion = userDefaults.string(forKey: Self.dismissedBannerVersionKey)
@@ -507,7 +490,7 @@ public final class AppUpdateManager: ObservableObject {
         let targetAppURL: URL
 
         if let pending {
-            if pending.initiatedSilently && !automaticallyChecksForUpdates {
+            if pending.initiatedSilently && !shouldAutoDownloadAndInstall {
                 if let prepared = preparedUpdate,
                    prepared.release.version == pending.release.version,
                    FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
@@ -540,7 +523,7 @@ public final class AppUpdateManager: ObservableObject {
                 return false
             }
         } else {
-            guard automaticallyChecksForUpdates,
+            guard shouldAutoDownloadAndInstall,
                   case .readyToInstall(let readyRelease) = state,
                   readyRelease.version > currentVersion,
                   let prepared = preparedUpdate,
@@ -622,6 +605,32 @@ public final class AppUpdateManager: ObservableObject {
             state = .available(release)
         } else if case .checking = state {
             state = .idle
+        }
+    }
+
+    /// Cancels any in-flight update tasks and synchronously removes prepared and in-flight
+    /// staging directories when the app is terminating without applying an update.
+    public func cleanupUninstalledStagingOnTerminate() {
+        let release = availableRelease
+        pendingInstallOnTerminate = nil
+        cancelIdleInstallTask()
+        cancelActiveTask()
+        clearPreparedUpdate()
+        if let inFlightDir = inFlightStagingDirURL {
+            AppUpdateInstaller.removeOwnedStagingDirectoryIfPresent(at: inFlightDir)
+            inFlightStagingDirURL = nil
+        }
+        switch state {
+        case .checking:
+            state = .idle
+        case .downloading, .verifying, .readyToInstall, .installing:
+            if let release {
+                state = .available(release)
+            } else {
+                state = .idle
+            }
+        case .idle, .upToDate, .available, .failed:
+            break
         }
     }
 

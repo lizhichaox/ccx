@@ -166,4 +166,37 @@ final class AtomicFileWriterTests: XCTestCase {
         AtomicFileWriter.clearPrivateEntries(in: privateDir)
         XCTAssertFalse(FileManager.default.fileExists(atPath: f3.path))
     }
+
+    func testPrunePrivateEntriesUsesLstatWithoutFollowingSymlinkTargetDates() throws {
+        let root = try makeTempDir()
+        let privateDir = root.appendingPathComponent("private-lstat", isDirectory: true)
+        let externalDir = root.appendingPathComponent("external", isDirectory: true)
+        XCTAssertTrue(AtomicFileWriter.ensurePrivateDirectory(at: privateDir))
+        try FileManager.default.createDirectory(at: externalDir, withIntermediateDirectories: true)
+
+        // External target has a brand-new date, while the symlink inside privateDir is backdated.
+        let externalTarget = externalDir.appendingPathComponent("target.mp4")
+        try Data("keep-me".utf8).write(to: externalTarget)
+
+        let symlinkEntry = privateDir.appendingPathComponent("old-link.mp4")
+        try FileManager.default.createSymbolicLink(at: symlinkEntry, withDestinationURL: externalTarget)
+        var oldTimes = [
+            timeval(tv_sec: 1_000_000, tv_usec: 0),
+            timeval(tv_sec: 1_000_000, tv_usec: 0),
+        ]
+        XCTAssertEqual(Darwin.lutimes(symlinkEntry.path, &oldTimes), 0)
+
+        let realEntry = privateDir.appendingPathComponent("real-entry.mp4")
+        try Data("recent".utf8).write(to: realEntry)
+        try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1_900_000_000)], ofItemAtPath: realEntry.path)
+
+        // Keeping latest 1 must unlink the older symlink via lstat (not follow it to the newer target)
+        // and leave both realEntry and externalTarget intact.
+        AtomicFileWriter.prunePrivateEntries(in: privateDir, keepingLatest: 1)
+
+        var linkStat = stat()
+        XCTAssertNotEqual(Darwin.lstat(symlinkEntry.path, &linkStat), 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: realEntry.path))
+        XCTAssertEqual(try Data(contentsOf: externalTarget), Data("keep-me".utf8))
+    }
 }

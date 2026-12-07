@@ -133,7 +133,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
         if url.host?.lowercased() == "github.com" {
             return AppUpdateURLPolicy.isAllowedRepoReleaseURL(url, requireGitHubHost: true)
         }
-        return AppUpdateURLPolicy.isAllowedDownloadURL(url)
+        return AppUpdateURLPolicy.isAllowedGitHubAPIURL(url)
     }
 
     private func makeRequest(url: URL, userAgent: String) -> URLRequest {
@@ -216,7 +216,7 @@ public final class URLSessionAppUpdateTransport: AppUpdateTransport {
     }
 }
 
-private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+internal final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private static let maxRedirects = 5
 
     private struct State {
@@ -235,7 +235,8 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
     private let expectedBytesHint: Int64?
     private let onProgress: (@Sendable (Double) -> Void)?
     private let state: OSAllocatedUnfairLock<State>
-    // Accessed exclusively on the URLSession's serial `delegateQueue` (never under `OSAllocatedUnfairLock`).
+    // Accessed exclusively on the URLSession's serial `delegateQueue` (never under `OSAllocatedUnfairLock`),
+    // plus defensively closed in `deinit` if the session drops a completion callback.
     private var fileDescriptor: Int32 = -1
 
     init(
@@ -244,7 +245,7 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
         maxBytes: Int64,
         expectedBytesHint: Int64?,
         onProgress: (@Sendable (Double) -> Void)?,
-        continuation: CheckedContinuation<Data, Error>
+        continuation: CheckedContinuation<Data, Error>?
     ) {
         self.destinationURL = destinationURL
         self.allowGitHubAPIHost = allowGitHubAPIHost && destinationURL == nil
@@ -253,6 +254,16 @@ private final class StreamingUpdateSessionDelegate: NSObject, URLSessionDataDele
         self.onProgress = onProgress
         self.state = OSAllocatedUnfairLock(initialState: State(continuation: continuation))
         super.init()
+    }
+
+    deinit {
+        _ = closeFileDescriptor()
+    }
+
+    /// Assigns an open descriptor solely for unit-testing `deinit` defensive FD closure.
+    internal func adoptFileDescriptorForTesting(_ fd: Int32) {
+        _ = closeFileDescriptor()
+        fileDescriptor = fd
     }
 
     func finishWithError(_ error: AppUpdateError) {

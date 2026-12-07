@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
+import Darwin
 import Foundation
 import os
 import ScreenCaptureKit
@@ -137,6 +138,7 @@ public enum PermissionManager {
         var isLaunched = false
         var hasExited = false
         var cancelRequested = false
+        var didTriggerTerminate = false
         var continuation: CheckedContinuation<Bool, Never>?
         var timeoutTask: Task<Void, Never>?
         var process: UncheckedSendableBox<Process>?
@@ -150,12 +152,43 @@ public enum PermissionManager {
         )
     }
 
-    /// Runs a short-lived helper process with lock-synchronized `Process` termination and
-    /// `terminationHandler`, terminating the child safely on timeout or caller task cancellation.
+    /// Sends `SIGTERM` strictly outside any unfair lock and escalates to `SIGKILL` after
+    /// `gracePeriod` if the child still has not exited.
+    private nonisolated static func terminateProcessWithKillEscalation(
+        _ processBox: UncheckedSendableBox<Process>,
+        state: OSAllocatedUnfairLock<ProcessRunState>,
+        gracePeriod: Duration
+    ) {
+        let proc = processBox.value
+        guard proc.isRunning else { return }
+        let pid = proc.processIdentifier
+        proc.terminate()
+        guard pid > 0 else { return }
+        Task.detached(priority: .utility) {
+            if gracePeriod > .zero {
+                do {
+                    try await Task.sleep(for: gracePeriod)
+                } catch {
+                    return
+                }
+            }
+            let stillAlive = state.withLock { s -> Bool in
+                s.isLaunched && !s.hasExited
+            }
+            if stillAlive && proc.isRunning && proc.processIdentifier == pid {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    /// Runs a short-lived helper process with lock-synchronized state transitions and
+    /// `terminationHandler`, terminating the child strictly outside `OSAllocatedUnfairLock`
+    /// (with bounded `SIGKILL` escalation) on timeout or caller task cancellation.
     internal nonisolated static func runProcess(
         executableURL: URL,
         arguments: [String],
-        timeout: Duration = .seconds(5)
+        timeout: Duration = .seconds(5),
+        killGracePeriod: Duration = .milliseconds(500)
     ) async -> Bool {
         if Task.isCancelled || timeout <= .zero {
             return false
@@ -215,19 +248,29 @@ public enum PermissionManager {
                         return
                     }
                     guard !Task.isCancelled else { return }
-                    let cont = state.withLock { s -> CheckedContinuation<Bool, Never>? in
+                    let action = state.withLock { s -> (
+                        continuation: CheckedContinuation<Bool, Never>?,
+                        processToTerminate: UncheckedSendableBox<Process>?
+                    ) in
                         s.cancelRequested = true
-                        if s.isLaunched, !s.hasExited, let proc = s.process?.value, proc.isRunning {
-                            proc.terminate()
+                        let procBox: UncheckedSendableBox<Process>?
+                        if s.isLaunched, !s.hasExited, !s.didTriggerTerminate, let box = s.process {
+                            s.didTriggerTerminate = true
+                            procBox = box
+                        } else {
+                            procBox = nil
                         }
-                        guard !s.hasResumed else { return nil }
+                        guard !s.hasResumed else { return (nil, procBox) }
                         s.hasResumed = true
                         let c = s.continuation
                         s.continuation = nil
                         s.timeoutTask = nil
-                        return c
+                        return (c, procBox)
                     }
-                    cont?.resume(returning: false)
+                    if let procBox = action.processToTerminate {
+                        Self.terminateProcessWithKillEscalation(procBox, state: state, gracePeriod: killGracePeriod)
+                    }
+                    action.continuation?.resume(returning: false)
                 }
 
                 let cancelBeforeRun = state.withLock { s -> (
@@ -277,22 +320,30 @@ public enum PermissionManager {
 
                 let cancelDuringRun = state.withLock { s -> (
                     continuation: CheckedContinuation<Bool, Never>?,
-                    timeoutTask: Task<Void, Never>?
+                    timeoutTask: Task<Void, Never>?,
+                    processToTerminate: UncheckedSendableBox<Process>?
                 ) in
                     s.isLaunched = true
                     if s.cancelRequested, !s.hasExited {
-                        if process.isRunning {
-                            process.terminate()
+                        let procBox: UncheckedSendableBox<Process>?
+                        if !s.didTriggerTerminate, let box = s.process {
+                            s.didTriggerTerminate = true
+                            procBox = box
+                        } else {
+                            procBox = nil
                         }
-                        guard !s.hasResumed else { return (nil, nil) }
+                        guard !s.hasResumed else { return (nil, nil, procBox) }
                         s.hasResumed = true
                         let c = s.continuation
                         let t = s.timeoutTask
                         s.continuation = nil
                         s.timeoutTask = nil
-                        return (c, t)
+                        return (c, t, procBox)
                     }
-                    return (nil, nil)
+                    return (nil, nil, nil)
+                }
+                if let procBox = cancelDuringRun.processToTerminate {
+                    Self.terminateProcessWithKillEscalation(procBox, state: state, gracePeriod: killGracePeriod)
                 }
                 cancelDuringRun.timeoutTask?.cancel()
                 cancelDuringRun.continuation?.resume(returning: false)
@@ -300,19 +351,27 @@ public enum PermissionManager {
         } onCancel: {
             let pending = state.withLock { s -> (
                 continuation: CheckedContinuation<Bool, Never>?,
-                timeoutTask: Task<Void, Never>?
+                timeoutTask: Task<Void, Never>?,
+                processToTerminate: UncheckedSendableBox<Process>?
             ) in
                 s.cancelRequested = true
-                if s.isLaunched, !s.hasExited, let proc = s.process?.value, proc.isRunning {
-                    proc.terminate()
+                let procBox: UncheckedSendableBox<Process>?
+                if s.isLaunched, !s.hasExited, !s.didTriggerTerminate, let box = s.process {
+                    s.didTriggerTerminate = true
+                    procBox = box
+                } else {
+                    procBox = nil
                 }
-                guard !s.hasResumed else { return (nil, nil) }
+                guard !s.hasResumed else { return (nil, nil, procBox) }
                 s.hasResumed = true
                 let c = s.continuation
                 let t = s.timeoutTask
                 s.continuation = nil
                 s.timeoutTask = nil
-                return (c, t)
+                return (c, t, procBox)
+            }
+            if let procBox = pending.processToTerminate {
+                Self.terminateProcessWithKillEscalation(procBox, state: state, gracePeriod: killGracePeriod)
             }
             pending.timeoutTask?.cancel()
             pending.continuation?.resume(returning: false)
@@ -328,10 +387,11 @@ public enum PermissionManager {
         )
     }
 
-    /// Probes ScreenCaptureKit directly so both fresh macOS 15+ grants (stale-false preflight)
-    /// and mid-session revocations (stale-true preflight) are detected accurately.
+    /// Probes ScreenCaptureKit directly (bounded by a 5-second wall-clock timeout) so both fresh
+    /// macOS 15+ grants (stale-false preflight) and mid-session revocations (stale-true preflight)
+    /// are detected accurately without hanging on an unresponsive WindowServer.
     public static func verifyScreenRecordingLive() async -> Bool {
-        let granted = await hasLiveShareableDisplays()
+        let granted = await hasLiveShareableDisplays(timeout: .seconds(5))
         liveScreenRecordingOverride = granted
         return granted
     }
@@ -380,13 +440,22 @@ public enum PermissionManager {
         open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
     }
 
-    nonisolated private static func hasLiveShareableDisplays() async -> Bool {
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            return !content.displays.isEmpty
-        } catch {
-            return false
+    nonisolated internal static func hasLiveShareableDisplays(
+        timeout: Duration = .seconds(5),
+        probe: (@Sendable () async -> Bool)? = nil
+    ) async -> Bool {
+        let result = await withTimeoutRace(timeout: timeout) {
+            if let probe {
+                return await probe()
+            }
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                return !content.displays.isEmpty
+            } catch {
+                return false
+            }
         }
+        return result ?? false
     }
 
     private static func open(_ string: String) {

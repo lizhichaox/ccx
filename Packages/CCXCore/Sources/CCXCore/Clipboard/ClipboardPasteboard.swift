@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -172,6 +173,29 @@ internal final class SystemClipboardPasteboard: ClipboardPasteboard {
         !(pasteboard.types?.isEmpty ?? true)
     }
 
+    func hasConcealedOrTransientContent() -> Bool {
+        if pasteboard.availableType(from: ClipboardStore.concealmentPasteboardTypes) != nil {
+            return true
+        }
+        if let items = pasteboard.pasteboardItems {
+            for item in items where item.availableType(from: ClipboardStore.concealmentPasteboardTypes) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    func peekTextBadge() -> ClipboardPinBadge {
+        guard pasteboard.availableType(from: [.string]) != nil else { return .empty }
+        // Inspect raw UTF-8 bytes directly with a bounded prefix window so giant multi-MB
+        // clipboard strings never materialize full Swift Strings during popover badge refreshes.
+        if let rawData = pasteboard.data(forType: .string) {
+            return ClipboardStore.classifyUTF8TextBadge(from: rawData)
+        }
+        guard let string = pasteboard.string(forType: .string) else { return .empty }
+        return ClipboardStore.classifyTextBadge(from: string)
+    }
+
     func data(forType type: NSPasteboard.PasteboardType) -> Data? {
         pasteboard.data(forType: type)
     }
@@ -180,13 +204,121 @@ internal final class SystemClipboardPasteboard: ClipboardPasteboard {
         pasteboard.string(forType: .string)
     }
 
+    private static let knownImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "tiff", "tif", "gif", "heic", "heif", "webp", "bmp", "ico",
+    ]
+
+    /// Classifies whether a file URL refers to an image without triggering synchronous UTI
+    /// filesystem/network probes on remote or mounted volumes.
+    internal static func isImageFileURLWithoutRemoteProbe(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let ext = url.pathExtension.lowercased()
+        if !ext.isEmpty {
+            if knownImageExtensions.contains(ext) {
+                return true
+            }
+            if let utType = UTType(filenameExtension: ext), !utType.isDynamic {
+                return utType.conforms(to: .image)
+            }
+            return false
+        }
+
+        // Extensionless path: skip potentially remote or mounted volumes without disk/network I/O.
+        let path = PrivateFileSecurity.normalizedPath(url.path)
+        guard !path.isEmpty,
+              !path.hasPrefix("/Volumes/"),
+              !path.hasPrefix("/Network/"),
+              !path.hasPrefix("/net/")
+        else {
+            return false
+        }
+
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+
+        var fs = statfs()
+        guard Darwin.fstatfs(fd, &fs) == 0,
+              (fs.f_flags & UInt32(MNT_LOCAL)) != 0
+        else {
+            return false
+        }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 8
+        else {
+            return false
+        }
+
+        var header = [UInt8](repeating: 0, count: 16)
+        let bytesRead = header.withUnsafeMutableBytes { buf in
+            Darwin.read(fd, buf.baseAddress, buf.count)
+        }
+        guard bytesRead >= 4 else { return false }
+        return matchesImageMagicHeader(header, count: bytesRead)
+    }
+
+    private static func matchesImageMagicHeader(_ bytes: [UInt8], count: Int) -> Bool {
+        // PNG
+        if count >= 8 && bytes.prefix(8).elementsEqual(ClipboardStore.pngSignature) {
+            return true
+        }
+        // JPEG
+        if count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return true
+        }
+        // GIF87a / GIF89a
+        if count >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x38
+            && (bytes[4] == 0x37 || bytes[4] == 0x39) && bytes[5] == 0x61 {
+            return true
+        }
+        // TIFF (little-endian II*0 or big-endian MM0*)
+        if count >= 4 && ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
+            || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)) {
+            return true
+        }
+        // BMP
+        if count >= 2 && bytes[0] == 0x42 && bytes[1] == 0x4D {
+            return true
+        }
+        // WebP (RIFF....WEBP)
+        if count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+            return true
+        }
+        // HEIC/HEIF/AVIF ISO BMFF container (....ftyp)
+        if count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            let brand = String(bytes: bytes[8..<12], encoding: .ascii) ?? ""
+            if ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "avif", "avis"].contains(brand) {
+                return true
+            }
+        }
+        return false
+    }
+
     func readImageFileURLs() -> [URL] {
         guard pasteboard.availableType(from: [.fileURL]) != nil else { return [] }
+        // Avoid `.urlReadingContentsConformToTypes` so AppKit never performs synchronous
+        // LaunchServices/filesystem UTI probes on remote or slow mounted volumes.
         let options: [NSPasteboard.ReadingOptionKey: Any] = [
             .urlReadingFileURLsOnly: true,
-            .urlReadingContentsConformToTypes: [UTType.image.identifier],
         ]
-        return pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL] ?? []
+        guard let nsURLs = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [NSURL] else {
+            return []
+        }
+        return nsURLs.compactMap { nsURL -> URL? in
+            guard nsURL.isFileURL else { return nil }
+            let resolved: URL
+            if nsURL.isFileReferenceURL() {
+                guard let pathURL = nsURL.filePathURL else { return nil }
+                resolved = pathURL
+            } else {
+                resolved = nsURL as URL
+            }
+            return Self.isImageFileURLWithoutRemoteProbe(resolved) ? resolved : nil
+        }
     }
 }
 
@@ -310,6 +442,41 @@ public final class InMemoryClipboardPasteboard: ClipboardPasteboard {
             || !(text?.allSatisfy(\.isWhitespace) ?? true)
     }
 
+    public func hasConcealedOrTransientContent() -> Bool {
+        for marker in ClipboardStore.concealmentPasteboardTypes {
+            if dataByType[marker] != nil {
+                return true
+            }
+        }
+        for item in writtenItemsForTesting {
+            for marker in ClipboardStore.concealmentPasteboardTypes where item[marker] != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    public func peekTextBadge() -> ClipboardPinBadge {
+        guard let text else { return .empty }
+        return ClipboardStore.classifyTextBadge(from: text)
+    }
+
+    /// Simulates a third-party app writing text tagged with explicit pasteboard markers
+    /// (such as `org.nspasteboard.ConcealedType` or `org.nspasteboard.TransientType`) for unit tests.
+    internal func writeStringForTesting(_ string: String, markers: [NSPasteboard.PasteboardType]) {
+        dataByType.removeAll()
+        storedImageFileURLs = []
+        storedAllFileURLs = []
+        text = string
+        var itemMap: [NSPasteboard.PasteboardType: Data] = [.string: Data(string.utf8)]
+        for marker in markers {
+            dataByType[marker] = Data()
+            itemMap[marker] = Data()
+        }
+        writtenItemsForTesting = [itemMap]
+        changeCount += 1
+    }
+
     public func data(forType type: NSPasteboard.PasteboardType) -> Data? {
         dataByType[type]
     }
@@ -365,6 +532,7 @@ extension ClipboardStore {
             }
             let changeCount = pasteboard.changeCount
             lastOwnedPasteboardChangeCount = changeCount
+            cachedBadge = (changeCount, .image)
             cachedCopiedImageIdentity = (
                 changeCount,
                 .image(currentEntry.fingerprint, historyEntryID: currentEntry.id)
@@ -409,6 +577,7 @@ extension ClipboardStore {
         }
         let changeCount = pasteboard.changeCount
         lastOwnedPasteboardChangeCount = changeCount
+        cachedBadge = (changeCount, .image)
         cachedCopiedImageIdentity = (
             changeCount,
             .image(fingerprint, historyEntryID: historyEntryID)
@@ -429,9 +598,19 @@ extension ClipboardStore {
         lastOwnedPasteboardChangeCount = pasteboard.changeCount
     }
 
+    /// Returns `true` when the pasteboard carries `org.nspasteboard.ConcealedType` or
+    /// `org.nspasteboard.TransientType` written by another application (e.g. a password manager).
+    /// CCX never reads, previews, or pins concealed/transient third-party clipboard entries.
+    internal var isExternalConcealedOrTransientPasteboard: Bool {
+        !ownsCurrentPasteboardContent && pasteboard.hasConcealedOrTransientContent()
+    }
+
     /// Zero-decode clipboard identity lookup when the current pasteboard item is text, HEX color,
     /// or a previously fingerprinted image at the same `changeCount`.
     public func cachedClipboardIdentityIfKnown() -> PinContentIdentity? {
+        if isExternalConcealedOrTransientPasteboard {
+            return nil
+        }
         let changeCount = pasteboard.changeCount
         if let cached = cachedCopiedImageIdentity, cached.changeCount == changeCount {
             return cached.identity
@@ -485,19 +664,15 @@ extension ClipboardStore {
         if let cached = cachedBadge, cached.changeCount == changeCount {
             return cached.badge
         }
+        if isExternalConcealedOrTransientPasteboard {
+            cachedBadge = (changeCount, .empty)
+            return .empty
+        }
         let badge: ClipboardPinBadge
         if pasteboard.hasImageData() || !pasteboard.readImageFileURLs().isEmpty {
             badge = .image
-        } else if let string = pasteboard.string() {
-            if let color = CCXColorSample.parseHex(string) {
-                badge = .color(color)
-            } else if !string.allSatisfy(\.isWhitespace) {
-                badge = .text
-            } else {
-                badge = .empty
-            }
         } else {
-            badge = .empty
+            badge = pasteboard.peekTextBadge()
         }
         cachedBadge = (changeCount, badge)
         return badge
@@ -506,6 +681,7 @@ extension ClipboardStore {
     /// Reads the pasteboard in priority order: bitmap image (PNG/TIFF data or an image
     /// file URL), then a HEX color string, then trimmed non-empty text.
     public func readPinPayload() -> ClipboardPinPayload? {
+        guard !isExternalConcealedOrTransientPasteboard else { return nil }
         if let (image, scale) = readImage() {
             return .image(image, scale: scale)
         }
@@ -518,6 +694,7 @@ extension ClipboardStore {
     }
 
     private func readImage() -> (CGImage, CGFloat)? {
+        guard !isExternalConcealedOrTransientPasteboard else { return nil }
         for type in [NSPasteboard.PasteboardType.png, .tiff] {
             if let data = pasteboard.data(forType: type), let decoded = Self.decode(data) {
                 return decoded

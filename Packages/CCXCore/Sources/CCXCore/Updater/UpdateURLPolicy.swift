@@ -1,6 +1,6 @@
 import Foundation
 
-/// Enforces strict HTTPS host allowlisting for GitHub Releases metadata and downloads.
+/// Enforces strict HTTPS host and path allowlisting for GitHub Releases metadata and downloads.
 public enum AppUpdateURLPolicy {
     public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/lizhichaox/ccx/releases/latest")!
     public static let releasesPageURL = URL(string: "https://github.com/lizhichaox/ccx/releases/latest")!
@@ -13,11 +13,16 @@ public enum AppUpdateURLPolicy {
         "github-releases.githubusercontent.com",
     ]
 
-    /// Returns `true` only for credential-free `https://` URLs targeting exact official GitHub release hosts.
+    private static let allowedGitHubAPIPrefix = "/repos/lizhichaox/ccx/"
+    private static let allowedGitHubReleasePrefix = "/lizhichaox/ccx/releases/"
+
+    /// Returns `true` only for credential-free `https://` URLs targeting exact official GitHub
+    /// release hosts with safe, non-empty, traversal-free, control-character-free paths.
+    /// Requests to `api.github.com` are additionally restricted strictly under `/repos/lizhichaox/ccx/`.
     public static func isAllowedDownloadURL(_ url: URL) -> Bool {
         let rawString = url.absoluteString
         guard !rawString.contains("\\"),
-              !rawString.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+              !containsASCIIControlCharacter(rawString)
         else {
             return false
         }
@@ -36,10 +41,8 @@ public enum AppUpdateURLPolicy {
             return false
         }
 
-        let lowerEncodedPath = components.percentEncodedPath.lowercased()
-        guard !lowerEncodedPath.contains("%2f"),
-              !lowerEncodedPath.contains("%5c")
-        else {
+        let encodedPath = components.percentEncodedPath
+        guard hasSafeEncodedPath(encodedPath) else {
             return false
         }
 
@@ -47,11 +50,39 @@ public enum AppUpdateURLPolicy {
             return false
         }
         let host = rawHost.lowercased()
-        return allowedExactHosts.contains(host)
+        guard allowedExactHosts.contains(host) else {
+            return false
+        }
+
+        let decodedPath = url.path
+        let standardizedPath = url.standardized.path
+        guard hasSafeDecodedPath(decodedPath, standardizedPath: standardizedPath) else {
+            return false
+        }
+
+        if host == "api.github.com" {
+            return hasScopedPrefix(
+                allowedGitHubAPIPrefix,
+                decodedPath: decodedPath,
+                standardizedPath: standardizedPath
+            )
+        }
+        return true
+    }
+
+    /// Returns `true` only for `https://api.github.com/repos/lizhichaox/ccx/...` URLs with safe paths.
+    public static func isAllowedGitHubAPIURL(_ url: URL) -> Bool {
+        guard isAllowedDownloadURL(url),
+              url.host?.lowercased() == "api.github.com"
+        else {
+            return false
+        }
+        return true
     }
 
     /// Returns `true` only when `url` passes `isAllowedDownloadURL`, scopes `github.com` paths strictly
-    /// under `/lizhichaox/ccx/releases/`, and excludes `api.github.com` for release pages and asset downloads.
+    /// under `/lizhichaox/ccx/releases/`, ensures `*.githubusercontent.com` asset URLs have safe
+    /// non-empty HTTPS paths, and excludes `api.github.com` for release pages and asset downloads.
     public static func isAllowedRepoReleaseURL(_ url: URL, requireGitHubHost: Bool) -> Bool {
         guard isAllowedDownloadURL(url),
               let host = url.host?.lowercased()
@@ -59,15 +90,104 @@ public enum AppUpdateURLPolicy {
             return false
         }
         if host == "github.com" {
-            let lowerPath = url.path.lowercased()
-            let lowerStandardizedPath = url.standardized.path.lowercased()
-            return lowerPath.hasPrefix("/lizhichaox/ccx/releases/")
-                && lowerStandardizedPath.hasPrefix("/lizhichaox/ccx/releases/")
-                && !url.path.split(separator: "/").contains("..")
+            return hasScopedPrefix(
+                allowedGitHubReleasePrefix,
+                decodedPath: url.path,
+                standardizedPath: url.standardized.path
+            )
         }
         if requireGitHubHost || host == "api.github.com" {
             return false
         }
         return true
+    }
+
+    // MARK: - Path Hardening Helpers
+
+    private static func containsASCIIControlCharacter(_ value: String) -> Bool {
+        value.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+    }
+
+    private static func hasSafeEncodedPath(_ encodedPath: String) -> Bool {
+        guard !encodedPath.isEmpty, encodedPath.hasPrefix("/") else {
+            return false
+        }
+        let lower = encodedPath.lowercased()
+        guard !lower.contains("%2f"),
+              !lower.contains("%5c"),
+              !lower.contains("%00")
+        else {
+            return false
+        }
+        // Reject any percent-encoded ASCII control character (%00..%1f or %7f).
+        let bytes = Array(lower.utf8)
+        var idx = 0
+        while idx + 2 < bytes.count {
+            if bytes[idx] == 0x25 { // '%'
+                if let hi = hexValue(bytes[idx + 1]), let lo = hexValue(bytes[idx + 2]) {
+                    let decodedByte = (hi << 4) | lo
+                    if decodedByte < 0x20 || decodedByte == 0x7F {
+                        return false
+                    }
+                }
+                idx += 3
+            } else {
+                idx += 1
+            }
+        }
+        return true
+    }
+
+    private static func hasSafeDecodedPath(_ decodedPath: String, standardizedPath: String) -> Bool {
+        guard !decodedPath.isEmpty,
+              decodedPath.hasPrefix("/"),
+              !decodedPath.contains("\\"),
+              !containsASCIIControlCharacter(decodedPath),
+              !standardizedPath.contains("\\"),
+              !containsASCIIControlCharacter(standardizedPath)
+        else {
+            return false
+        }
+        let rawSegments = decodedPath.split(separator: "/")
+        guard !rawSegments.isEmpty,
+              !rawSegments.contains("."),
+              !rawSegments.contains("..")
+        else {
+            return false
+        }
+        let standardizedSegments = standardizedPath.split(separator: "/")
+        guard !standardizedSegments.isEmpty,
+              !standardizedSegments.contains("."),
+              !standardizedSegments.contains("..")
+        else {
+            return false
+        }
+        return true
+    }
+
+    private static func hasScopedPrefix(
+        _ prefix: String,
+        decodedPath: String,
+        standardizedPath: String
+    ) -> Bool {
+        let lowerPath = decodedPath.lowercased()
+        let lowerStandardized = standardizedPath.lowercased()
+        guard lowerPath.hasPrefix(prefix),
+              lowerStandardized.hasPrefix(prefix),
+              lowerPath.count > prefix.count,
+              lowerStandardized.count > prefix.count
+        else {
+            return false
+        }
+        let remainder = lowerPath.dropFirst(prefix.count)
+        return !remainder.split(separator: "/").isEmpty
+    }
+
+    private static func hexValue(_ ascii: UInt8) -> UInt8? {
+        switch ascii {
+        case 48...57: ascii - 48
+        case 97...102: ascii - 97 + 10
+        default: nil
+        }
     }
 }

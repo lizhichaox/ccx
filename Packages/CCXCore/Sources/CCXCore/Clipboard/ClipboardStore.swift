@@ -46,7 +46,6 @@ public final class ClipboardStore {
         didSet {
             guard retentionPolicy != oldValue else { return }
             userDefaults?.set(retentionPolicy.rawValue, forKey: Self.retentionDefaultsKey)
-            syncExpirationTimer()
             switch retentionPolicy {
             case .disabled:
                 clearHistory()
@@ -62,6 +61,7 @@ public final class ClipboardStore {
                     persistUnbackedHistoryEntriesToDisk()
                 }
             }
+            syncExpirationTimer()
         }
     }
     /// When enabled, copies written by CCX tag every written item with both
@@ -76,6 +76,9 @@ public final class ClipboardStore {
     public private(set) var history: [SnipHistoryEntry] = []
     /// Invoked on the main actor whenever `history` changes (snip recorded, cleared, or loaded from disk).
     public var onHistoryChanged: (() -> Void)?
+    /// Invoked on the main actor whenever `pruneExpiredHistoryIfNeeded` runs under `.clearAfter24Hours`
+    /// (including on the periodic 24-hour expiration timer) so callers can also prune aged temporary exports.
+    public var onExpiredEntriesPruned: (() -> Void)?
 
     /// Clock provider injectable in tests for deterministic 24-hour timer expiration verification.
     internal var nowProvider: @Sendable () -> Date = Date.init
@@ -198,7 +201,13 @@ public final class ClipboardStore {
 
     @discardableResult
     public func recordSnip(image: CGImage, scale: CGFloat, screenRect: CGRect) -> SnipHistoryEntry? {
-        recordSnipInternal(image: image, scale: scale, screenRect: screenRect, preEncodedPNG: nil)
+        recordSnipInternal(
+            image: image,
+            scale: scale,
+            screenRect: screenRect,
+            preEncodedPNG: nil,
+            notifyHistoryChanged: true
+        )
     }
 
     /// Records a snip in history and copies it to the pasteboard while encoding PNG only once
@@ -206,7 +215,13 @@ public final class ClipboardStore {
     @discardableResult
     public func recordAndCopyImage(_ image: CGImage, scale: CGFloat, screenRect: CGRect) -> SnipHistoryEntry? {
         let png = Self.encode(image, type: .png, scale: scale)
-        let entry = recordSnipInternal(image: image, scale: scale, screenRect: screenRect, preEncodedPNG: png)
+        let entry = recordSnipInternal(
+            image: image,
+            scale: scale,
+            screenRect: screenRect,
+            preEncodedPNG: png,
+            notifyHistoryChanged: false
+        )
         if let png {
             let fingerprint = entry?.fingerprint ?? ImageFingerprint(image: image)
             cachedBadge = nil
@@ -215,21 +230,43 @@ public final class ClipboardStore {
             }
             let changeCount = pasteboard.changeCount
             lastOwnedPasteboardChangeCount = changeCount
+            cachedBadge = (changeCount, .image)
             cachedCopiedImageIdentity = (
                 changeCount,
                 .image(fingerprint, historyEntryID: entry?.id)
             )
+            if entry != nil {
+                latestSnipPasteboardChangeCount = changeCount
+            }
         } else {
             copyImage(image, scale: scale, historyEntryID: entry?.id)
+            if entry != nil {
+                latestSnipPasteboardChangeCount = pasteboard.changeCount
+            }
+        }
+        if entry != nil {
+            onHistoryChanged?()
         }
         return entry
+    }
+
+    /// Returns `true` when `image`'s row stride is substantially wider than its own pixel width,
+    /// indicating an undetached `CGImage.cropping(to:)` sub-image retaining a much larger parent bitmap.
+    internal nonisolated static func isOversizedBackingImage(_ image: CGImage) -> Bool {
+        guard image.width > 0, image.height > 0 else { return false }
+        let bytesPerPixel = max(4, (image.bitsPerPixel + 7) / 8)
+        let (tightRowBytes, overflow) = image.width.multipliedReportingOverflow(by: bytesPerPixel)
+        guard !overflow else { return true }
+        let maxCompactRowBytes = max(tightRowBytes + 256, tightRowBytes * 2)
+        return image.bytesPerRow > maxCompactRowBytes
     }
 
     private func recordSnipInternal(
         image: CGImage,
         scale: CGFloat,
         screenRect: CGRect,
-        preEncodedPNG: Data?
+        preEncodedPNG: Data?,
+        notifyHistoryChanged: Bool
     ) -> SnipHistoryEntry? {
         guard maxHistoryCount > 0, retentionPolicy != .disabled else { return nil }
         latestSnipPasteboardChangeCount = pasteboard.changeCount
@@ -241,7 +278,12 @@ public final class ClipboardStore {
             screenRect: screenRect
         )
         let entry: SnipHistoryEntry
-        if let preEncodedPNG, let compactImage = Self.decode(preEncodedPNG)?.0 {
+        // Only perform a synchronous PNG decode round-trip when `image` is an undetached sub-image
+        // with an oversized backing stride so normal/detached snapshots avoid main-thread decode stalls.
+        if let preEncodedPNG,
+           Self.isOversizedBackingImage(image),
+           let compactImage = Self.decode(preEncodedPNG)?.0
+        {
             entry = SnipHistoryEntry(
                 id: baseEntry.id,
                 timestamp: baseEntry.timestamp,
@@ -260,6 +302,7 @@ public final class ClipboardStore {
 
         history.insert(entry, at: 0)
         trimHistoryToLimits()
+        syncExpirationTimer()
         if shouldPersistHistoryToDisk, let diskStore {
             let startGeneration = clearGeneration
             let onPersistedToDisk: @Sendable (UUID, URL) -> Void = { [weak self] entryID, pngURL in
@@ -274,7 +317,9 @@ public final class ClipboardStore {
                 onPersistedToDisk: onPersistedToDisk
             )
         }
-        onHistoryChanged?()
+        if notifyHistoryChanged {
+            onHistoryChanged?()
+        }
         return entry
     }
 
@@ -377,6 +422,7 @@ public final class ClipboardStore {
         clearGeneration &+= 1
         history.removeAll()
         latestSnipPasteboardChangeCount = nil
+        syncExpirationTimer()
         diskStore?.clearAll()
         onHistoryChanged?()
     }
@@ -387,12 +433,17 @@ public final class ClipboardStore {
         let cutoff = now.addingTimeInterval(-Self.retention24HoursInterval)
         let originalCount = history.count
         history.removeAll { $0.timestamp < cutoff }
-        guard history.count != originalCount else { return }
-        if history.isEmpty {
-            latestSnipPasteboardChangeCount = nil
+        if history.count != originalCount {
+            if history.isEmpty {
+                latestSnipPasteboardChangeCount = nil
+            }
+            syncExpirationTimer()
+            diskStore?.saveManifestOnly(currentManifest())
+            onHistoryChanged?()
+        } else if history.isEmpty {
+            syncExpirationTimer()
         }
-        diskStore?.saveManifestOnly(currentManifest())
-        onHistoryChanged?()
+        onExpiredEntriesPruned?()
     }
 
     /// Flushes or purges history on application termination according to `retentionPolicy`.
@@ -416,7 +467,7 @@ public final class ClipboardStore {
     }
 
     private func syncExpirationTimer() {
-        if retentionPolicy == .clearAfter24Hours {
+        if retentionPolicy == .clearAfter24Hours && !history.isEmpty {
             startExpirationTimerIfNeeded()
         } else {
             stopExpirationTimer()
@@ -520,6 +571,7 @@ public final class ClipboardStore {
         let beforeCount = history.count + appended.count
         history.append(contentsOf: appended)
         trimHistoryToLimits()
+        syncExpirationTimer()
         if history.count < beforeCount, retentionPolicy == .clearAfter24Hours {
             diskStore?.saveManifestOnly(currentManifest())
         }

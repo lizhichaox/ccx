@@ -355,20 +355,23 @@ final class SnipHistoryDiskStore: Sendable {
         }
     }
 
-    private static func removeAllChildren(in directoryURL: URL) {
+    internal static func removeAllChildren(in directoryURL: URL) {
+        guard PrivateFileSecurity.isOwnedRealDirectory(at: directoryURL) else { return }
         let fm = FileManager.default
         guard let contents = try? fm.contentsOfDirectory(at: directoryURL, includingPropertiesForKeys: nil) else {
             return
         }
+        let uid = Darwin.getuid()
         for fileURL in contents {
             if PrivateFileSecurity.removeOwnedEntryIfPresent(at: fileURL) {
                 continue
             }
             var st = stat()
-            guard Darwin.lstat(PrivateFileSecurity.normalizedPath(fileURL.path), &st) == 0 else { continue }
-            if (st.st_mode & S_IFMT) == S_IFDIR {
-                try? fm.removeItem(at: fileURL)
-            }
+            guard Darwin.lstat(PrivateFileSecurity.normalizedPath(fileURL.path), &st) == 0,
+                  st.st_uid == uid,
+                  (st.st_mode & S_IFMT) == S_IFDIR
+            else { continue }
+            try? fm.removeItem(at: fileURL)
         }
     }
 }

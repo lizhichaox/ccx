@@ -1666,19 +1666,33 @@ final class ClipboardStoreTests: XCTestCase {
             defaults.removePersistentDomain(forName: suiteName)
         }
 
-        // 1. Default interval (3600s) and tolerance (600s), plus invalid interval fallback.
+        // 1. Default interval (3600s) and tolerance (600s), paused while history is empty,
+        //    armed on record, and invalid interval fallback.
         let defaultStore = ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: defaults)
         XCTAssertEqual(defaultStore.expirationTimerInterval, 3_600)
         XCTAssertNil(defaultStore.expirationTimerForTesting)
         defaultStore.retentionPolicy = .clearAfter24Hours
+        XCTAssertNil(defaultStore.expirationTimerForTesting, "24h timer must stay paused while history is empty")
+
+        let sampleImg = makeTestImage(width: 8, height: 8) { _, _ in (100, 120, 140, 255) }
+        _ = defaultStore.recordSnip(image: sampleImg, scale: 1, screenRect: .zero)
         let defaultTimer = try XCTUnwrap(defaultStore.expirationTimerForTesting)
         XCTAssertTrue(defaultTimer.isValid)
         XCTAssertEqual(defaultTimer.timeInterval, 3_600)
         XCTAssertEqual(defaultTimer.tolerance, 600)
 
+        // Clearing history pauses the timer cleanly; recording a snip re-arms it.
+        defaultStore.clearHistory()
+        XCTAssertFalse(defaultTimer.isValid)
+        XCTAssertNil(defaultStore.expirationTimerForTesting)
+
+        _ = defaultStore.recordSnip(image: sampleImg, scale: 1, screenRect: .zero)
+        let rearmedTimer = try XCTUnwrap(defaultStore.expirationTimerForTesting)
+        XCTAssertTrue(rearmedTimer.isValid)
+
         // Switching away cancels the timer cleanly.
         defaultStore.retentionPolicy = .keep20
-        XCTAssertFalse(defaultTimer.isValid)
+        XCTAssertFalse(rearmedTimer.isValid)
         XCTAssertNil(defaultStore.expirationTimerForTesting)
 
         let invalidIntervalStore = ClipboardStore(
@@ -1687,7 +1701,8 @@ final class ClipboardStoreTests: XCTestCase {
         )
         XCTAssertEqual(invalidIntervalStore.expirationTimerInterval, ClipboardStore.defaultExpirationTimerInterval)
 
-        // 2. Launching with .clearAfter24Hours schedules timer immediately; deinit cancels it cleanly.
+        // 2. Launching with .clearAfter24Hours keeps timer paused while empty, arms when an entry
+        //    is recorded, and cancels cleanly in deinit.
         defaults.set(SnipHistoryRetention.clearAfter24Hours.rawValue, forKey: "CCXSnipHistoryRetention")
         var deinitTimer: Timer?
         do {
@@ -1696,13 +1711,16 @@ final class ClipboardStoreTests: XCTestCase {
                 userDefaults: defaults,
                 expirationTimerInterval: 3_600
             )
+            XCTAssertNil(scopedStore.expirationTimerForTesting)
+            _ = scopedStore.recordSnip(image: sampleImg, scale: 1, screenRect: .zero)
             deinitTimer = scopedStore.expirationTimerForTesting
             XCTAssertNotNil(deinitTimer)
             XCTAssertTrue(deinitTimer?.isValid == true)
         }
         XCTAssertFalse(deinitTimer?.isValid ?? true, "ClipboardStore deinit must invalidate the 24h expiration timer")
 
-        // 3. Deterministic periodic timer prunes expired entries automatically without manual trigger.
+        // 3. Deterministic periodic timer prunes expired entries automatically without manual trigger,
+        //    invokes onExpiredEntriesPruned, and pauses once history becomes empty.
         let baseDate = Date(timeIntervalSince1970: 1_800_000_000)
         let clockLock = OSAllocatedUnfairLock(initialState: baseDate)
 
@@ -1723,9 +1741,13 @@ final class ClipboardStoreTests: XCTestCase {
         let freshEntry = try XCTUnwrap(store.recordSnip(image: imgFresh, scale: 2, screenRect: .zero))
         store.flushPendingPersistence()
         XCTAssertEqual(store.history.map(\.id), [freshEntry.id, oldEntry.id])
+        let runningTimerBeforeEmpty = try XCTUnwrap(store.expirationTimerForTesting)
+        XCTAssertTrue(runningTimerBeforeEmpty.isValid)
 
         var changeCallbacks = 0
+        var prunedCallbacks = 0
         store.onHistoryChanged = { changeCallbacks += 1 }
+        store.onExpiredEntriesPruned = { prunedCallbacks += 1 }
 
         // Advance clock past 24h for oldEntry only; do NOT call pruneExpiredHistoryIfNeeded() manually.
         clockLock.withLock { $0 = baseDate.addingTimeInterval(ClipboardStore.retention24HoursInterval + 60) }
@@ -1734,17 +1756,23 @@ final class ClipboardStoreTests: XCTestCase {
 
         XCTAssertEqual(store.history.map(\.id), [freshEntry.id])
         XCTAssertGreaterThanOrEqual(changeCallbacks, 1)
+        XCTAssertGreaterThanOrEqual(prunedCallbacks, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(oldEntry.id.uuidString).png").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(freshEntry.id.uuidString).png").path))
 
-        // Advance clock past 24h for freshEntry too; periodic timer clears remaining history and disk cache.
+        // Advance clock past 24h for freshEntry too; periodic timer clears remaining history,
+        // disk cache, and automatically pauses itself once history becomes empty.
         clockLock.withLock { $0 = baseDate.addingTimeInterval(36 * 3_600 + 60) }
         try await waitUntil(timeoutSeconds: 2) { store.history.isEmpty }
         store.flushPendingPersistence()
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+        XCTAssertFalse(runningTimerBeforeEmpty.isValid)
+        XCTAssertNil(store.expirationTimerForTesting)
 
-        // Termination cancels timer cleanly.
+        // Recording a fresh snip re-arms the timer, and termination cancels it cleanly.
+        _ = store.recordSnip(image: imgFresh, scale: 2, screenRect: .zero)
         let activeTimer = try XCTUnwrap(store.expirationTimerForTesting)
+        XCTAssertTrue(activeTimer.isValid)
         store.handleApplicationWillTerminate()
         XCTAssertFalse(activeTimer.isValid)
         XCTAssertNil(store.expirationTimerForTesting)

@@ -4,9 +4,77 @@ import os
 // MARK: - Background Check, Download, Verification, and Silent Idle Install Pipeline
 
 extension AppUpdateManager {
+    /// Reads an optional pinned base64 Ed25519 manifest public key from `Info.plist`
+    /// (`CCXManifestSigningPublicKey`), returning `nil` when missing, blank, or a template placeholder.
+    public nonisolated static func loadPinnedManifestPublicKey(
+        from infoDictionary: [String: Any]? = Bundle.main.infoDictionary
+    ) -> String? {
+        guard let raw = infoDictionary?[manifestSigningPublicKeyInfoKey] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+        let upper = trimmed.uppercased()
+        if upper.contains("REPLACE_ME")
+            || upper.contains("PLACEHOLDER")
+            || upper.contains("TODO")
+            || upper.contains("CHANGEME")
+            || trimmed.hasPrefix("$(")
+            || (trimmed.hasPrefix("<") && trimmed.hasSuffix(">"))
+        {
+            return nil
+        }
+        return trimmed
+    }
+
+    internal func handleAutoInstallPolicyChanged() {
+        if !shouldAutoDownloadAndInstall {
+            cancelIdleInstallTask()
+            if let pending = pendingInstallOnTerminate, pending.initiatedSilently {
+                pendingInstallOnTerminate = nil
+                if case .installing(let release) = state, release.version == pending.release.version {
+                    if let prepared = preparedUpdate,
+                       prepared.release.version == release.version,
+                       FileManager.default.fileExists(atPath: prepared.verifiedAppURL.path)
+                    {
+                        state = .readyToInstall(release)
+                    } else {
+                        clearPreparedUpdate()
+                        state = .available(release)
+                    }
+                }
+            }
+            return
+        }
+        guard hasValidCurrentVersion else {
+            cancelIdleInstallTask()
+            return
+        }
+        switch state {
+        case .readyToInstall:
+            scheduleSilentInstallIfIdle()
+        case .available(let release):
+            if let prepared = preparedUpdate, prepared.release.version == release.version {
+                state = .readyToInstall(release)
+                scheduleSilentInstallIfIdle()
+            } else if case .canInstallInPlace(let targetAppURL) = installEligibilityProvider(currentBundleURL) {
+                startDownloadAndVerify(
+                    release: release,
+                    targetAppURL: targetAppURL,
+                    autoInstallImmediately: false,
+                    silentFailure: true
+                )
+            }
+        case .idle, .checking, .upToDate, .downloading, .verifying, .installing, .failed:
+            break
+        }
+    }
+
     internal func scheduleSilentInstallIfIdle() {
         guard hasValidCurrentVersion,
-              automaticallyChecksForUpdates,
+              shouldAutoDownloadAndInstall,
               case .readyToInstall(let release) = state,
               let prepared = preparedUpdate,
               prepared.release.version == release.version,
@@ -47,7 +115,7 @@ extension AppUpdateManager {
             guard !Task.isCancelled,
                   self.idleInstallTaskID == timerID,
                   self.activeTask == nil,
-                  self.automaticallyChecksForUpdates,
+                  self.shouldAutoDownloadAndInstall,
                   case .readyToInstall(let currentRelease) = self.state,
                   currentRelease.version == release.version,
                   let currentPrepared = self.preparedUpdate,
@@ -113,7 +181,7 @@ extension AppUpdateManager {
         guard !Task.isCancelled,
               idleInstallTaskID == timerID,
               activeTask == nil,
-              automaticallyChecksForUpdates,
+              shouldAutoDownloadAndInstall,
               case .readyToInstall(let currentRelease) = state,
               currentRelease.version == release.version,
               preparedUpdate?.release.version == release.version,
@@ -473,7 +541,7 @@ extension AppUpdateManager {
                         self.attemptedSilentInstallVersion = nil
                     }
 
-                    if self.automaticallyChecksForUpdates,
+                    if self.shouldAutoDownloadAndInstall,
                        case .canInstallInPlace(let targetAppURL) = self.installEligibilityProvider(self.currentBundleURL) {
                         await self.runDownloadAndVerify(
                             release: release,

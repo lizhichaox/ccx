@@ -175,7 +175,7 @@ public enum AppUpdateInstaller {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: rootURL,
-            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
+            includingPropertiesForKeys: nil,
             options: []
         ) else {
             return
@@ -191,8 +191,10 @@ public enum AppUpdateInstaller {
             if maxAge <= 0 {
                 shouldRemove = true
             } else {
-                let values = try? entry.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
-                let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                let ts = st.st_mtimespec.tv_sec > 0 ? st.st_mtimespec : st.st_birthtimespec
+                let timestamp: Date = ts.tv_sec > 0
+                    ? Date(timeIntervalSince1970: TimeInterval(ts.tv_sec) + TimeInterval(ts.tv_nsec) / 1_000_000_000)
+                    : .distantPast
                 shouldRemove = timestamp < cutoff
             }
 
@@ -261,8 +263,7 @@ public enum AppUpdateInstaller {
         }
 
         if exitSemaphore.wait(timeout: .now() + .seconds(60)) == .timedOut {
-            process.terminate()
-            _ = exitSemaphore.wait(timeout: .now() + .seconds(2))
+            terminateProcessWithKillFallback(process, exitSemaphore: exitSemaphore)
             throw AppUpdateError.extractionFailed
         }
 
@@ -275,6 +276,26 @@ public enum AppUpdateInstaller {
             throw AppUpdateError.extractionFailed
         }
         return extractedAppURL
+    }
+
+    /// Terminates a timed-out child process with `SIGTERM` and escalates to a bounded `SIGKILL`
+    /// fallback if the child ignores `SIGTERM`.
+    internal static func terminateProcessWithKillFallback(
+        _ process: Process,
+        exitSemaphore: DispatchSemaphore,
+        gracePeriod: DispatchTimeInterval = .seconds(2),
+        killWait: DispatchTimeInterval = .seconds(1)
+    ) {
+        let pid = process.processIdentifier
+        process.terminate()
+        if exitSemaphore.wait(timeout: .now() + gracePeriod) == .timedOut,
+           process.isRunning,
+           pid > 0,
+           process.processIdentifier == pid
+        {
+            _ = Darwin.kill(pid, SIGKILL)
+            _ = exitSemaphore.wait(timeout: .now() + killWait)
+        }
     }
 
     /// Stages the verified `.app` bundle next to `targetAppURL` (on the same volume) BEFORE quitting

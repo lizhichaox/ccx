@@ -169,19 +169,33 @@ public struct SnipHistoryEntry: Identifiable, Sendable {
     static func makeThumbnail(from image: CGImage, maxPixelDimension: CGFloat) -> CGImage {
         // For ultra-tall scrolling captures, crop the top portion so thumbnails show crisp header content.
         let sourceImage: CGImage
+        let wasCropped: Bool
         if CGFloat(image.height) > CGFloat(image.width) * 2.5, image.width > 0 {
             let cropHeight = min(image.height, image.width * 2)
-            sourceImage = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: cropHeight)) ?? image
+            if let cropped = image.cropping(to: CGRect(x: 0, y: 0, width: image.width, height: cropHeight)) {
+                sourceImage = cropped
+                wasCropped = true
+            } else {
+                sourceImage = image
+                wasCropped = false
+            }
         } else {
             sourceImage = image
+            wasCropped = false
         }
         let width = CGFloat(sourceImage.width)
         let height = CGFloat(sourceImage.height)
         let longest = max(width, height)
-        guard longest > maxPixelDimension, width > 0, height > 0 else {
+        guard width > 0, height > 0 else {
             return sourceImage
         }
-        let scale = maxPixelDimension / longest
+        // Always render cropped slices into a fresh CGContext even when the cropped slice already
+        // fits within maxPixelDimension (e.g. narrow-tall captures with width <= 80 and aspect > 2.5)
+        // so the thumbnail never retains the full tall source image's CGDataProvider.
+        guard wasCropped || longest > maxPixelDimension else {
+            return sourceImage
+        }
+        let scale = longest > maxPixelDimension ? (maxPixelDimension / longest) : 1
         let targetWidth = max(1, Int((width * scale).rounded()))
         let targetHeight = max(1, Int((height * scale).rounded()))
         guard let colorSpace = sRGBColorSpace,
@@ -232,6 +246,8 @@ public protocol ClipboardPasteboard: AnyObject {
     func writeFileURLs(_ urls: [URL], concealed: Bool)
     func hasImageData() -> Bool
     func hasAnyContent() -> Bool
+    func hasConcealedOrTransientContent() -> Bool
+    func peekTextBadge() -> ClipboardPinBadge
     func data(forType type: NSPasteboard.PasteboardType) -> Data?
     func string() -> String?
     func readImageFileURLs() -> [URL]
@@ -275,5 +291,19 @@ public extension ClipboardPasteboard {
         if hasImageData() || !readImageFileURLs().isEmpty { return true }
         if let text = string(), !text.allSatisfy(\.isWhitespace) { return true }
         return false
+    }
+
+    func hasConcealedOrTransientContent() -> Bool {
+        for marker in ClipboardStore.concealmentPasteboardTypes {
+            if data(forType: marker) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    func peekTextBadge() -> ClipboardPinBadge {
+        guard let string = string() else { return .empty }
+        return ClipboardStore.classifyTextBadge(from: string)
     }
 }

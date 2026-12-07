@@ -233,10 +233,14 @@ public struct ResourceUsageSnapshot: Equatable, Sendable {
 
 /// Lightweight, symlink-safe process memory and local cache size sampler.
 public enum AppResourceMonitor {
-    private struct DirectoryIdentity: Hashable {
+    private struct FileSystemIdentity: Hashable {
         let device: dev_t
         let inode: ino_t
     }
+
+    /// Hard upper bound on recursive traversal depth so malformed directory hierarchies never
+    /// exhaust process file descriptors (`RLIMIT_NOFILE`).
+    private static let maxAllowedTraversalDepth = 64
 
     private static let minPhysFootprintCount: mach_msg_type_number_t = {
         let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.phys_footprint) ?? MemoryLayout<task_vm_info_data_t>.stride
@@ -264,20 +268,49 @@ public enum AppResourceMonitor {
     /// Returns the total byte size of regular, user-owned files directly inside `directoryURL`
     /// without following symbolic links. Returns `0` when the directory does not exist or is invalid.
     public static func regularFilesByteSize(in directoryURL: URL) -> UInt64 {
-        var seenDirectories: Set<DirectoryIdentity> = []
-        return regularFilesByteSize(in: directoryURL, seenDirectories: &seenDirectories)
+        var seenDirectories: Set<FileSystemIdentity> = []
+        var seenHardLinkedFiles: Set<FileSystemIdentity> = []
+        return regularFilesByteSize(
+            in: directoryURL,
+            remainingDepth: 0,
+            uid: Darwin.getuid(),
+            seenDirectories: &seenDirectories,
+            seenHardLinkedFiles: &seenHardLinkedFiles
+        )
     }
 
     /// Sums `regularFilesByteSize(in:)` across multiple cache directories with overflow saturation
     /// and `(st_dev, st_ino)` deduplication so duplicate or aliased directories are never double-counted.
     public static func totalRegularFilesByteSize(in directories: [URL]) -> UInt64 {
-        var seenDirectories: Set<DirectoryIdentity> = []
+        totalRegularFilesByteSizeRecursive(in: directories, maxDepth: 0)
+    }
+
+    /// Recursively sums regular, user-owned file bytes across `directories` up to `maxDepth` nested
+    /// subdirectory levels using FD-anchored `open`/`openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+    /// + `fdopendir` + `fstatat(AT_SYMLINK_NOFOLLOW)` with `(st_dev, st_ino)` deduplication for
+    /// directories and hard-linked files so nested update bundles (`$TMPDIR/CCXUpdates/update-*/CCX.app`)
+    /// are accurately measured without following symlinks.
+    public static func totalRegularFilesByteSizeRecursive(
+        in directories: [URL],
+        maxDepth: Int = 8
+    ) -> UInt64 {
+        guard maxDepth >= 0, !directories.isEmpty else { return 0 }
+        let clampedDepth = min(maxDepth, maxAllowedTraversalDepth)
+        let uid = Darwin.getuid()
+        var seenDirectories: Set<FileSystemIdentity> = []
         seenDirectories.reserveCapacity(directories.count)
+        var seenHardLinkedFiles: Set<FileSystemIdentity> = []
+
         var total: UInt64 = 0
         for url in directories {
-            let (next, overflow) = total.addingReportingOverflow(
-                regularFilesByteSize(in: url, seenDirectories: &seenDirectories)
+            let dirBytes = regularFilesByteSize(
+                in: url,
+                remainingDepth: clampedDepth,
+                uid: uid,
+                seenDirectories: &seenDirectories,
+                seenHardLinkedFiles: &seenHardLinkedFiles
             )
+            let (next, overflow) = total.addingReportingOverflow(dirBytes)
             total = overflow ? UInt64.max : next
         }
         return total
@@ -285,7 +318,10 @@ public enum AppResourceMonitor {
 
     private static func regularFilesByteSize(
         in directoryURL: URL,
-        seenDirectories: inout Set<DirectoryIdentity>
+        remainingDepth: Int,
+        uid: uid_t,
+        seenDirectories: inout Set<FileSystemIdentity>,
+        seenHardLinkedFiles: inout Set<FileSystemIdentity>
     ) -> UInt64 {
         guard directoryURL.isFileURL else { return 0 }
         let dirPath = normalizedPath(directoryURL.path)
@@ -293,8 +329,24 @@ public enum AppResourceMonitor {
 
         let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else { return 0 }
+        return regularFilesByteSize(
+            consumingDirectoryFD: dirFD,
+            remainingDepth: remainingDepth,
+            uid: uid,
+            seenDirectories: &seenDirectories,
+            seenHardLinkedFiles: &seenHardLinkedFiles
+        )
+    }
 
-        let uid = Darwin.getuid()
+    /// Consumes ownership of `dirFD` (always closing it via `closedir` or `close`), counting
+    /// regular user-owned files and descending into user-owned subdirectories up to `remainingDepth`.
+    private static func regularFilesByteSize(
+        consumingDirectoryFD dirFD: Int32,
+        remainingDepth: Int,
+        uid: uid_t,
+        seenDirectories: inout Set<FileSystemIdentity>,
+        seenHardLinkedFiles: inout Set<FileSystemIdentity>
+    ) -> UInt64 {
         var dirStat = stat()
         guard Darwin.fstat(dirFD, &dirStat) == 0,
               (dirStat.st_mode & S_IFMT) == S_IFDIR,
@@ -304,7 +356,7 @@ public enum AppResourceMonitor {
             return 0
         }
 
-        let identity = DirectoryIdentity(device: dirStat.st_dev, inode: dirStat.st_ino)
+        let identity = FileSystemIdentity(device: dirStat.st_dev, inode: dirStat.st_ino)
         guard seenDirectories.insert(identity).inserted else {
             _ = Darwin.close(dirFD)
             return 0
@@ -319,7 +371,7 @@ public enum AppResourceMonitor {
         let streamFD = Darwin.dirfd(dirStream)
         var total: UInt64 = 0
         while let entryPtr = Darwin.readdir(dirStream) {
-            let entrySize: UInt64 = withUnsafePointer(to: &entryPtr.pointee.d_name) { nameTuplePtr in
+            let entryContribution: UInt64 = withUnsafePointer(to: &entryPtr.pointee.d_name) { nameTuplePtr in
                 let namePtr = UnsafeRawPointer(nameTuplePtr).assumingMemoryBound(to: CChar.self)
                 // Skip "." and ".." without allocating Swift strings.
                 if namePtr[0] == 46 && (namePtr[1] == 0 || (namePtr[1] == 46 && namePtr[2] == 0)) {
@@ -327,16 +379,36 @@ public enum AppResourceMonitor {
                 }
                 var st = stat()
                 guard Darwin.fstatat(streamFD, namePtr, &st, AT_SYMLINK_NOFOLLOW) == 0,
-                      (st.st_mode & S_IFMT) == S_IFREG,
-                      st.st_uid == uid,
-                      st.st_size > 0
+                      st.st_uid == uid
                 else {
                     return 0
                 }
-                return UInt64(st.st_size)
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFREG {
+                    guard st.st_size > 0 else { return 0 }
+                    if st.st_nlink > 1 {
+                        let fileID = FileSystemIdentity(device: st.st_dev, inode: st.st_ino)
+                        guard seenHardLinkedFiles.insert(fileID).inserted else {
+                            return 0
+                        }
+                    }
+                    return UInt64(st.st_size)
+                }
+                if fileType == S_IFDIR && remainingDepth > 0 {
+                    let childFD = Darwin.openat(streamFD, namePtr, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    guard childFD >= 0 else { return 0 }
+                    return regularFilesByteSize(
+                        consumingDirectoryFD: childFD,
+                        remainingDepth: remainingDepth - 1,
+                        uid: uid,
+                        seenDirectories: &seenDirectories,
+                        seenHardLinkedFiles: &seenHardLinkedFiles
+                    )
+                }
+                return 0
             }
-            if entrySize > 0 {
-                let (next, overflow) = total.addingReportingOverflow(entrySize)
+            if entryContribution > 0 {
+                let (next, overflow) = total.addingReportingOverflow(entryContribution)
                 total = overflow ? UInt64.max : next
             }
         }

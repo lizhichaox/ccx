@@ -87,6 +87,64 @@ final class ResourceUsageTests: XCTestCase {
         XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSize(in: [dir, dir, dirWithDotSegment, externalDir]), 52_000)
     }
 
+    func testTotalRegularFilesByteSizeRecursiveMeasuresNestedBundlesDeduplicatesAndIgnoresSymlinks() throws {
+        let updatesRoot = try makeTempDirectory()
+        let externalDir = try makeTempDirectory()
+
+        // Simulate $TMPDIR/CCXUpdates/update-1/extracted/CCX.app/Contents/...
+        let updateDir = updatesRoot.appendingPathComponent("update-1", isDirectory: true)
+        let macOSDir = updateDir.appendingPathComponent("extracted/CCX.app/Contents/MacOS", isDirectory: true)
+        let lprojDir = updateDir.appendingPathComponent("extracted/CCX.app/Contents/Resources/en.lproj", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: lprojDir, withIntermediateDirectories: true)
+
+        let topFile = updatesRoot.appendingPathComponent("top.bin")
+        let zipFile = updateDir.appendingPathComponent("archive.zip")
+        let binaryFile = macOSDir.appendingPathComponent("CCX")
+        let stringsFile = lprojDir.appendingPathComponent("Localizable.strings")
+        try Data(repeating: 0x01, count: 100).write(to: topFile)         // depth 0
+        try Data(repeating: 0x02, count: 400).write(to: zipFile)         // depth 1
+        try Data(repeating: 0x03, count: 5_000).write(to: binaryFile)    // depth 5
+        try Data(repeating: 0x04, count: 250).write(to: stringsFile)     // depth 6
+
+        // Hard-link to binaryFile inside the same tree must be deduplicated (counted once).
+        let hardLinkCopy = updateDir.appendingPathComponent("CCX-hardlink")
+        XCTAssertEqual(Darwin.link(binaryFile.path, hardLinkCopy.path), 0)
+
+        // Symlink file & symlink directory pointing to huge external files must be ignored completely.
+        let outsideHuge = externalDir.appendingPathComponent("huge.dat")
+        try Data(repeating: 0xEE, count: 90_000).write(to: outsideHuge)
+        try FileManager.default.createSymbolicLink(
+            at: updateDir.appendingPathComponent("linked-file.dat"),
+            withDestinationURL: outsideHuge
+        )
+        try FileManager.default.createSymbolicLink(
+            at: updateDir.appendingPathComponent("linked-dir"),
+            withDestinationURL: externalDir
+        )
+
+        // Default maxDepth (8) counts all nested regular files without double-counting hard links or following symlinks.
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot]), 5_750)
+
+        // Passing overlapping ancestor + descendant directories deduplicates via (st_dev, st_ino).
+        XCTAssertEqual(
+            AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot, updateDir, macOSDir, updatesRoot]),
+            5_750
+        )
+
+        // Depth bounds are enforced strictly.
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot], maxDepth: 0), 100)
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot], maxDepth: 1), 5_500) // top + zip + hardLinkCopy (depth 1!)
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot], maxDepth: 5), 5_500)
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot], maxDepth: 6), 5_750)
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [updatesRoot], maxDepth: -1), 0)
+
+        // Symlink root directory returns 0 safely.
+        let symlinkRoot = externalDir.appendingPathComponent("symlink-updates-root")
+        try FileManager.default.createSymbolicLink(at: symlinkRoot, withDestinationURL: updatesRoot)
+        XCTAssertEqual(AppResourceMonitor.totalRegularFilesByteSizeRecursive(in: [symlinkRoot]), 0)
+    }
+
     @MainActor
     func testResourceUsageCopyAndSymbolsFitSingleLineInSettingsInBothLanguages() {
         // Settings window is 368pt wide -> 336pt card -> 316pt inner width (10pt horizontal padding each side).

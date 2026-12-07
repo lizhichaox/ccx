@@ -63,6 +63,124 @@ extension ClipboardStore {
         return String(string[start..<trimmedEnd])
     }
 
+    /// Maximum UTF-8 byte prefix inspected during `peekPinBadge()` so giant multi-MB clipboard
+    /// text payloads are classified in bounded time and memory.
+    internal nonisolated static let maxPeekStringBytes = 64 * 1024
+
+    /// Classifies an already-materialized string into `.color`, `.text`, or `.empty` with
+    /// bounded prefix scanning so multi-MB whitespace blobs never stall the main actor.
+    internal nonisolated static func classifyTextBadge(
+        from string: String,
+        maxInspectUTF8Bytes: Int = maxPeekStringBytes
+    ) -> ClipboardPinBadge {
+        let totalUTF8 = string.utf8.count
+        guard totalUTF8 > 0 else { return .empty }
+        if totalUTF8 <= 4_096 {
+            if let color = CCXColorSample.parseHex(string) {
+                return .color(color)
+            }
+            return string.allSatisfy(\.isWhitespace) ? .empty : .text
+        }
+        let budget = max(4_096, maxInspectUTF8Bytes)
+        var scannedBytes = 0
+        for ch in string {
+            if !ch.isWhitespace && !ch.isNewline {
+                if totalUTF8 <= budget, let color = CCXColorSample.parseHex(string) {
+                    return .color(color)
+                }
+                return .text
+            }
+            scannedBytes += ch.utf8.count
+            if scannedBytes >= budget {
+                return .empty
+            }
+        }
+        return .empty
+    }
+
+    /// Classifies raw UTF-8 pasteboard bytes into `.color`, `.text`, or `.empty` without
+    /// allocating a full `String` for giant multi-MB clipboard payloads.
+    internal nonisolated static func classifyUTF8TextBadge(
+        from data: Data,
+        maxInspectBytes: Int = maxPeekStringBytes
+    ) -> ClipboardPinBadge {
+        guard !data.isEmpty else { return .empty }
+        if data.count <= 4_096 {
+            let decoded = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
+            return classifyTextBadge(from: decoded, maxInspectUTF8Bytes: maxInspectBytes)
+        }
+
+        let budget = max(4_096, maxInspectBytes)
+        let limit = min(data.count, budget)
+        return data.withUnsafeBytes { rawBuffer -> ClipboardPinBadge in
+            guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else { return .empty }
+            var idx = 0
+            while idx < limit {
+                let byte = base[idx]
+                if Self.isASCIIWhitespace(byte) {
+                    idx += 1
+                    continue
+                }
+                if byte < 0x80 {
+                    // Printable/control ASCII non-whitespace: check if the entire buffer could be a
+                    // padded HEX color (only plausible when total buffer fits within the inspect budget).
+                    if data.count <= budget {
+                        var tokenEnd = idx
+                        while tokenEnd < data.count && !Self.isASCIIWhitespace(base[tokenEnd]) && (tokenEnd - idx) <= 10 {
+                            tokenEnd += 1
+                        }
+                        let tokenLength = tokenEnd - idx
+                        if tokenLength > 0 && tokenLength <= 10 {
+                            var tailIdx = tokenEnd
+                            var tailAllWhitespace = true
+                            while tailIdx < data.count {
+                                if !Self.isASCIIWhitespace(base[tailIdx]) {
+                                    tailAllWhitespace = false
+                                    break
+                                }
+                                tailIdx += 1
+                            }
+                            if tailAllWhitespace {
+                                let tokenSlice = UnsafeBufferPointer(start: base.advanced(by: idx), count: tokenLength)
+                                let tokenString = String(decoding: tokenSlice, as: UTF8.self)
+                                if let color = CCXColorSample.parseHex(tokenString) {
+                                    return .color(color)
+                                }
+                            }
+                        }
+                    }
+                    return .text
+                }
+
+                // Multi-byte UTF-8 sequence (e.g. CJK text or Unicode whitespace such as U+3000):
+                // decode a bounded 256-byte chunk aligned on a UTF-8 lead-byte boundary.
+                var chunkEnd = min(limit, idx + 256)
+                if chunkEnd < data.count {
+                    // Trim any trailing incomplete UTF-8 multi-byte sequence (at most 3 bytes).
+                    var back = chunkEnd
+                    while back > idx && (base[back] & 0xC0) == 0x80 && (chunkEnd - back) < 4 {
+                        back -= 1
+                    }
+                    if back > idx {
+                        chunkEnd = back
+                    }
+                }
+                let chunkLen = max(1, chunkEnd - idx)
+                let slice = UnsafeBufferPointer(start: base.advanced(by: idx), count: chunkLen)
+                let decoded = String(decoding: slice, as: UTF8.self)
+                if decoded.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    return .text
+                }
+                idx += chunkLen
+            }
+            return .empty
+        }
+    }
+
+    private nonisolated static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
+    }
+
     /// Encodes `image` as PNG data off or on the main actor.
     public nonisolated static func encodePNG(_ image: CGImage, scale: CGFloat = 1) -> Data? {
         encode(image, type: .png, scale: scale)
@@ -110,7 +228,7 @@ extension ClipboardStore {
     /// files exceeding `maxDecodeFileBytes`) and decodes it with decompression-bomb guards.
     nonisolated static func decodeImageFile(at url: URL) -> (CGImage, CGFloat)? {
         guard url.isFileURL else { return nil }
-        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK)
+        let fd = Darwin.open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
 
