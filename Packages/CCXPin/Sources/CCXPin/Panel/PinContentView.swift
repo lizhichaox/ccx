@@ -19,16 +19,31 @@ final class PinContentView: NSView {
     var mouseLocationProvider: () -> CGPoint = { NSEvent.mouseLocation }
     var visibleScreensProvider: () -> [CGRect] = { NSScreen.screens.map(\.visibleFrame) }
     var contextMenuEnabledForTesting = true
-    var hoverToolbarButton: NSButton { hoverToolbarControl }
+    var hoverToolbarButton: NSButton { ensureHoverToolbarControl() }
     var textSelectionViewForTesting: NSTextView? { textSelectionTextView }
     var borderLayerForTesting: CALayer { borderLayer }
     var annotationOverlayViewForTesting: NSView { annotationOverlayView }
-    var clickThroughBadgeForTesting: NSView { clickThroughBadge }
-    var hudViewForTesting: NSView { hudView }
+    var clickThroughBadgeForTesting: NSView { ensureClickThroughBadge() }
+    var hudViewForTesting: NSView { ensureHUDView() }
     var hasTransparentCornersForTesting: Bool { cachedCornerAnalysis.hasTransparentCorners }
     var contentOpacity: CGFloat {
         guard let state = panel?.state else { return 1.0 }
         return state.isClickThrough ? state.opacity : 1.0
+    }
+
+    private struct AccessibilityStateKey: Equatable {
+        enum ContentKind: Equatable {
+            case image
+            case text
+            case color(CCXColorSample)
+        }
+
+        let contentKind: ContentKind
+        let isClickThrough: Bool
+        let isThumbnail: Bool
+        let isAnnotating: Bool
+        let isTextSelectionActive: Bool
+        let language: CCXLanguage
     }
 
     private let imageContainerLayer = CALayer()
@@ -37,14 +52,14 @@ final class PinContentView: NSView {
     let annotationOverlayView = PinAnnotationOverlayView(frame: .zero)
     var textSelectionScrollView: NSScrollView?
     var textSelectionTextView: PinSelectableTextView?
-    let hoverToolbarControl = PinHoverToolbarButton(frame: CGRect(
-        x: 0,
-        y: 0,
-        width: PinHoverToolbarButton.diameter,
-        height: PinHoverToolbarButton.diameter
-    ))
-    let clickThroughBadge = PinClickThroughBadgeView()
-    let hudView = PinHUDView()
+    var hoverToolbarControl: PinHoverToolbarButton?
+    var clickThroughBadge: PinClickThroughBadgeView?
+    var hudView: PinHUDView?
+
+    private var lastAccessibilityStateKey: AccessibilityStateKey?
+    private var didLayoutDuringProgrammaticFrame = false
+    internal private(set) var accessibilityUpdateCountForTesting = 0
+    internal private(set) var auxiliaryLayoutCountForTesting = 0
 
     var hudHideTask: Task<Void, Never>?
     var hudGeneration: UInt64 = 0
@@ -79,21 +94,6 @@ final class PinContentView: NSView {
         borderLayer.backgroundColor = NSColor.clear.cgColor
         borderLayer.zPosition = 30
         layer?.addSublayer(borderLayer)
-
-        hoverToolbarControl.isHidden = true
-        hoverToolbarControl.target = self
-        hoverToolbarControl.action = #selector(handleHoverToolbarButtonClick(_:))
-        addSubview(hoverToolbarControl)
-
-        clickThroughBadge.isHidden = true
-        clickThroughBadge.layer?.zPosition = 42
-        clickThroughBadge.setAccessibilityElement(false)
-        addSubview(clickThroughBadge)
-
-        hudView.isHidden = true
-        hudView.layer?.zPosition = 50
-        hudView.setAccessibilityElement(false)
-        addSubview(hudView)
 
         setAccessibilityElement(true)
         setAccessibilityHelp(
@@ -134,23 +134,38 @@ final class PinContentView: NSView {
         }
     }
 
+    func beginProgrammaticFrameUpdate() {
+        didLayoutDuringProgrammaticFrame = false
+    }
+
+    func consumeDidLayoutDuringProgrammaticFrame() -> Bool {
+        defer { didLayoutDuringProgrammaticFrame = false }
+        return didLayoutDuringProgrammaticFrame
+    }
+
     override func layout() {
         super.layout()
         if !annotationOverlayView.isHidden, annotationOverlayView.frame != bounds {
             annotationOverlayView.frame = bounds
         }
+        if panel?.isApplyingFrameProgrammatically == true {
+            didLayoutDuringProgrammaticFrame = true
+        } else {
+            syncVisualState(syncAuxiliaryLayout: false)
+        }
+        syncAuxiliaryControlsLayout()
+        if let hudView, !hudView.isHidden {
+            positionHUD()
+        }
+    }
+
+    func syncAuxiliaryControlsLayout() {
+        auxiliaryLayoutCountForTesting += 1
         if textSelectionScrollView != nil {
             layoutTextSelectionView()
         }
-        if panel?.isApplyingFrameProgrammatically != true {
-            syncVisualState()
-        }
-        positionHoverToolbarButton()
         updateHoverToolbarButtonVisibility()
         updateClickThroughBadge()
-        if !hudView.isHidden {
-            positionHUD()
-        }
     }
 
     override func updateTrackingAreas() {
@@ -267,7 +282,7 @@ final class PinContentView: NSView {
         return analyzed
     }
 
-    func syncVisualState() {
+    func syncVisualState(syncAuxiliaryLayout: Bool = true) {
         guard let panel else { return }
         let state = panel.state
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
@@ -281,8 +296,9 @@ final class PinContentView: NSView {
         imageContainerLayer.cornerCurve = .continuous
         imageContainerLayer.masksToBounds = true
 
-        let displayImage: CGImage? = if let controller = panel.activeAnnotationController {
-            controller.baseImage
+        let displayImage: CGImage? = if let controller = panel.activeAnnotationController,
+                                        let baseImage = controller.baseImage {
+            baseImage
         } else if case let .image(image, _) = panel.content {
             image
         } else {
@@ -411,12 +427,9 @@ final class PinContentView: NSView {
         }
 
         CATransaction.commit()
-        if textSelectionScrollView != nil {
-            layoutTextSelectionView()
+        if syncAuxiliaryLayout {
+            syncAuxiliaryControlsLayout()
         }
-        positionHoverToolbarButton()
-        updateHoverToolbarButtonVisibility()
-        updateClickThroughBadge()
         updateAccessibility(for: panel)
     }
 
@@ -448,6 +461,23 @@ final class PinContentView: NSView {
     }
 
     private func updateAccessibility(for panel: PinPanel) {
+        let contentKind: AccessibilityStateKey.ContentKind = switch panel.content {
+        case .image: .image
+        case .text: .text
+        case let .color(sample): .color(sample)
+        }
+        let key = AccessibilityStateKey(
+            contentKind: contentKind,
+            isClickThrough: panel.state.isClickThrough,
+            isThumbnail: panel.state.isThumbnail,
+            isAnnotating: panel.activeAnnotationController != nil,
+            isTextSelectionActive: panel.isTextSelectionActive,
+            language: CCXL10n.currentLanguage
+        )
+        guard key != lastAccessibilityStateKey else { return }
+        lastAccessibilityStateKey = key
+        accessibilityUpdateCountForTesting += 1
+
         let baseLabel: String
         switch panel.content {
         case .image:

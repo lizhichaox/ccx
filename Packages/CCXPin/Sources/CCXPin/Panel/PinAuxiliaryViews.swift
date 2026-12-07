@@ -262,6 +262,7 @@ final class PinClickThroughBadgeView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func configure(compact: Bool) {
+        let modeChanged = isCompact != compact
         isCompact = compact
         label.isHidden = compact
         if !compact {
@@ -269,7 +270,11 @@ final class PinClickThroughBadgeView: NSView {
             if label.stringValue != text {
                 label.stringValue = text
                 label.sizeToFit()
+                needsLayout = true
             }
+        }
+        if modeChanged {
+            needsLayout = true
         }
     }
 
@@ -361,8 +366,10 @@ final class PinHUDView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func setText(_ text: String) {
+        guard label.stringValue != text else { return }
         label.stringValue = text
         label.sizeToFit()
+        needsLayout = true
     }
 
     override var intrinsicContentSize: NSSize {

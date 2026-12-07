@@ -284,6 +284,42 @@ extension PinPanel {
         panel.close()
     }
 
+    internal func repositionCheatSheetIfVisible(visibleScreens: [CGRect]? = nil) {
+        guard let child = cheatSheetPanel else { return }
+        let origin = Self.cheatSheetOrigin(
+            forPanelFrame: frame,
+            cheatSheetSize: child.frame.size,
+            visibleScreens: visibleScreens
+        )
+        if child.frame.origin != origin {
+            child.setFrameOrigin(origin)
+        }
+    }
+
+    internal static func cheatSheetOrigin(
+        forPanelFrame panelFrame: CGRect,
+        cheatSheetSize size: CGSize,
+        visibleScreens: [CGRect]? = nil
+    ) -> CGPoint {
+        let screens = (visibleScreens ?? NSScreen.screens.map(\.visibleFrame))
+            .filter { PinLayout.isFiniteRect($0) && $0.width > 0 && $0.height > 0 }
+        let visibleBounds = PinLayout.bestScreenFrame(
+            for: panelFrame,
+            in: screens.map { (frame: $0, visibleFrame: $0) }
+        ) ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        var origin = CGPoint(
+            x: panelFrame.midX - size.width / 2,
+            y: panelFrame.midY - size.height / 2
+        )
+        let minX = visibleBounds.minX + 8
+        let maxX = max(minX, visibleBounds.maxX - size.width - 8)
+        let minY = visibleBounds.minY + 8
+        let maxY = max(minY, visibleBounds.maxY - size.height - 8)
+        origin.x = min(max(origin.x, minX), maxX)
+        origin.y = min(max(origin.y, minY), maxY)
+        return origin
+    }
+
     private func presentCheatSheet() {
         guard cheatSheetPanel == nil, !didClose else { return }
         let hudView = ShortcutCheatSheetView(entries: ShortcutCheatSheetView.pinWindowEntries)
@@ -300,21 +336,7 @@ extension PinPanel {
         ])
         wrapper.layoutSubtreeIfNeeded()
         let size = wrapper.fittingSize
-
-        let visibleBounds = NSScreen.screens
-            .first(where: { $0.visibleFrame.intersects(frame) })?.visibleFrame
-            ?? NSScreen.main?.visibleFrame
-            ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        var origin = CGPoint(
-            x: frame.midX - size.width / 2,
-            y: frame.midY - size.height / 2
-        )
-        let minX = visibleBounds.minX + 8
-        let maxX = max(minX, visibleBounds.maxX - size.width - 8)
-        let minY = visibleBounds.minY + 8
-        let maxY = max(minY, visibleBounds.maxY - size.height - 8)
-        origin.x = min(max(origin.x, minX), maxX)
-        origin.y = min(max(origin.y, minY), maxY)
+        let origin = Self.cheatSheetOrigin(forPanelFrame: frame, cheatSheetSize: size)
 
         let child = NSPanel(
             contentRect: CGRect(origin: origin, size: size),
@@ -329,6 +351,7 @@ extension PinPanel {
         child.isOpaque = false
         child.backgroundColor = .clear
         child.hasShadow = true
+        child.sharingType = .none
         child.ignoresMouseEvents = true
         child.isReleasedWhenClosed = false
         child.contentView = wrapper
@@ -570,4 +593,87 @@ extension PinPanel {
     @objc func unlockAllClickThroughPins(_ sender: Any?) { onUnlockAllClickThrough?() }
     @objc func hideAllPins(_ sender: Any?) { onHideAll?() }
     @objc func closeAllPins(_ sender: Any?) { onCloseAll?() }
+
+    // MARK: - Interactive Zoom / Opacity & Testing Hooks
+
+    func adjustInteractiveZoom(by factor: CGFloat, anchor: CGPoint) {
+        guard !state.isThumbnail, factor.isFinite, factor > 0 else { return }
+        let direct = pinView.usesDirectDrawing
+        let scale = effectiveBackingScaleFactor
+        let currentEffective = PinLayout.effectiveZoom(
+            for: baseSize,
+            state: state,
+            usesDirectDrawing: direct,
+            backingScaleFactor: scale
+        )
+        let maxState = PinState(
+            zoom: PinState.zoomRange.upperBound,
+            rotationDegrees: state.rotationDegrees
+        )
+        let maxEffective = PinLayout.effectiveZoom(
+            for: baseSize,
+            state: maxState,
+            usesDirectDrawing: direct,
+            backingScaleFactor: scale
+        )
+        var nextState = state
+        let desired = min(max(currentEffective * factor, PinState.zoomRange.lowerBound), maxEffective)
+        nextState.setZoom(desired)
+        if abs(nextState.zoom - state.zoom) > 0.0001 {
+            updateState(nextState, anchor: anchor)
+        } else {
+            let pct = Int((PinLayout.effectiveZoom(
+                for: baseSize,
+                state: state,
+                usesDirectDrawing: direct,
+                backingScaleFactor: scale
+            ) * 100).rounded())
+            pinView.showHUD("\(pct)%")
+        }
+    }
+
+    func adjustInteractiveOpacity(by step: CGFloat) {
+        guard step.isFinite else { return }
+        var nextState = state
+        nextState.adjustOpacity(by: step)
+        if abs(nextState.opacity - state.opacity) > 0.0001 {
+            updateState(nextState)
+        } else if !state.isThumbnail {
+            let pct = Int((state.opacity * 100).rounded())
+            pinView.showHUD(CCXL10n.text("Opacity \(pct)%", zh: "不透明度 \(pct)%"))
+        }
+    }
+
+    internal var toolbarPanelForTesting: NSPanel? { annotationController?.toolbarPanelForTesting }
+    internal var toolbarViewForTesting: AnnotationActionToolbar? { annotationController?.toolbarViewForTesting }
+    internal var annotationDocumentForTesting: AnnotationDocument? { annotationController?.document }
+    internal var inlineEditorForTesting: NSTextField? { annotationController?.inlineEditorForTesting }
+    internal var annotationBakeCountForTesting: Int { annotationController?.bakeCountForTesting ?? 0 }
+    internal var hasAnnotationControllerForTesting: Bool { annotationController != nil }
+    internal var activeAnnotationToolForTesting: AnnotationTool? { annotationController?.activeTool }
+    internal var currentAnnotationCursorForTesting: NSCursor? { annotationController?.lastCursorForTesting }
+    internal var mosaicCacheForTesting: MosaicImageCache? { annotationController?.mosaicCacheForTesting }
+    internal var hasUncompressedAnnotationBaseImageForTesting: Bool {
+        annotationController?.hasUncompressedBaseImageForTesting ?? false
+    }
+    internal var compressedAnnotationBaseImageBytesForTesting: Int {
+        annotationController?.compressedBaseImageBytesForTesting ?? 0
+    }
+    internal var isCheatSheetVisibleForTesting: Bool { cheatSheetPanel != nil }
+    internal var cheatSheetPanelForTesting: NSPanel? { cheatSheetPanel }
+    internal var textSelectionViewForTesting: NSTextView? { pinView.textSelectionViewForTesting }
+    internal var hoverToolbarButtonForTesting: NSButton? { pinView.hoverToolbarButton }
+    internal var imageLayerForTesting: CALayer { pinView.imageLayer }
+    internal var contentOpacityForTesting: CGFloat { pinView.contentOpacity }
+    internal var borderLayerForTesting: CALayer { pinView.borderLayerForTesting }
+    internal var annotationOverlayViewForTesting: NSView { pinView.annotationOverlayViewForTesting }
+    internal var clickThroughBadgeForTesting: NSView { pinView.clickThroughBadgeForTesting }
+    internal var hudViewForTesting: NSView { pinView.hudViewForTesting }
+    internal var hasHoverToolbarButtonForTesting: Bool { pinView.hoverToolbarControl != nil }
+    internal var hasClickThroughBadgeForTesting: Bool { pinView.clickThroughBadge != nil }
+    internal var hasHUDViewForTesting: Bool { pinView.hudView != nil }
+    internal var accessibilityUpdateCountForTesting: Int { pinView.accessibilityUpdateCountForTesting }
+    internal var auxiliaryLayoutCountForTesting: Int { pinView.auxiliaryLayoutCountForTesting }
+    internal var hasTransparentCornersForTesting: Bool { pinView.hasTransparentCornersForTesting }
+    internal var lastHUDTextForTesting: String? { pinView.lastHUDText }
 }

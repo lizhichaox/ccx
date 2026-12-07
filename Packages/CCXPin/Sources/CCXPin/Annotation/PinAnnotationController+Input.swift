@@ -11,6 +11,7 @@ extension PinAnnotationController {
         in contentView: NSView,
         panel: PinPanel
     ) -> MouseDownOutcome {
+        resumeCursorTrackingIfPaused(on: panel)
         // Clear any orphaned drag/draft left by a lost mouseUp.
         if case .none = activeDrag {} else {
             activeDrag = .none
@@ -217,14 +218,18 @@ extension PinAnnotationController {
     }
 
     func handleMouseMoved(at viewPoint: CGPoint, in contentView: NSView, baseSize: CGSize) {
+        guard !isCursorOverridePaused else { return }
         lastMouseCanvasPoint = toCanvas(viewPoint, in: contentView.bounds, baseSize: baseSize)
         updateCursor(at: viewPoint, in: contentView.bounds, baseSize: baseSize)
     }
 
     func handleMouseExited() {
         lastMouseCanvasPoint = nil
+        let hadOverride = lastCursor != nil
         lastCursor = nil
-        NSCursor.arrow.set()
+        if !isCursorOverridePaused, hadOverride {
+            NSCursor.arrow.set()
+        }
     }
 
     /// Returns `true` when right-click closed an editor or exited an active drawing tool;
@@ -502,13 +507,13 @@ extension PinAnnotationController {
     }
 
     func refreshCursorAtLastMousePoint(for panel: PinPanel) {
-        guard let hostContentView, let last = lastMouseCanvasPoint else { return }
+        guard isToolbarVisible, !isCursorOverridePaused, let hostContentView, let last = lastMouseCanvasPoint else { return }
         let viewPt = toView(last, in: hostContentView.bounds, baseSize: panel.baseSize)
         updateCursor(at: viewPt, in: hostContentView.bounds, baseSize: panel.baseSize)
     }
 
     func updateCursor(at viewPoint: CGPoint, in bounds: CGRect, baseSize: CGSize) {
-        guard isToolbarVisible else { return }
+        guard isToolbarVisible, !isCursorOverridePaused else { return }
         if isEditingText, let editor = inlineEditor, editor.frame.contains(viewPoint) {
             setCursor(.iBeam)
             return

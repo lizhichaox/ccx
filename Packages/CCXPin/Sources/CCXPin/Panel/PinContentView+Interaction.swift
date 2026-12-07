@@ -2,6 +2,47 @@ import AppKit
 import CCXCore
 
 extension PinContentView {
+    // MARK: - Lazy Auxiliary Views
+
+    func ensureHoverToolbarControl() -> PinHoverToolbarButton {
+        if let existing = hoverToolbarControl { return existing }
+        let control = PinHoverToolbarButton(frame: CGRect(
+            x: 0,
+            y: 0,
+            width: PinHoverToolbarButton.diameter,
+            height: PinHoverToolbarButton.diameter
+        ))
+        control.isHidden = true
+        control.target = self
+        control.action = #selector(handleHoverToolbarButtonClick(_:))
+        addSubview(control)
+        hoverToolbarControl = control
+        positionHoverToolbarButton()
+        return control
+    }
+
+    func ensureClickThroughBadge() -> PinClickThroughBadgeView {
+        if let existing = clickThroughBadge { return existing }
+        let badge = PinClickThroughBadgeView()
+        badge.isHidden = true
+        badge.layer?.zPosition = 42
+        badge.setAccessibilityElement(false)
+        addSubview(badge)
+        clickThroughBadge = badge
+        return badge
+    }
+
+    func ensureHUDView() -> PinHUDView {
+        if let existing = hudView { return existing }
+        let hud = PinHUDView()
+        hud.isHidden = true
+        hud.layer?.zPosition = 50
+        hud.setAccessibilityElement(false)
+        addSubview(hud)
+        hudView = hud
+        return hud
+    }
+
     // MARK: - HUD & Click-Through Badge
 
     func showHUD(_ text: String) {
@@ -9,33 +50,36 @@ extension PinContentView {
         let expectedGeneration = hudGeneration
         hudHideTask?.cancel()
         hudHideTask = nil
-        hudView.layer?.removeAllAnimations()
-        hudView.setText(text)
         guard bounds.width >= 56 && bounds.height >= 28 else {
-            hudView.isHidden = true
+            hudView?.layer?.removeAllAnimations()
+            hudView?.isHidden = true
             return
         }
+        let hud = ensureHUDView()
+        hud.layer?.removeAllAnimations()
+        hud.setText(text)
         lastHUDText = text
         positionHUD()
-        hudView.alphaValue = 1
-        hudView.isHidden = false
+        hud.alphaValue = 1
+        hud.isHidden = false
         hudHideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(750))
-            guard !Task.isCancelled, let self, self.hudGeneration == expectedGeneration else { return }
+            guard !Task.isCancelled, let self, self.hudGeneration == expectedGeneration, let hud = self.hudView else { return }
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                self.hudView.isHidden = true
+                hud.isHidden = true
                 return
             }
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.2
-                self.hudView.animator().alphaValue = 0
+                hud.animator().alphaValue = 0
             } completionHandler: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.hudGeneration == expectedGeneration,
-                          self.hudView.alphaValue <= 0.01
+                          let hud = self.hudView,
+                          hud.alphaValue <= 0.01
                     else { return }
-                    self.hudView.isHidden = true
+                    hud.isHidden = true
                 }
             }
         }
@@ -46,22 +90,29 @@ extension PinContentView {
         hudHideTask?.cancel()
         hudHideTask = nil
         lastHUDText = nil
-        hudView.layer?.removeAllAnimations()
-        hudView.isHidden = true
+        hudView?.layer?.removeAllAnimations()
+        hudView?.isHidden = true
     }
 
     func positionHUD() {
+        guard let hudView else { return }
         let intrinsic = hudView.intrinsicContentSize
         let maxWidth = max(36, bounds.width - 12)
         let width = min(intrinsic.width, maxWidth)
         let height = intrinsic.height
-        hudView.frame = CGRect(
+        let targetFrame = CGRect(
             x: (bounds.midX - width / 2).rounded(),
             y: (bounds.midY - height / 2).rounded(),
             width: width,
             height: height
         )
-        hudView.layoutSubtreeIfNeeded()
+        let frameChanged = hudView.frame != targetFrame
+        if frameChanged {
+            hudView.frame = targetFrame
+        }
+        if frameChanged || hudView.needsLayout {
+            hudView.layoutSubtreeIfNeeded()
+        }
     }
 
     func updateClickThroughBadge() {
@@ -71,24 +122,36 @@ extension PinContentView {
               bounds.width >= 64,
               bounds.height >= 36
         else {
-            clickThroughBadge.isHidden = true
+            if clickThroughBadge?.isHidden == false {
+                clickThroughBadge?.isHidden = true
+            }
             return
         }
+        let badge = ensureClickThroughBadge()
         let compact = bounds.width < 132 || bounds.height < 44
-        clickThroughBadge.configure(compact: compact)
-        let intrinsic = clickThroughBadge.intrinsicContentSize
+        badge.configure(compact: compact)
+        let intrinsic = badge.intrinsicContentSize
         let inset: CGFloat = 8
         let maxWidth = max(22, bounds.width - inset * 2)
         let width = min(intrinsic.width, maxWidth)
         let height = intrinsic.height
-        clickThroughBadge.frame = CGRect(
+        let targetFrame = CGRect(
             x: inset,
             y: max(inset, (bounds.maxY - inset - height).rounded()),
             width: width,
             height: height
         )
-        clickThroughBadge.isHidden = false
-        clickThroughBadge.layoutSubtreeIfNeeded()
+        let frameChanged = badge.frame != targetFrame
+        if frameChanged {
+            badge.frame = targetFrame
+        }
+        let wasHidden = badge.isHidden
+        if wasHidden {
+            badge.isHidden = false
+        }
+        if frameChanged || wasHidden || badge.needsLayout {
+            badge.layoutSubtreeIfNeeded()
+        }
     }
 
     // MARK: - Teardown & Interaction Reset
@@ -104,8 +167,8 @@ extension PinContentView {
         lastPrimaryClick = nil
         lastDoubleClickActionTimestamp = 0
         isPointerInside = false
-        hoverToolbarControl.isHidden = true
-        clickThroughBadge.isHidden = true
+        hoverToolbarControl?.isHidden = true
+        clickThroughBadge?.isHidden = true
         cachedCornerAnalysisImage = nil
         cachedCornerAnalysis = .square
         lastDirtyAnnotationCanvasRect = nil
@@ -153,7 +216,11 @@ extension PinContentView {
         textView.textColor = .textColor
 
         scrollView.documentView = textView
-        addSubview(scrollView, positioned: .below, relativeTo: clickThroughBadge)
+        if let relative = clickThroughBadge ?? hudView {
+            addSubview(scrollView, positioned: .below, relativeTo: relative)
+        } else {
+            addSubview(scrollView)
+        }
         self.textSelectionScrollView = scrollView
         self.textSelectionTextView = textView
         layoutTextSelectionView()
@@ -176,7 +243,12 @@ extension PinContentView {
         if scrollView.frame != bounds {
             scrollView.frame = bounds
         }
-        let zoom = PinLayout.effectiveZoom(for: panel.baseSize, state: panel.state)
+        let zoom = PinLayout.effectiveZoom(
+            for: panel.baseSize,
+            state: panel.state,
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: panel.effectiveBackingScaleFactor
+        )
         let inset = PinLayout.textPadding * zoom
         let fontSize = max(6, 14 * zoom)
         if let currentFont = textView.font, abs(currentFont.pointSize - fontSize) > 0.05 {
@@ -223,26 +295,35 @@ extension PinContentView {
     }
 
     func positionHoverToolbarButton() {
+        guard let hoverToolbarControl else { return }
         let size = PinHoverToolbarButton.diameter
         let inset = PinHoverToolbarButton.edgeInset
-        hoverToolbarControl.frame = CGRect(
+        let targetFrame = CGRect(
             x: (bounds.maxX - inset - size).rounded(),
             y: inset,
             width: size,
             height: size
         )
+        if hoverToolbarControl.frame != targetFrame {
+            hoverToolbarControl.frame = targetFrame
+        }
     }
 
     func updateHoverToolbarButtonVisibility() {
         let shouldShow = isPointerInside && canShowHoverToolbarButton
-        let wasHidden = hoverToolbarControl.isHidden
-        hoverToolbarControl.isHidden = !shouldShow
-        if shouldShow {
-            if wasHidden {
-                hoverToolbarControl.updateLocalization()
+        guard shouldShow else {
+            if hoverToolbarControl?.isHidden == false {
+                hoverToolbarControl?.isHidden = true
             }
-            positionHoverToolbarButton()
+            return
         }
+        let control = ensureHoverToolbarControl()
+        let wasHidden = control.isHidden
+        if wasHidden {
+            control.updateLocalization()
+            control.isHidden = false
+        }
+        positionHoverToolbarButton()
     }
 
     @objc func handleHoverToolbarButtonClick(_ sender: Any?) {
@@ -269,7 +350,7 @@ extension PinContentView {
             return
         }
         var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
-        if panel.activeAnnotationController != nil {
+        if let controller = panel.activeAnnotationController, !controller.isCursorOverridePaused {
             options.insert(.mouseMoved)
         }
         let area = NSTrackingArea(

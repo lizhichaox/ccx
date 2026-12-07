@@ -17,6 +17,10 @@ enum PinLayout {
     /// Caps window backing stores within Metal texture dimension (16384px at 2x) and RAM limits.
     static let maxWindowDimension: CGFloat = 8_192
     static let maxWindowArea: CGFloat = 16_777_216
+    /// Caps backing-store pixels (16M px = ~64 MB RGBA) for direct-drawn `.text`/`.color` pins
+    /// so zoomed cards on Retina displays cannot allocate unbounded multi-hundred-MB `CABackingStore`s.
+    static let maxDirectDrawnPixelArea: CGFloat = 16_777_216
+    static let maxDirectDrawnPixelDimension: CGFloat = 16_384
     /// Hard safety limits for incoming / transformed bitmaps to prevent OOM from malformed payloads.
     static let maxImagePixelDimension: Int = 32_768
     static let maxImagePixelCount: Int = 64_000_000
@@ -55,30 +59,59 @@ enum PinLayout {
         return text
     }
 
+    /// Resolves effective point-space window caps. Image pins render via zero-backing-store
+    /// `imageLayer.contents` and retain the full point-space zoom range; direct-drawn `.text`/`.color`
+    /// pins allocate a `CABackingStore` scaled by `backingScaleFactor`, so their area is pixel-bounded.
+    static func windowBackingCaps(
+        usesDirectDrawing: Bool,
+        backingScaleFactor: CGFloat
+    ) -> (maxDimension: CGFloat, maxArea: CGFloat) {
+        guard usesDirectDrawing else {
+            return (maxWindowDimension, maxWindowArea)
+        }
+        let scale = (backingScaleFactor.isFinite && backingScaleFactor > 0)
+            ? max(1, min(backingScaleFactor, maxImageScale))
+            : 2
+        let maxDim = min(maxWindowDimension, maxDirectDrawnPixelDimension / scale)
+        let maxArea = maxDirectDrawnPixelArea / (scale * scale)
+        return (maxDim, maxArea)
+    }
+
     /// Clamps an arbitrary requested window size to safe WindowServer / Metal backing-store limits
     /// while preserving aspect ratio if oversized.
-    static func clampedWindowSize(_ size: CGSize) -> CGSize {
+    static func clampedWindowSize(
+        _ size: CGSize,
+        usesDirectDrawing: Bool = false,
+        backingScaleFactor: CGFloat = 1
+    ) -> CGSize {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             return CGSize(width: 1, height: 1)
         }
+        let caps = windowBackingCaps(
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
+        )
         var width = max(1, size.width)
         var height = max(1, size.height)
         let maxSide = max(width, height)
         let area = width * height
         var scale: CGFloat = 1
-        if maxSide > maxWindowDimension {
-            scale = min(scale, maxWindowDimension / maxSide)
+        if maxSide > caps.maxDimension {
+            scale = min(scale, caps.maxDimension / maxSide)
         }
-        if area.isFinite && area > maxWindowArea {
-            scale = min(scale, sqrt(maxWindowArea / area))
+        if area.isFinite && area > caps.maxArea {
+            scale = min(scale, sqrt(caps.maxArea / area))
         } else if !area.isFinite {
-            scale = min(scale, maxWindowDimension / maxSide)
+            scale = min(scale, caps.maxDimension / maxSide)
         }
         if scale < 1 {
             width = max(1, (width * scale).rounded(.down))
             height = max(1, (height * scale).rounded(.down))
         }
-        return CGSize(width: min(width, maxWindowDimension), height: min(height, maxWindowDimension))
+        return CGSize(
+            width: min(width, caps.maxDimension.rounded(.down)),
+            height: min(height, caps.maxDimension.rounded(.down))
+        )
     }
 
     /// Rejects zero-dimension images and safely downsamples oversized images to fit within pixel budgets.
@@ -203,8 +236,13 @@ enum PinLayout {
         return CGSize(width: max(width, minTextCardSize.width), height: max(height, minTextCardSize.height))
     }
 
-    /// Effective zoom clamped to keep the backing window within `maxWindowDimension` and `maxWindowArea`.
-    static func effectiveZoom(for baseSize: CGSize, state: PinState) -> CGFloat {
+    /// Effective zoom clamped to keep the backing window within dimension and area caps.
+    static func effectiveZoom(
+        for baseSize: CGSize,
+        state: PinState,
+        usesDirectDrawing: Bool = false,
+        backingScaleFactor: CGFloat = 1
+    ) -> CGFloat {
         guard baseSize.width.isFinite, baseSize.height.isFinite, baseSize.width > 0, baseSize.height > 0 else {
             return 1
         }
@@ -213,8 +251,12 @@ enum PinLayout {
         let area = rotated.width * rotated.height
         guard maxSide.isFinite, maxSide > 0, area.isFinite, area > 0 else { return 1 }
 
-        let dimLimit = maxWindowDimension / maxSide
-        let areaLimit = sqrt(maxWindowArea / area)
+        let caps = windowBackingCaps(
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
+        )
+        let dimLimit = caps.maxDimension / maxSide
+        let areaLimit = sqrt(caps.maxArea / area)
         let maxAllowedZoom = min(PinState.zoomRange.upperBound, dimLimit, areaLimit)
         guard maxAllowedZoom.isFinite, maxAllowedZoom > 0 else { return PinState.zoomRange.lowerBound }
         return min(state.zoom, maxAllowedZoom)
@@ -222,18 +264,37 @@ enum PinLayout {
 
     /// Window size for a given state: rotated and zoomed base size (capped for WindowServer safety),
     /// or the fixed thumbnail.
-    static func frameSize(baseSize: CGSize, state: PinState) -> CGSize {
+    static func frameSize(
+        baseSize: CGSize,
+        state: PinState,
+        usesDirectDrawing: Bool = false,
+        backingScaleFactor: CGFloat = 1
+    ) -> CGSize {
         if state.isThumbnail { return thumbnailSize }
         let safeBase = CGSize(
             width: (baseSize.width.isFinite && baseSize.width > 0) ? baseSize.width : 1,
             height: (baseSize.height.isFinite && baseSize.height > 0) ? baseSize.height : 1
         )
         let rotated = state.isQuarterTurned ? CGSize(width: safeBase.height, height: safeBase.width) : safeBase
-        let zoom = effectiveZoom(for: safeBase, state: state)
-        return CGSize(
-            width: max(1, (rotated.width * zoom).rounded()),
-            height: max(1, (rotated.height * zoom).rounded())
+        let zoom = effectiveZoom(
+            for: safeBase,
+            state: state,
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
         )
+        var width = max(1, (rotated.width * zoom).rounded())
+        var height = max(1, (rotated.height * zoom).rounded())
+        if usesDirectDrawing {
+            let caps = windowBackingCaps(
+                usesDirectDrawing: true,
+                backingScaleFactor: backingScaleFactor
+            )
+            if width > caps.maxDimension || height > caps.maxDimension || (width * height) > caps.maxArea {
+                width = max(1, min(caps.maxDimension.rounded(.down), (rotated.width * zoom).rounded(.down)))
+                height = max(1, min(caps.maxDimension.rounded(.down), (rotated.height * zoom).rounded(.down)))
+            }
+        }
+        return CGSize(width: width, height: height)
     }
 
     /// Clamps `point` inside `rect`, falling back to `rect`'s center on non-finite input.
@@ -384,21 +445,27 @@ enum PinLayout {
     static func initialPlacement(
         baseSize: CGSize,
         screenRect: CGRect?,
-        visibleFrame: CGRect
+        visibleFrame: CGRect,
+        usesDirectDrawing: Bool = false,
+        backingScaleFactor: CGFloat = 1
     ) -> (frame: CGRect, zoom: CGFloat) {
         let safeBase = CGSize(
             width: (baseSize.width.isFinite && baseSize.width > 0) ? baseSize.width : 1,
             height: (baseSize.height.isFinite && baseSize.height > 0) ? baseSize.height : 1
         )
         let safeVisible = isFiniteRect(visibleFrame) ? visibleFrame.standardized : .zero
+        let caps = windowBackingCaps(
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
+        )
 
         if let screenRect, isFiniteRect(screenRect) {
             let rect = screenRect.standardized
             let fitsScreen = safeVisible.width <= 0 || safeVisible.height <= 0 ||
                 (safeBase.width <= safeVisible.width * 1.05 && safeBase.height <= safeVisible.height * 1.05)
-            let withinBackingCap = safeBase.width <= maxWindowDimension
-                && safeBase.height <= maxWindowDimension
-                && (safeBase.width * safeBase.height) <= maxWindowArea
+            let withinBackingCap = safeBase.width <= caps.maxDimension
+                && safeBase.height <= caps.maxDimension
+                && (safeBase.width * safeBase.height) <= caps.maxArea
             if fitsScreen && withinBackingCap {
                 let frame = CGRect(
                     x: rect.minX,
@@ -416,10 +483,17 @@ enum PinLayout {
                 zoom = min(1, max(fit, PinState.zoomRange.lowerBound))
             }
         }
-        zoom = effectiveZoom(for: safeBase, state: PinState(zoom: zoom))
-        let size = CGSize(
-            width: max(1, (safeBase.width * zoom).rounded()),
-            height: max(1, (safeBase.height * zoom).rounded())
+        zoom = effectiveZoom(
+            for: safeBase,
+            state: PinState(zoom: zoom),
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
+        )
+        let size = frameSize(
+            baseSize: safeBase,
+            state: PinState(zoom: zoom),
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: backingScaleFactor
         )
         let frame = CGRect(
             x: (safeVisible.midX - size.width / 2).rounded(),

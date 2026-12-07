@@ -1,6 +1,7 @@
 import AppKit
 import CCXAnnotate
 import CCXCore
+import ImageIO
 
 /// Hosts `AnnotationActionToolbar` as a non-activating floating child panel attached to a `PinPanel`.
 @MainActor
@@ -53,9 +54,13 @@ final class PinAnnotationController: NSObject {
     }
 
     let document = AnnotationDocument()
-    private(set) var baseImage: CGImage
+    private var liveBaseImage: CGImage?
+    private var compressedBaseImagePNG: Data?
+    private var baseImageScale: CGFloat
+    var baseImage: CGImage? { liveBaseImage }
     private(set) var isToolbarVisible = false
     private(set) var activeTool: AnnotationTool = .select
+    private(set) var isCursorOverridePaused = false
     var currentStyle: AnnotationStyle
 
     var onStyleUpdated: ((AnnotationStyle) -> Void)?
@@ -87,6 +92,7 @@ final class PinAnnotationController: NSObject {
     var undoCoalescer = AnnotationUndoCoalescer()
 
     internal var confirmDiscardAnnotationsHandler: (() -> Bool)?
+    internal var encodeBaseImagePNGForTesting: ((CGImage, CGFloat) -> Data?)?
     private var isDiscardConfirmationInFlight = false
     internal private(set) var bakeCountForTesting = 0
 
@@ -103,17 +109,24 @@ final class PinAnnotationController: NSObject {
     var inlineEditorForTesting: NSTextField? { inlineEditor }
     var mosaicCacheForTesting: MosaicImageCache? { mosaicCache }
     internal var lastCursorForTesting: NSCursor? { lastCursor }
+    internal var hasUncompressedBaseImageForTesting: Bool { liveBaseImage != nil }
+    internal var compressedBaseImageBytesForTesting: Int { compressedBaseImagePNG?.count ?? 0 }
 
-    init(baseImage: CGImage, initialStyle: AnnotationStyle) {
-        self.baseImage = baseImage
+    init(baseImage: CGImage, scale: CGFloat = 1, initialStyle: AnnotationStyle) {
+        self.liveBaseImage = baseImage
+        self.baseImageScale = PinLayout.sanitizedScale(scale)
         self.currentStyle = initialStyle
         super.init()
     }
 
     // MARK: - Session Lifecycle
 
-    func replaceBaseImage(_ newBaseImage: CGImage) {
-        baseImage = newBaseImage
+    func replaceBaseImage(_ newBaseImage: CGImage, scale: CGFloat? = nil) {
+        liveBaseImage = newBaseImage
+        compressedBaseImagePNG = nil
+        if let scale {
+            baseImageScale = PinLayout.sanitizedScale(scale)
+        }
         mosaicCache?.clear()
         mosaicCache = nil
         document.clear()
@@ -124,13 +137,16 @@ final class PinAnnotationController: NSObject {
         on panel: PinPanel,
         in contentView: NSView,
         initialStyle: AnnotationStyle,
-        initialTool: AnnotationTool = .select
+        initialTool: AnnotationTool = .select,
+        fallbackBaseImage: CGImage? = nil
     ) {
+        _ = ensureLiveBaseImage(fallback: fallbackBaseImage)
         hostPanel = panel
         hostContentView = contentView
         currentStyle = initialStyle
         activeTool = initialTool
         activeDrag = .none
+        isCursorOverridePaused = false
         isDiscardConfirmationInFlight = false
         customToolbarOffsetFromTopLeft = nil
         undoCoalescer.resetAll()
@@ -208,8 +224,10 @@ final class PinAnnotationController: NSObject {
         if !commit, let snapshot = sessionEntrySnapshot {
             document.replaceAll(items: snapshot.items, selectedID: snapshot.selectedID)
         }
+        let shouldResetCursor = !isCursorOverridePaused && lastCursor != nil
         sessionEntrySnapshot = nil
         isToolbarVisible = false
+        isCursorOverridePaused = false
         isDiscardConfirmationInFlight = false
         activeTool = .select
         activeDrag = .none
@@ -220,44 +238,59 @@ final class PinAnnotationController: NSObject {
         document.selectedID = nil
 
         detachAndCloseToolbarPanel(from: panel)
-        NSCursor.arrow.set()
+        if shouldResetCursor {
+            NSCursor.arrow.set()
+        }
 
         let result: CGImage? = (commit && didMutate) ? bakedImage(baseSize: panel.baseSize) : nil
-        if document.items.isEmpty && !document.canRedo {
-            document.clear()
-        }
         mosaicCache?.clear()
         mosaicCache = nil
+        if document.items.isEmpty {
+            document.clear()
+            liveBaseImage = nil
+            compressedBaseImagePNG = nil
+        } else {
+            // Trim intermediate undo/redo snapshots while preserving committed items for re-editing,
+            // and compact the uncompressed base bitmap to PNG data while idle.
+            document.replaceAll(items: document.items, selectedID: nil)
+            compactBaseImage()
+        }
         onNeedRedraw?(nil)
         return result
     }
 
     /// Lightweight teardown when the owning `PinPanel` is closing (no wasted full-res bake).
     func teardownForClose(on panel: PinPanel) {
+        let shouldResetCursor = !isCursorOverridePaused && lastCursor != nil
         if isEditingText {
             cancelInlineTextEditor(in: hostContentView)
         }
         sessionEntrySnapshot = nil
         isToolbarVisible = false
+        isCursorOverridePaused = false
         isDiscardConfirmationInFlight = false
         confirmDiscardAnnotationsHandler = nil
+        encodeBaseImagePNGForTesting = nil
         activeTool = .select
         activeDrag = .none
-        document.draft = nil
-        document.selectedID = nil
+        document.clear()
         lastMouseCanvasPoint = nil
         lastCursor = nil
         undoCoalescer.resetAll()
         detachAndCloseToolbarPanel(from: panel)
         mosaicCache?.clear()
         mosaicCache = nil
+        liveBaseImage = nil
+        compressedBaseImagePNG = nil
         hostPanel = nil
         hostContentView = nil
         onStyleUpdated = nil
         onNeedRedraw = nil
         onShowHUD = nil
         onToolbarAction = nil
-        NSCursor.arrow.set()
+        if shouldResetCursor {
+            NSCursor.arrow.set()
+        }
     }
 
     private func detachAndCloseToolbarPanel(from panel: PinPanel) {
@@ -299,7 +332,14 @@ final class PinAnnotationController: NSObject {
     }
 
     func handleParentWindowDidResignKey(for panel: PinPanel) {
+        mosaicCache?.clear()
+        mosaicCache = nil
         guard isToolbarVisible else { return }
+        isCursorOverridePaused = true
+        lastMouseCanvasPoint = nil
+        lastCursor = nil
+        panel.acceptsMouseMovedEvents = false
+        panel.pinView.updateTrackingAreas()
         if case .none = activeDrag {
             return
         }
@@ -308,6 +348,20 @@ final class PinAnnotationController: NSObject {
             document.draft = nil
             onNeedRedraw?(nil)
         }
+    }
+
+    func handleParentWindowDidBecomeKey(for panel: PinPanel) {
+        guard isToolbarVisible else { return }
+        isCursorOverridePaused = false
+        panel.acceptsMouseMovedEvents = true
+        panel.pinView.updateTrackingAreas()
+    }
+
+    func resumeCursorTrackingIfPaused(on panel: PinPanel) {
+        guard isToolbarVisible, isCursorOverridePaused else { return }
+        isCursorOverridePaused = false
+        panel.acceptsMouseMovedEvents = true
+        panel.pinView.updateTrackingAreas()
     }
 
     func repositionToolbar(for panel: PinPanel) {
@@ -381,8 +435,8 @@ final class PinAnnotationController: NSObject {
 
         let scale = backingScale(for: baseSize)
         let mosaicProvider: ((MosaicMode, StrokeSize) -> MosaicFilteredSurface?)? =
-            activeMosaicRegion(within: canvasBounds).map { region in
-                let cache = ensureMosaicCache()
+            activeMosaicRegion(within: canvasBounds).flatMap { region in
+                guard let cache = ensureMosaicCache() else { return nil }
                 cache.setActiveRegion(localRect: region, screenSize: baseSize)
                 return { mode, size in
                     cache.filteredSurface(mode: mode, size: size, backingScale: scale)
@@ -421,22 +475,23 @@ final class PinAnnotationController: NSObject {
         }
     }
 
-    func bakedImage(baseSize: CGSize) -> CGImage {
+    func bakedImage(baseSize: CGSize) -> CGImage? {
         if isEditingText, let hostContentView {
             commitInlineTextEditor(in: hostContentView, baseSize: baseSize, on: hostPanel)
         }
-        guard !document.items.isEmpty else { return baseImage }
+        guard let image = ensureLiveBaseImage() else { return nil }
+        guard !document.items.isEmpty else { return image }
         bakeCountForTesting += 1
         let canvasBounds = CGRect(origin: .zero, size: baseSize)
         let mosaicRegion = activeMosaicRegion(within: canvasBounds)
         return AnnotationRenderer.bake(
-            baseImage: baseImage,
+            baseImage: image,
             localSelectionRect: mosaicRegion ?? canvasBounds,
-            pixelCropRect: CGRect(x: 0, y: 0, width: baseImage.width, height: baseImage.height),
+            pixelCropRect: CGRect(x: 0, y: 0, width: image.width, height: image.height),
             screenSize: baseSize,
             document: document,
             mosaicCache: mosaicRegion != nil ? ensureMosaicCache() : nil
-        ) ?? baseImage
+        ) ?? image
     }
 
     private func activeMosaicRegion(within canvasBounds: CGRect) -> CGRect? {
@@ -459,23 +514,72 @@ final class PinAnnotationController: NSObject {
         return union.isNull || union.isEmpty ? nil : union
     }
 
-    private func ensureMosaicCache() -> MosaicImageCache {
+    private func ensureMosaicCache() -> MosaicImageCache? {
         if let mosaicCache { return mosaicCache }
+        guard let image = ensureLiveBaseImage() else { return nil }
         let knownOpaque: Bool
-        switch baseImage.alphaInfo {
+        switch image.alphaInfo {
         case .none, .noneSkipFirst, .noneSkipLast:
             knownOpaque = true
         default:
             knownOpaque = false
         }
-        let created = MosaicImageCache(baseImage: baseImage, knownOpaque: knownOpaque)
+        let created = MosaicImageCache(baseImage: image, knownOpaque: knownOpaque)
         mosaicCache = created
         return created
     }
 
     private func backingScale(for baseSize: CGSize) -> CGFloat {
-        guard baseSize.width.isFinite, baseSize.width > 0 else { return 1 }
-        return max(1, CGFloat(baseImage.width) / baseSize.width)
+        guard baseSize.width.isFinite, baseSize.width > 0, let image = liveBaseImage else { return 1 }
+        return max(1, CGFloat(image.width) / baseSize.width)
+    }
+
+    private func compactBaseImage() {
+        guard let image = liveBaseImage else { return }
+        let encoder = encodeBaseImagePNGForTesting ?? ClipboardStore.encodePNG
+        if let pngData = encoder(image, baseImageScale), !pngData.isEmpty {
+            compressedBaseImagePNG = pngData
+            liveBaseImage = nil
+        }
+    }
+
+    @discardableResult
+    private func ensureLiveBaseImage(fallback: CGImage? = nil) -> CGImage? {
+        if let liveBaseImage { return liveBaseImage }
+        if let pngData = compressedBaseImagePNG, let decoded = Self.decodeBaseImagePNG(pngData) {
+            liveBaseImage = decoded
+            compressedBaseImagePNG = nil
+            return decoded
+        }
+        if let fallback {
+            liveBaseImage = fallback
+            compressedBaseImagePNG = nil
+            return fallback
+        }
+        return nil
+    }
+
+    private static func decodeBaseImagePNG(_ data: Data) -> CGImage? {
+        guard !data.isEmpty else { return nil }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              isSafeBaseImageSize(width: width, height: height),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, options),
+              isSafeBaseImageSize(width: image.width, height: image.height)
+        else { return nil }
+        return image
+    }
+
+    private static func isSafeBaseImageSize(width: Int, height: Int) -> Bool {
+        guard width > 0, height > 0,
+              width <= PinLayout.maxImagePixelDimension,
+              height <= PinLayout.maxImagePixelDimension
+        else { return false }
+        let (pixels, overflow) = width.multipliedReportingOverflow(by: height)
+        return !overflow && pixels <= PinLayout.maxImagePixelCount
     }
 
     // MARK: - Tool, Style & Discard Coordination
@@ -489,14 +593,16 @@ final class PinAnnotationController: NSObject {
             guard isToolbarVisible else { return }
             guard confirmed else {
                 panel?.makeKey()
+                if let panel {
+                    resumeCursorTrackingIfPaused(on: panel)
+                }
                 return
             }
         }
         onToolbarAction?(.cancel)
     }
 
-    private static func presentDiscardConfirmationAlert() -> Bool {
-        NSApp.activate()
+    internal static func makeDiscardConfirmationAlert() -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = CCXL10n.text("Discard Annotations?", zh: "丢弃标注？")
@@ -508,7 +614,35 @@ final class PinAnnotationController: NSObject {
         let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard", zh: "丢弃"))
         discardButton.hasDestructiveAction = true
         alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 2)
-        return alert.runModal() == .alertSecondButtonReturn
+        // `.canJoinAllSpaces` and `.moveToActiveSpace` are mutually exclusive in AppKit;
+        // `.canJoinAllSpaces` + `.fullScreenAuxiliary` keeps the alert on full-screen Spaces.
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        return alert
+    }
+
+    internal static func externalFrontmostApplication(
+        from frontmost: NSRunningApplication? = NSWorkspace.shared.frontmostApplication,
+        selfPID: pid_t = ProcessInfo.processInfo.processIdentifier
+    ) -> NSRunningApplication? {
+        guard let frontmost, frontmost.processIdentifier != selfPID else { return nil }
+        return frontmost
+    }
+
+    internal static func presentDiscardConfirmationAlert(
+        frontmostAppProvider: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
+        selfPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        activateSelf: () -> Void = { NSApp.activate() },
+        runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        reactivateApp: (NSRunningApplication) -> Void = { _ = $0.activate() }
+    ) -> Bool {
+        let previousApp = externalFrontmostApplication(from: frontmostAppProvider(), selfPID: selfPID)
+        let alert = makeDiscardConfirmationAlert()
+        activateSelf()
+        let confirmed = runModal(alert) == .alertSecondButtonReturn
+        if let previousApp {
+            reactivateApp(previousApp)
+        }
+        return confirmed
     }
 
     private func handleToolbar(_ action: AnnotationToolbarAction, on panel: PinPanel?) {

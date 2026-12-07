@@ -977,7 +977,8 @@ final class PinPanelAndManagerTests: XCTestCase {
         panel.contentView?.keyDown(with: esc)
         XCTAssertEqual(confirmCalls, 1)
         XCTAssertFalse(panel.isToolbarVisible)
-        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 0)
+        XCTAssertFalse(panel.hasAnnotationControllerForTesting)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count ?? 0, 0)
         XCTAssertEqual(manager.pinCount, 1)
 
         // Esc when toolbar is closed closes the pin.
@@ -3175,7 +3176,7 @@ final class PinPanelAndManagerTests: XCTestCase {
         XCTAssertGreaterThan(Int(centerPixel.red) + Int(centerPixel.blue), 180)
 
         // Baking also preserves the ROI surface and renders cleanly.
-        let baked = controller.bakedImage(baseSize: CGSize(width: width, height: height))
+        let baked = try XCTUnwrap(controller.bakedImage(baseSize: CGSize(width: width, height: height)))
         let bakedCenter = try XCTUnwrap(CCXColorSample.samplePixel(from: baked, pixelX: 300, pixelY: 200))
         XCTAssertEqual(bakedCenter.alpha, 255)
         XCTAssertGreaterThan(Int(bakedCenter.red) + Int(bakedCenter.blue), 180)
@@ -3307,7 +3308,8 @@ final class PinPanelAndManagerTests: XCTestCase {
         panel.keyDown(with: esc)
         XCTAssertEqual(confirmCalls, 3)
         XCTAssertFalse(panel.isToolbarVisible)
-        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 0)
+        XCTAssertFalse(panel.hasAnnotationControllerForTesting)
+        XCTAssertEqual(panel.annotationDocumentForTesting?.items.count ?? 0, 0)
         XCTAssertEqual(manager.pinCount, 1)
     }
 

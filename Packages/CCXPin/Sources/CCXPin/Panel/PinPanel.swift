@@ -51,31 +51,17 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         }
     }
 
-    internal var toolbarPanelForTesting: NSPanel? { annotationController?.toolbarPanelForTesting }
-    internal var toolbarViewForTesting: AnnotationActionToolbar? { annotationController?.toolbarViewForTesting }
-    internal var annotationDocumentForTesting: AnnotationDocument? { annotationController?.document }
-    internal var inlineEditorForTesting: NSTextField? { annotationController?.inlineEditorForTesting }
-    internal var annotationBakeCountForTesting: Int { annotationController?.bakeCountForTesting ?? 0 }
-    internal var hasAnnotationControllerForTesting: Bool { annotationController != nil }
-    internal var activeAnnotationToolForTesting: AnnotationTool? { annotationController?.activeTool }
-    internal var currentAnnotationCursorForTesting: NSCursor? { annotationController?.lastCursorForTesting }
-    internal var mosaicCacheForTesting: MosaicImageCache? { annotationController?.mosaicCacheForTesting }
+    internal var encodeAnnotationBaseImagePNGForTesting: ((CGImage, CGFloat) -> Data?)? {
+        didSet {
+            annotationController?.encodeBaseImagePNGForTesting = encodeAnnotationBaseImagePNGForTesting
+        }
+    }
     internal var confirmDiscardAnnotationsHandler: (() -> Bool)? {
         didSet {
             annotationController?.confirmDiscardAnnotationsHandler = confirmDiscardAnnotationsHandler
         }
     }
-    internal var isCheatSheetVisibleForTesting: Bool { cheatSheetPanel != nil }
-    internal var textSelectionViewForTesting: NSTextView? { pinView.textSelectionViewForTesting }
-    internal var hoverToolbarButtonForTesting: NSButton? { pinView.hoverToolbarButton }
-    internal var imageLayerForTesting: CALayer { pinView.imageLayer }
-    internal var contentOpacityForTesting: CGFloat { pinView.contentOpacity }
-    internal var borderLayerForTesting: CALayer { pinView.borderLayerForTesting }
-    internal var annotationOverlayViewForTesting: NSView { pinView.annotationOverlayViewForTesting }
-    internal var clickThroughBadgeForTesting: NSView { pinView.clickThroughBadgeForTesting }
-    internal var hudViewForTesting: NSView { pinView.hudViewForTesting }
-    internal var hasTransparentCornersForTesting: Bool { pinView.hasTransparentCornersForTesting }
-    internal var lastHUDTextForTesting: String? { pinView.lastHUDText }
+    internal var backingScaleFactorOverrideForTesting: CGFloat?
     internal private(set) var shadowInvalidationCountForTesting = 0
 
     override public func invalidateShadow() {
@@ -110,18 +96,32 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         }
         self.state = state
         self.baseSize = PinLayout.baseSize(for: content)
-        let safeFrame: CGRect
-        if PinLayout.isFiniteRect(frame) {
-            let clampedSize = PinLayout.clampedWindowSize(CGSize(width: max(1, frame.width), height: max(1, frame.height)))
-            safeFrame = CGRect(origin: frame.origin, size: clampedSize)
-        } else {
-            safeFrame = CGRect(origin: .zero, size: PinLayout.frameSize(baseSize: self.baseSize, state: state))
-        }
         let isImageContent: Bool
         if case .image = content { isImageContent = true } else { isImageContent = false }
+        let usesDirectDrawing = !isImageContent
+        let initialScale = Self.initialBackingScaleFactor(for: frame)
+        let safeFrame: CGRect
+        if PinLayout.isFiniteRect(frame) {
+            let clampedSize = PinLayout.clampedWindowSize(
+                CGSize(width: max(1, frame.width), height: max(1, frame.height)),
+                usesDirectDrawing: usesDirectDrawing,
+                backingScaleFactor: initialScale
+            )
+            safeFrame = CGRect(origin: frame.origin, size: clampedSize)
+        } else {
+            safeFrame = CGRect(
+                origin: .zero,
+                size: PinLayout.frameSize(
+                    baseSize: self.baseSize,
+                    state: state,
+                    usesDirectDrawing: usesDirectDrawing,
+                    backingScaleFactor: initialScale
+                )
+            )
+        }
         self.pinView = PinContentView(
             frame: CGRect(origin: .zero, size: safeFrame.size),
-            usesDirectDrawing: !isImageContent
+            usesDirectDrawing: usesDirectDrawing
         )
         super.init(
             contentRect: safeFrame,
@@ -224,7 +224,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
 
         var frameDidResize = false
         if let anchor {
-            let size = PinLayout.frameSize(baseSize: baseSize, state: state)
+            let size = PinLayout.frameSize(
+                baseSize: baseSize,
+                state: state,
+                usesDirectDrawing: pinView.usesDirectDrawing,
+                backingScaleFactor: effectiveBackingScaleFactor
+            )
             if size != frame.size {
                 var target = PinLayout.resizedFrame(frame, to: size, keeping: anchor)
                 if previous != nil {
@@ -234,6 +239,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
                         keepFullyVisible: state.isThumbnail
                     )
                 }
+                pinView.beginProgrammaticFrameUpdate()
                 isApplyingFrameProgrammatically = true
                 setFrame(target, display: false)
                 isApplyingFrameProgrammatically = false
@@ -251,7 +257,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         }
 
         if needsContentRedraw || frameDidResize {
-            pinView.syncVisualState()
+            pinView.syncVisualState(syncAuxiliaryLayout: !pinView.consumeDidLayoutDuringProgrammaticFrame())
             if pinView.usesDirectDrawing {
                 pinView.needsDisplay = true
                 if frameDidResize {
@@ -261,6 +267,8 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             if activeAnnotationController != nil {
                 pinView.invalidateAnnotations()
             }
+        } else {
+            _ = pinView.consumeDidLayoutDuringProgrammaticFrame()
         }
 
         CATransaction.commit()
@@ -302,7 +310,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
                         : CCXL10n.text("Interactive", zh: "已解除穿透")
                 )
             } else if abs(previous.zoom - state.zoom) > 0.0001 {
-                let effective = PinLayout.effectiveZoom(for: baseSize, state: state)
+                let effective = PinLayout.effectiveZoom(
+                    for: baseSize,
+                    state: state,
+                    usesDirectDrawing: pinView.usesDirectDrawing,
+                    backingScaleFactor: effectiveBackingScaleFactor
+                )
                 pinView.showHUD("\(Int((effective * 100).rounded()))%")
             } else if abs(previous.opacity - state.opacity) > 0.0001 {
                 let pct = Int((state.opacity * 100).rounded())
@@ -350,6 +363,53 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         annotationController?.handleParentWindowDidResignKey(for: self)
     }
 
+    public func windowDidBecomeKey(_ notification: Notification) {
+        annotationController?.handleParentWindowDidBecomeKey(for: self)
+    }
+
+    public func windowDidChangeBackingProperties(_ notification: Notification) {
+        guard pinView.usesDirectDrawing, !state.isThumbnail else { return }
+        let boundedSize = PinLayout.frameSize(
+            baseSize: baseSize,
+            state: state,
+            usesDirectDrawing: true,
+            backingScaleFactor: effectiveBackingScaleFactor
+        )
+        if frame.width > boundedSize.width || frame.height > boundedSize.height {
+            let resized = PinLayout.resizedFrame(frame, to: boundedSize, keeping: frameCenter)
+            pinView.beginProgrammaticFrameUpdate()
+            isApplyingFrameProgrammatically = true
+            setFrame(resized, display: false)
+            isApplyingFrameProgrammatically = false
+            pinView.syncVisualState(syncAuxiliaryLayout: !pinView.consumeDidLayoutDuringProgrammaticFrame())
+            pinView.needsDisplay = true
+            pinView.displayIfNeeded()
+        }
+    }
+
+    internal static func initialBackingScaleFactor(for rect: CGRect) -> CGFloat {
+        if PinLayout.isFiniteRect(rect),
+           let screen = NSScreen.screens.first(where: { $0.frame.intersects(rect) }) {
+            let scale = screen.backingScaleFactor
+            if scale.isFinite, scale > 0 { return scale }
+        }
+        if let mainScale = NSScreen.main?.backingScaleFactor, mainScale.isFinite, mainScale > 0 {
+            return mainScale
+        }
+        return 2
+    }
+
+    internal var effectiveBackingScaleFactor: CGFloat {
+        if let override = backingScaleFactorOverrideForTesting, override.isFinite, override > 0 {
+            return override
+        }
+        let scale = backingScaleFactor
+        if scale.isFinite, scale > 0 {
+            return scale
+        }
+        return screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
     public func windowWillClose(_ notification: Notification) {
         finalizeCloseCleanup()
     }
@@ -393,18 +453,23 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             state.rotationDegrees = 0
             state.isFlippedHorizontally = false
             state.isFlippedVertically = false
-            annotationController?.replaceBaseImage(flattened)
+            annotationController?.replaceBaseImage(flattened, scale: scale)
         }
 
         let controller: PinAnnotationController
         if let existing = annotationController {
             controller = existing
         } else {
-            let created = PinAnnotationController(baseImage: workingBaseImage, initialStyle: pendingAnnotationStyle)
+            let created = PinAnnotationController(
+                baseImage: workingBaseImage,
+                scale: scale,
+                initialStyle: pendingAnnotationStyle
+            )
             annotationController = created
             controller = created
         }
         controller.confirmDiscardAnnotationsHandler = confirmDiscardAnnotationsHandler
+        controller.encodeBaseImagePNGForTesting = encodeAnnotationBaseImagePNGForTesting
 
         controller.onStyleUpdated = { [weak self] style in
             guard let self else { return }
@@ -430,7 +495,13 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         }
 
         acceptsMouseMovedEvents = true
-        controller.openToolbar(on: self, in: pinView, initialStyle: pendingAnnotationStyle, initialTool: initialTool)
+        controller.openToolbar(
+            on: self,
+            in: pinView,
+            initialStyle: pendingAnnotationStyle,
+            initialTool: initialTool,
+            fallbackBaseImage: workingBaseImage
+        )
         makeKey()
         makeFirstResponder(pinView)
         pinView.updateTrackingAreas()
@@ -459,6 +530,10 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         controller.onNeedRedraw = nil
         controller.onShowHUD = nil
         controller.onToolbarAction = nil
+        if controller.document.items.isEmpty {
+            controller.teardownForClose(on: self)
+            annotationController = nil
+        }
         acceptsMouseMovedEvents = false
         makeFirstResponder(pinView)
         pinView.updateTrackingAreas()
@@ -574,37 +649,6 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     public func flashHUD(_ text: String) {
         guard !state.isThumbnail else { return }
         pinView.showHUD(text)
-    }
-
-    func adjustInteractiveZoom(by factor: CGFloat, anchor: CGPoint) {
-        guard !state.isThumbnail, factor.isFinite, factor > 0 else { return }
-        let currentEffective = PinLayout.effectiveZoom(for: baseSize, state: state)
-        let maxState = PinState(
-            zoom: PinState.zoomRange.upperBound,
-            rotationDegrees: state.rotationDegrees
-        )
-        let maxEffective = PinLayout.effectiveZoom(for: baseSize, state: maxState)
-        var nextState = state
-        let desired = min(max(currentEffective * factor, PinState.zoomRange.lowerBound), maxEffective)
-        nextState.setZoom(desired)
-        if abs(nextState.zoom - state.zoom) > 0.0001 {
-            updateState(nextState, anchor: anchor)
-        } else {
-            let pct = Int((PinLayout.effectiveZoom(for: baseSize, state: state) * 100).rounded())
-            pinView.showHUD("\(pct)%")
-        }
-    }
-
-    func adjustInteractiveOpacity(by step: CGFloat) {
-        guard step.isFinite else { return }
-        var nextState = state
-        nextState.adjustOpacity(by: step)
-        if abs(nextState.opacity - state.opacity) > 0.0001 {
-            updateState(nextState)
-        } else if !state.isThumbnail {
-            let pct = Int((state.opacity * 100).rounded())
-            pinView.showHUD(CCXL10n.text("Opacity \(pct)%", zh: "不透明度 \(pct)%"))
-        }
     }
 
     // MARK: - Close & Export

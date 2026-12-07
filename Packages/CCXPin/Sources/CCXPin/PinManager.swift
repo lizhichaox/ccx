@@ -45,6 +45,8 @@ public final class PinManager {
     public static let maxClosedPinHistory = 5
     public static let maxClosedPinSnapshotBytes = 16 * 1024 * 1024
     public static let maxClosedPinHistoryBytes = 48 * 1024 * 1024
+    /// Upper bound on text characters retained by floating text pins (matching `ClipboardStore`).
+    public static let maxPinTextLength = ClipboardStore.maxPinTextLength
 
     public private(set) var panels: [PinPanel] = []
     public private(set) var arePinsHidden = false
@@ -52,6 +54,7 @@ public final class PinManager {
     private var closedPins: [ClosedPinSnapshot] = []
     internal var maxClosedPinSnapshotBytesLimit = PinManager.maxClosedPinSnapshotBytes
     internal var maxClosedPinHistoryBytesLimit = PinManager.maxClosedPinHistoryBytes
+    internal private(set) var closedImageSnapshotEncodeCountForTesting = 0
 
     public var pinCount: Int { panels.count }
     public var closedPinCount: Int { closedPins.count }
@@ -131,10 +134,15 @@ public final class PinManager {
         let baseSize = PinLayout.baseSize(for: sanitizedContent)
         let visibleFrame = validScreenRect.map { Self.visibleFrame(containing: $0) }
             ?? Self.visibleFrameUnderMouse()
+        let usesDirectDrawing: Bool
+        if case .image = sanitizedContent { usesDirectDrawing = false } else { usesDirectDrawing = true }
+        let targetScale = PinPanel.initialBackingScaleFactor(for: validScreenRect ?? visibleFrame)
         let placement = PinLayout.initialPlacement(
             baseSize: baseSize,
             screenRect: validScreenRect,
-            visibleFrame: visibleFrame
+            visibleFrame: visibleFrame,
+            usesDirectDrawing: usesDirectDrawing,
+            backingScaleFactor: targetScale
         )
         var targetFrame = placement.frame
         if validScreenRect == nil && !panels.isEmpty {
@@ -346,7 +354,12 @@ public final class PinManager {
         let closing = panels
         panels.removeAll()
         var recordedAny = false
-        for panel in closing {
+        let snapshotStartIndex = max(0, closing.count - Self.maxClosedPinHistory)
+        for panel in closing.prefix(snapshotStartIndex) {
+            panel.onClose = nil
+            panel.close()
+        }
+        for panel in closing.suffix(Self.maxClosedPinHistory) {
             if panel.isToolbarVisible {
                 panel.closeToolbar(commit: true)
             }
@@ -425,7 +438,7 @@ public final class PinManager {
     }
 
     /// Clamps any pins stranded off-screen (e.g. after disconnecting an external monitor) back
-    /// onto active screens and repositions any open annotation toolbars.
+    /// onto active screens and repositions any open annotation toolbars or cheat sheets.
     internal func rescueOffScreenPanels(visibleScreens: [CGRect]? = nil) {
         let screens = visibleScreens ?? NSScreen.screens.map(\.visibleFrame)
         guard !screens.isEmpty else { return }
@@ -439,6 +452,7 @@ public final class PinManager {
                 panel.setFrameOrigin(clamped.origin)
             }
             panel.repositionAnnotationToolbarIfVisible()
+            panel.repositionCheatSheetIfVisible(visibleScreens: screens)
         }
     }
 
@@ -450,11 +464,41 @@ public final class PinManager {
             guard let safeImage = PinLayout.sanitizedImage(image) else { return nil }
             return .image(safeImage, scale: PinLayout.sanitizedScale(scale))
         case let .text(string):
-            guard string.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return nil }
-            return .text(string)
+            guard let bounded = boundedPinText(string) else { return nil }
+            return .text(bounded)
         case .color:
             return content
         }
+    }
+
+    private static func boundedPinText(_ string: String) -> String? {
+        let maxChars = maxPinTextLength
+        let maxUTF8Bytes = maxChars * 4
+        if string.utf8.count <= maxChars {
+            guard string.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return nil }
+            return string
+        }
+        var index = string.startIndex
+        let end = string.endIndex
+        var charCount = 0
+        var utf8Count = 0
+        var hasVisible = false
+        while index < end, charCount < maxChars {
+            let next = string.index(after: index)
+            let clusterBytes = string.utf8.distance(from: index, to: next)
+            if utf8Count + clusterBytes > maxUTF8Bytes {
+                break
+            }
+            let character = string[index]
+            if !hasVisible, !character.isWhitespace, !character.isNewline {
+                hasVisible = true
+            }
+            utf8Count += clusterBytes
+            charCount += 1
+            index = next
+        }
+        guard hasVisible else { return nil }
+        return index < end ? String(string[..<index]) : string
     }
 
     private func revealExistingPanel(_ existing: PinPanel) {
@@ -478,8 +522,9 @@ public final class PinManager {
             let safeScale = PinLayout.sanitizedScale(scale)
             let perSnapshotCap = max(0, maxClosedPinSnapshotBytesLimit)
             let totalBudget = max(0, maxClosedPinHistoryBytesLimit)
-            guard perSnapshotCap > 0, totalBudget > 0,
-                  let pngData = ClipboardStore.encodePNG(image, scale: safeScale),
+            guard perSnapshotCap > 0, totalBudget > 0 else { return nil }
+            closedImageSnapshotEncodeCountForTesting += 1
+            guard let pngData = ClipboardStore.encodePNG(image, scale: safeScale),
                   !pngData.isEmpty,
                   pngData.count <= perSnapshotCap,
                   pngData.count <= totalBudget
