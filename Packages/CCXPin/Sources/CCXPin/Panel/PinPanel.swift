@@ -77,6 +77,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     var isApplyingFrameProgrammatically = false
     private var shadowInvalidationTask: Task<Void, Never>?
     var didClose = false
+    var isMagnifySessionActive = false
+    var activeMagnifyAnchor: CGPoint?
+    var lastMagnifyActivityUptime: TimeInterval = 0
+    var lastMagnifyEndUptime: TimeInterval = 0
+    var lastMagnifySignature: PinMagnifyGestureRouter.EventSignature?
+    internal var gestureUptimeProvider: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
 
     /// - Parameters:
     ///   - frame: Initial window frame in AppKit global coordinates.
@@ -248,6 +254,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
         }
 
         if state.isThumbnail || state.isClickThrough {
+            resetMagnifySession()
             pinView.cancelPendingDragAndClicks()
         }
         if previous == nil
@@ -490,7 +497,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             case .save: self.savePin(nil)
             case .done: self.closeToolbar(commit: true)
             case .cancel: self.closeToolbar(commit: false)
-            case .undo, .redo, .scroll, .record, .pin: break
+            case .undo, .redo, .delayedSnip, .scroll, .record, .pin: break
             }
         }
 
@@ -667,6 +674,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     private func prepareCloseTeardown() -> ((PinPanel) -> Void)? {
         guard !didClose else { return nil }
         didClose = true
+        resetMagnifySession()
         dismissCheatSheet()
         if isTextSelectionActive {
             isTextSelectionActive = false
@@ -721,6 +729,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     public var exportScale: CGFloat {
         if case let .image(_, scale) = content { return PinLayout.sanitizedScale(scale) }
         return 2
+    }
+
+    /// Updates localized titles, tooltips, badges, and accessibility descriptions on this pin.
+    public func refreshLocalization() {
+        title = CCXL10n.text("CCX Pin", zh: "CCX 贴图")
+        pinView.refreshLocalization()
     }
 
     var activeAnnotationController: PinAnnotationController? {

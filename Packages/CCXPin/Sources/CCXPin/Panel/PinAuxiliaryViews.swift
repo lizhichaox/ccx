@@ -45,15 +45,32 @@ final class PinAnnotationOverlayView: NSView {
     }
 }
 
-/// Circular hover affordance in the bottom-right corner of image pins that opens the annotation toolbar.
-final class PinHoverToolbarButton: NSButton {
-    static let diameter: CGFloat = 26
-    static let edgeInset: CGFloat = 8
+/// Circular hover affordance in a pin's corner (top-left close or bottom-right annotation toolbar).
+final class PinHoverCircleButton: NSButton {
+    enum Style {
+        case annotate
+        case close
+    }
 
+    static let standardDiameter: CGFloat = 26
+    static let standardEdgeInset: CGFloat = 8
+    static let compactDiameter: CGFloat = 20
+    static let compactEdgeInset: CGFloat = 5
+
+    static func diameter(compact: Bool) -> CGFloat {
+        compact ? compactDiameter : standardDiameter
+    }
+
+    static func edgeInset(compact: Bool) -> CGFloat {
+        compact ? compactEdgeInset : standardEdgeInset
+    }
+
+    let style: Style
     private let backgroundSurface: NSView
     private let iconHost = NSView()
     private let iconView = NSImageView()
     private var hoverArea: NSTrackingArea?
+    private var isCompact = false
     private var isHovered = false {
         didSet {
             guard oldValue != isHovered else { return }
@@ -61,10 +78,14 @@ final class PinHoverToolbarButton: NSButton {
         }
     }
 
-    override init(frame frameRect: NSRect) {
+    init(style: Style, compact: Bool = false) {
+        self.style = style
+        self.isCompact = compact
+        let side = Self.diameter(compact: compact)
+        let initialFrame = CGRect(x: 0, y: 0, width: side, height: side)
         self.backgroundSurface = CCXLiquidGlassSurface.makeBackgroundView(
-            cornerRadius: Self.diameter / 2,
-            frame: CGRect(origin: .zero, size: frameRect.size),
+            cornerRadius: side / 2,
+            frame: CGRect(origin: .zero, size: initialFrame.size),
             fallbackMaterial: .hudWindow,
             blendingMode: .withinWindow,
             fallbackBorderColor: nil,
@@ -72,7 +93,7 @@ final class PinHoverToolbarButton: NSButton {
             tintColor: NSColor(white: 0.11, alpha: 0.62),
             contentView: iconHost
         )
-        super.init(frame: frameRect)
+        super.init(frame: initialFrame)
         appearance = NSAppearance(named: .darkAqua)
         setButtonType(.momentaryChange)
         isBordered = false
@@ -82,7 +103,6 @@ final class PinHoverToolbarButton: NSButton {
         focusRingType = .none
 
         wantsLayer = true
-        layer?.cornerRadius = Self.diameter / 2
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = false
         layer?.borderWidth = 0.75
@@ -90,31 +110,22 @@ final class PinHoverToolbarButton: NSButton {
         layer?.shadowOpacity = 0.30
         layer?.shadowRadius = 4
         layer?.shadowOffset = CGSize(width: 0, height: -1)
-        layer?.shadowPath = CGPath(
-            ellipseIn: CGRect(origin: .zero, size: CGSize(width: Self.diameter, height: Self.diameter)),
-            transform: nil
-        )
         layer?.zPosition = 45
 
         backgroundSurface.autoresizingMask = [.width, .height]
         addSubview(backgroundSurface)
 
         iconHost.wantsLayer = true
-        iconHost.layer?.cornerRadius = Self.diameter / 2
         iconHost.layer?.cornerCurve = .continuous
         iconHost.layer?.masksToBounds = true
 
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        let symbol = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: nil)?
-            .withSymbolConfiguration(symbolConfig)
-        symbol?.isTemplate = true
-        iconView.image = symbol
-        iconView.contentTintColor = NSColor.white.withAlphaComponent(0.95)
         iconView.imageScaling = .scaleProportionallyDown
-        iconView.frame = CGRect(origin: .zero, size: frameRect.size)
+        iconView.frame = CGRect(origin: .zero, size: initialFrame.size)
         iconView.autoresizingMask = [.width, .height]
         iconHost.addSubview(iconView)
 
+        applyCornerGeometry(diameter: side)
+        updateSymbol()
         updateLocalization()
         updateChrome()
     }
@@ -140,9 +151,21 @@ final class PinHoverToolbarButton: NSButton {
         }
     }
 
+    func setCompact(_ compact: Bool) {
+        guard isCompact != compact else { return }
+        isCompact = compact
+        updateSymbol()
+    }
+
     func updateLocalization() {
-        toolTip = CCXL10n.text("Show Toolbar (E / Double-click)", zh: "显示工具栏 (E / 双击)")
-        setAccessibilityLabel(CCXL10n.text("Show Toolbar", zh: "显示工具栏"))
+        switch style {
+        case .annotate:
+            toolTip = CCXL10n.text("Show Toolbar (E / Double-click)", zh: "显示工具栏 (E / 双击)")
+            setAccessibilityLabel(CCXL10n.text("Show Toolbar", zh: "显示工具栏"))
+        case .close:
+            toolTip = CCXL10n.text("Close Pin (Esc)", zh: "关闭贴图 (Esc)")
+            setAccessibilityLabel(CCXL10n.text("Close Pin", zh: "关闭贴图"))
+        }
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -188,6 +211,10 @@ final class PinHoverToolbarButton: NSButton {
 
     override func layout() {
         super.layout()
+        let side = min(bounds.width, bounds.height)
+        if side > 0 {
+            applyCornerGeometry(diameter: side)
+        }
         if backgroundSurface.frame != bounds {
             backgroundSurface.frame = bounds
         }
@@ -198,10 +225,51 @@ final class PinHoverToolbarButton: NSButton {
         iconView.frame = bounds
     }
 
+    private func applyCornerGeometry(diameter: CGFloat) {
+        let radius = diameter / 2
+        if layer?.cornerRadius != radius {
+            layer?.cornerRadius = radius
+            iconHost.layer?.cornerRadius = radius
+            if #available(macOS 26.0, *), let glass = backgroundSurface as? NSGlassEffectView {
+                glass.cornerRadius = radius
+            } else {
+                backgroundSurface.layer?.cornerRadius = radius
+            }
+            layer?.shadowPath = CGPath(
+                ellipseIn: CGRect(x: 0, y: 0, width: diameter, height: diameter),
+                transform: nil
+            )
+        }
+    }
+
+    private func updateSymbol() {
+        let (symbolName, pointSize, weight): (String, CGFloat, NSFont.Weight) = switch style {
+        case .annotate:
+            ("pencil.tip.crop.circle", 13, .semibold)
+        case .close:
+            ("xmark", isCompact ? 9 : 11, .bold)
+        }
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        let symbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+        symbol?.isTemplate = true
+        iconView.image = symbol
+    }
+
     private func updateChrome() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            iconHost.layer?.backgroundColor = NSColor(white: 0.11, alpha: isHovered ? 0.34 : 0.12).cgColor
-            layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.42 : 0.26).cgColor
+            switch style {
+            case .annotate:
+                iconHost.layer?.backgroundColor = NSColor(white: 0.09, alpha: isHovered ? 0.74 : 0.56).cgColor
+                layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.44 : 0.26).cgColor
+                iconView.contentTintColor = NSColor.white.withAlphaComponent(0.95)
+            case .close:
+                iconHost.layer?.backgroundColor = isHovered
+                    ? NSColor.systemRed.withAlphaComponent(0.76).cgColor
+                    : NSColor(white: 0.09, alpha: 0.56).cgColor
+                layer?.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.48 : 0.26).cgColor
+                iconView.contentTintColor = NSColor.white.withAlphaComponent(isHovered ? 1.0 : 0.92)
+            }
         }
     }
 }
@@ -341,6 +409,7 @@ final class PinHUDView: NSView {
             blendingMode: .withinWindow,
             fallbackBorderColor: NSColor.white.withAlphaComponent(0.18),
             fallbackBorderWidth: 0.75,
+            tintColor: NSColor(white: 0.09, alpha: 0.76),
             contentView: contentHost
         )
         super.init(frame: frameRect)

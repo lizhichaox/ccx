@@ -4,20 +4,27 @@ import CCXCore
 extension PinContentView {
     // MARK: - Lazy Auxiliary Views
 
-    func ensureHoverToolbarControl() -> PinHoverToolbarButton {
+    func ensureHoverToolbarControl() -> PinHoverCircleButton {
         if let existing = hoverToolbarControl { return existing }
-        let control = PinHoverToolbarButton(frame: CGRect(
-            x: 0,
-            y: 0,
-            width: PinHoverToolbarButton.diameter,
-            height: PinHoverToolbarButton.diameter
-        ))
+        let control = PinHoverCircleButton(style: .annotate, compact: false)
         control.isHidden = true
         control.target = self
         control.action = #selector(handleHoverToolbarButtonClick(_:))
         addSubview(control)
         hoverToolbarControl = control
         positionHoverToolbarButton()
+        return control
+    }
+
+    func ensureHoverCloseControl() -> PinHoverCircleButton {
+        if let existing = hoverCloseControl { return existing }
+        let control = PinHoverCircleButton(style: .close, compact: usesCompactHoverCloseButton)
+        control.isHidden = true
+        control.target = self
+        control.action = #selector(handleHoverCloseButtonClick(_:))
+        addSubview(control)
+        hoverCloseControl = control
+        positionHoverCloseButton()
         return control
     }
 
@@ -159,7 +166,7 @@ extension PinContentView {
     func cancelPendingDragAndClicks() {
         pendingWindowDrag = nil
         lastPrimaryClick = nil
-        updateHoverToolbarButtonVisibility()
+        updateHoverControlsVisibility()
     }
 
     func resetInteractionState() {
@@ -168,6 +175,7 @@ extension PinContentView {
         lastDoubleClickActionTimestamp = 0
         isPointerInside = false
         hoverToolbarControl?.isHidden = true
+        hoverCloseControl?.isHidden = true
         clickThroughBadge?.isHidden = true
         cachedCornerAnalysisImage = nil
         cachedCornerAnalysis = .square
@@ -189,7 +197,9 @@ extension PinContentView {
 
     func mountTextSelectionView(text: String) {
         unmountTextSelectionView()
-        let scrollView = NSScrollView(frame: bounds)
+        let scrollView = PinTextScrollView(frame: bounds)
+        scrollView.hostPanel = panel
+        scrollView.allowsMagnification = false
         scrollView.drawsBackground = false
         scrollView.backgroundColor = .clear
         scrollView.borderType = .noBorder
@@ -216,11 +226,9 @@ extension PinContentView {
         textView.textColor = .textColor
 
         scrollView.documentView = textView
-        if let relative = clickThroughBadge ?? hudView {
-            addSubview(scrollView, positioned: .below, relativeTo: relative)
-        } else {
-            addSubview(scrollView)
-        }
+        // Keep text selection below lazy hover buttons, click-through badge, and HUD so corner
+        // controls remain directly clickable while text selection is active.
+        addSubview(scrollView, positioned: .above, relativeTo: annotationOverlayView)
         self.textSelectionScrollView = scrollView
         self.textSelectionTextView = textView
         layoutTextSelectionView()
@@ -229,6 +237,7 @@ extension PinContentView {
     func unmountTextSelectionView() {
         textSelectionTextView?.hostPanel = nil
         textSelectionTextView = nil
+        textSelectionScrollView?.hostPanel = nil
         textSelectionScrollView?.removeFromSuperview()
         textSelectionScrollView = nil
     }
@@ -279,7 +288,7 @@ extension PinContentView {
         }
     }
 
-    // MARK: - Hover Toolbar Button & Tracking Areas
+    // MARK: - Hover Controls & Tracking Areas
 
     private var canShowHoverToolbarButton: Bool {
         guard let panel,
@@ -294,10 +303,26 @@ extension PinContentView {
         return true
     }
 
+    private var canShowHoverCloseButton: Bool {
+        guard let panel,
+              !panel.state.isClickThrough,
+              !panel.isToolbarVisible,
+              pendingWindowDrag?.didStartMoving != true,
+              bounds.width >= 48,
+              bounds.height >= 36
+        else { return false }
+        return true
+    }
+
+    private var usesCompactHoverCloseButton: Bool {
+        guard let panel else { return false }
+        return panel.state.isThumbnail || bounds.width < 84 || bounds.height < 52
+    }
+
     func positionHoverToolbarButton() {
         guard let hoverToolbarControl else { return }
-        let size = PinHoverToolbarButton.diameter
-        let inset = PinHoverToolbarButton.edgeInset
+        let size = PinHoverCircleButton.standardDiameter
+        let inset = PinHoverCircleButton.standardEdgeInset
         let targetFrame = CGRect(
             x: (bounds.maxX - inset - size).rounded(),
             y: inset,
@@ -309,7 +334,30 @@ extension PinContentView {
         }
     }
 
-    func updateHoverToolbarButtonVisibility() {
+    func positionHoverCloseButton() {
+        guard let hoverCloseControl else { return }
+        let compact = usesCompactHoverCloseButton
+        hoverCloseControl.setCompact(compact)
+        let size = PinHoverCircleButton.diameter(compact: compact)
+        let inset = PinHoverCircleButton.edgeInset(compact: compact)
+        let targetFrame = CGRect(
+            x: inset,
+            y: max(inset, (bounds.maxY - inset - size).rounded()),
+            width: size,
+            height: size
+        )
+        if hoverCloseControl.frame != targetFrame {
+            hoverCloseControl.frame = targetFrame
+            hoverCloseControl.layoutSubtreeIfNeeded()
+        }
+    }
+
+    func updateHoverControlsVisibility() {
+        updateHoverToolbarButtonVisibility()
+        updateHoverCloseButtonVisibility()
+    }
+
+    private func updateHoverToolbarButtonVisibility() {
         let shouldShow = isPointerInside && canShowHoverToolbarButton
         guard shouldShow else {
             if hoverToolbarControl?.isHidden == false {
@@ -326,9 +374,31 @@ extension PinContentView {
         positionHoverToolbarButton()
     }
 
+    private func updateHoverCloseButtonVisibility() {
+        let shouldShow = isPointerInside && canShowHoverCloseButton
+        guard shouldShow else {
+            if hoverCloseControl?.isHidden == false {
+                hoverCloseControl?.isHidden = true
+            }
+            return
+        }
+        let control = ensureHoverCloseControl()
+        let wasHidden = control.isHidden
+        if wasHidden {
+            control.updateLocalization()
+            control.isHidden = false
+        }
+        positionHoverCloseButton()
+    }
+
     @objc func handleHoverToolbarButtonClick(_ sender: Any?) {
         cancelPendingDragAndClicks()
         panel?.showAnnotationToolbar()
+    }
+
+    @objc func handleHoverCloseButtonClick(_ sender: Any?) {
+        cancelPendingDragAndClicks()
+        panel?.closePin(nil)
     }
 
     func clearTrackingAreas() {
@@ -340,13 +410,9 @@ extension PinContentView {
 
     func refreshHoverTrackingAreas() {
         clearTrackingAreas()
-        guard let panel,
-              panel.canShowAnnotationToolbar,
-              !panel.state.isThumbnail,
-              !panel.state.isClickThrough
-        else {
+        guard let panel, !panel.state.isClickThrough else {
             isPointerInside = false
-            updateHoverToolbarButtonVisibility()
+            updateHoverControlsVisibility()
             return
         }
         var options: NSTrackingArea.Options = [.mouseEnteredAndExited, .activeAlways, .inVisibleRect]
@@ -361,7 +427,7 @@ extension PinContentView {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
-        updateHoverToolbarButtonVisibility()
+        updateHoverControlsVisibility()
     }
 
     // MARK: - Mouse & Drag Handling
@@ -481,7 +547,7 @@ extension PinContentView {
                 drag.didStartMoving = true
                 lastPrimaryClick = nil
                 pendingWindowDrag = drag
-                updateHoverToolbarButtonVisibility()
+                updateHoverControlsVisibility()
             }
             panel.setFrameOrigin(CGPoint(x: drag.initialOrigin.x + dx, y: drag.initialOrigin.y + dy))
             return true
@@ -512,7 +578,7 @@ extension PinContentView {
                     let point = convert(event.locationInWindow, from: nil)
                     isPointerInside = bounds.contains(point)
                 }
-                updateHoverToolbarButtonVisibility()
+                updateHoverControlsVisibility()
             }
             return true
         }
@@ -531,12 +597,12 @@ extension PinContentView {
 
     func handleMouseEntered() {
         isPointerInside = true
-        updateHoverToolbarButtonVisibility()
+        updateHoverControlsVisibility()
     }
 
     func handleMouseExited() {
         isPointerInside = false
-        updateHoverToolbarButtonVisibility()
+        updateHoverControlsVisibility()
         panel?.activeAnnotationController?.handleMouseExited()
     }
 

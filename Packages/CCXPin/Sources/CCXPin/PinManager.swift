@@ -84,6 +84,9 @@ public final class PinManager {
     private let clipboardStore: ClipboardStore
     private var isBatchUpdatingState = false
     private let screenObserver: ScreenParametersObserver
+    private let magnifyRouter = PinMagnifyGestureRouter()
+
+    internal var isMagnifyRouterActiveForTesting: Bool { magnifyRouter.isActive }
 
     public init(clipboardStore: ClipboardStore) {
         self.clipboardStore = clipboardStore
@@ -91,6 +94,10 @@ public final class PinManager {
         self.screenObserver = observer
         observer.onScreensChanged = { [weak self] in
             self?.rescueOffScreenPanels()
+        }
+        magnifyRouter.panelsProvider = { [weak self] in
+            guard let self, !self.arePinsHidden else { return [] }
+            return self.panels
         }
     }
 
@@ -106,6 +113,13 @@ public final class PinManager {
     public func closeAllToolbars(commit: Bool = true) {
         for panel in panels where panel.isToolbarVisible {
             panel.closeToolbar(commit: commit)
+        }
+    }
+
+    /// Refreshes localized titles, tooltips, badges, and accessibility text on all open pins.
+    public func refreshLocalization() {
+        for panel in panels {
+            panel.refreshLocalization()
         }
     }
 
@@ -180,9 +194,13 @@ public final class PinManager {
         panel.clickThroughCountProvider = { [weak self] in self?.clickThroughPinCount ?? 0 }
         panel.onReopenClosedPin = { [weak self] in _ = self?.reopenLastClosedPin() }
         panel.canReopenClosedPinProvider = { [weak self] in self?.canReopenClosedPin ?? false }
-        panel.onStateChanged = { [weak self] _ in
-            guard let self, !self.isBatchUpdatingState else { return }
-            self.onPinsChanged?()
+        panel.onStateChanged = { [weak self] changedPanel in
+            guard let self else { return }
+            if changedPanel.state.isClickThrough {
+                self.magnifyRouter.releaseSessionIfNeeded(for: changedPanel)
+            }
+            guard !self.isBatchUpdatingState else { return }
+            self.notifyPinsChanged()
         }
         panel.onToolbarWillOpen = { [weak self] openingPanel in
             guard let self else { return }
@@ -205,7 +223,7 @@ public final class PinManager {
         } else {
             panel.orderFrontRegardless()
         }
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     /// Pins the next unpinned item in newest-to-oldest order across recent snips and the
@@ -324,7 +342,7 @@ public final class PinManager {
     public func toggleVisibilityOfAllPins() {
         guard !panels.isEmpty else {
             arePinsHidden = false
-            onPinsChanged?()
+            notifyPinsChanged()
             return
         }
         arePinsHidden.toggle()
@@ -336,7 +354,7 @@ public final class PinManager {
                 panel.orderFrontRegardless()
             }
         }
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     public func disableClickThroughForAllPins() {
@@ -347,7 +365,7 @@ public final class PinManager {
             panel.setClickThrough(false)
         }
         isBatchUpdatingState = false
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     public func closeAllPins() {
@@ -373,7 +391,7 @@ public final class PinManager {
         if recordedAny {
             onClosedPinHistoryChanged?()
         }
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     /// Reopens the most recently closed pin (LIFO) from the 5-item FIFO-evicted history buffer,
@@ -434,7 +452,7 @@ public final class PinManager {
         guard !closedPins.isEmpty else { return }
         closedPins.removeAll()
         onClosedPinHistoryChanged?()
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     /// Clamps any pins stranded off-screen (e.g. after disconnecting an external monitor) back
@@ -513,7 +531,7 @@ public final class PinManager {
                 ? CCXL10n.text("Pinned · Click-Through", zh: "已贴图 · 鼠标穿透")
                 : CCXL10n.text("Pinned", zh: "已贴图")
         )
-        onPinsChanged?()
+        notifyPinsChanged()
     }
 
     private func encodeClosedPayload(from content: PinContent) -> ClosedPinPayload? {
@@ -605,10 +623,23 @@ public final class PinManager {
     private func panelDidClose(_ panel: PinPanel) {
         let recorded = recordClosedSnapshot(from: panel)
         panels.removeAll { $0 === panel }
+        magnifyRouter.releaseSessionIfNeeded(for: panel)
         if panels.isEmpty { arePinsHidden = false }
         if recorded {
             onClosedPinHistoryChanged?()
         }
+        notifyPinsChanged()
+    }
+
+    private func syncMagnifyRouterState() {
+        let hasInteractiveVisiblePin = !arePinsHidden && panels.contains {
+            !$0.didClose && !$0.state.isClickThrough
+        }
+        magnifyRouter.setActive(hasInteractiveVisiblePin)
+    }
+
+    private func notifyPinsChanged() {
+        syncMagnifyRouterState()
         onPinsChanged?()
     }
 

@@ -20,6 +20,7 @@ final class PinContentView: NSView {
     var visibleScreensProvider: () -> [CGRect] = { NSScreen.screens.map(\.visibleFrame) }
     var contextMenuEnabledForTesting = true
     var hoverToolbarButton: NSButton { ensureHoverToolbarControl() }
+    var hoverCloseButton: NSButton { ensureHoverCloseControl() }
     var textSelectionViewForTesting: NSTextView? { textSelectionTextView }
     var borderLayerForTesting: CALayer { borderLayer }
     var annotationOverlayViewForTesting: NSView { annotationOverlayView }
@@ -50,9 +51,10 @@ final class PinContentView: NSView {
     let imageLayer = CALayer()
     private let borderLayer = CALayer()
     let annotationOverlayView = PinAnnotationOverlayView(frame: .zero)
-    var textSelectionScrollView: NSScrollView?
+    var textSelectionScrollView: PinTextScrollView?
     var textSelectionTextView: PinSelectableTextView?
-    var hoverToolbarControl: PinHoverToolbarButton?
+    var hoverToolbarControl: PinHoverCircleButton?
+    var hoverCloseControl: PinHoverCircleButton?
     var clickThroughBadge: PinClickThroughBadgeView?
     var hudView: PinHUDView?
 
@@ -138,6 +140,18 @@ final class PinContentView: NSView {
         didLayoutDuringProgrammaticFrame = false
     }
 
+    func refreshLocalization() {
+        setAccessibilityHelp(
+            CCXL10n.text(
+                "Drag to move, scroll to zoom, double-click to annotate, right-click for options",
+                zh: "拖动移动，滚轮缩放，双击标注，右键打开选项"
+            )
+        )
+        hoverToolbarControl?.updateLocalization()
+        hoverCloseControl?.updateLocalization()
+        syncVisualState(syncAuxiliaryLayout: true)
+    }
+
     func consumeDidLayoutDuringProgrammaticFrame() -> Bool {
         defer { didLayoutDuringProgrammaticFrame = false }
         return didLayoutDuringProgrammaticFrame
@@ -164,7 +178,7 @@ final class PinContentView: NSView {
         if textSelectionScrollView != nil {
             layoutTextSelectionView()
         }
-        updateHoverToolbarButtonVisibility()
+        updateHoverControlsVisibility()
         updateClickThroughBadge()
     }
 
@@ -209,6 +223,10 @@ final class PinContentView: NSView {
         if !handleRightMouseDown() {
             super.rightMouseDown(with: event)
         }
+    }
+
+    override func magnify(with event: NSEvent) {
+        panel?.handleMagnify(with: event)
     }
 
     override func keyDown(with event: NSEvent) {

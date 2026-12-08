@@ -24,15 +24,17 @@ final class PinToolbarPanel: NSPanel {
         level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = false
+        hasShadow = true
         sharingType = .none
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
+        appearance = NSAppearance(named: .darkAqua)
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         toolbar.frame = CGRect(origin: .zero, size: frame.size)
         toolbar.autoresizingMask = [.width, .height]
         contentView = toolbar
+        initialFirstResponder = nil
     }
 }
 
@@ -398,9 +400,13 @@ final class PinAnnotationController: NSObject {
         }
 
         if floating.frame != nextFrame {
+            let sizeChanged = floating.frame.size != nextFrame.size
             floating.setFrame(nextFrame, display: true)
             toolbar.frame = CGRect(origin: .zero, size: nextFrame.size)
             toolbar.layoutSubtreeIfNeeded()
+            if sizeChanged {
+                floating.invalidateShadow()
+            }
         }
     }
 
@@ -656,7 +662,7 @@ final class PinAnnotationController: NSObject {
             performUndo(on: panel)
         case .redo:
             performRedo(on: panel)
-        case .scroll, .record, .pin:
+        case .delayedSnip, .scroll, .record, .pin:
             break
         case .cancel:
             requestCancelSession(on: panel)

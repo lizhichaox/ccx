@@ -5,11 +5,108 @@ import CCXCore
 extension PinPanel {
     // MARK: - Gestures & Keyboard Shortcuts
 
+    static let scrollVerticalDominanceRatio: CGFloat = 0.5
+    static let postMagnifyScrollCooldown: TimeInterval = 0.08
+    private static let magnifySessionStaleTimeout: TimeInterval = 1.5
+
     func handleMagnify(with event: NSEvent) {
-        guard !state.isThumbnail, event.magnification.isFinite, event.magnification != 0 else { return }
-        let factor = min(max(1 + event.magnification, 0.2), 5.0)
-        let anchor = PinLayout.clampedPoint(NSEvent.mouseLocation, to: frame)
+        handleMagnify(
+            phase: event.phase,
+            magnification: event.magnification,
+            timestamp: event.timestamp,
+            screenLocation: NSEvent.mouseLocation
+        )
+    }
+
+    func handleMagnify(
+        phase: NSEvent.Phase,
+        magnification: CGFloat,
+        timestamp: TimeInterval,
+        screenLocation: CGPoint
+    ) {
+        guard !didClose, !state.isThumbnail, !state.isClickThrough else {
+            resetMagnifySession()
+            return
+        }
+        guard magnification.isFinite else { return }
+
+        let signature = PinMagnifyGestureRouter.EventSignature(
+            timestamp: timestamp,
+            phaseRawValue: phase.rawValue,
+            magnification: magnification
+        )
+        if timestamp > 0, lastMagnifySignature == signature {
+            return
+        }
+        if timestamp > 0 {
+            lastMagnifySignature = signature
+        }
+
+        let now = gestureUptimeProvider()
+        if isMagnifySessionActive,
+           lastMagnifyActivityUptime > 0,
+           now - lastMagnifyActivityUptime > Self.magnifySessionStaleTimeout {
+            resetMagnifySession()
+        }
+
+        if phase.contains(.ended) || phase.contains(.cancelled) {
+            if magnification != 0 {
+                let anchor = PinLayout.clampedPoint(activeMagnifyAnchor ?? screenLocation, to: frame)
+                let factor = min(max(1 + magnification, 0.2), 5.0)
+                adjustInteractiveZoom(by: factor, anchor: anchor)
+            }
+            let wasActive = isMagnifySessionActive || magnification != 0
+            resetMagnifySession()
+            if wasActive {
+                lastMagnifyEndUptime = now
+            }
+            return
+        }
+
+        if phase == .mayBegin && magnification == 0 {
+            return
+        }
+
+        if phase.contains(.began) {
+            isMagnifySessionActive = true
+            activeMagnifyAnchor = PinLayout.clampedPoint(screenLocation, to: frame)
+            lastMagnifyActivityUptime = now
+        } else if !phase.isEmpty {
+            if !isMagnifySessionActive {
+                isMagnifySessionActive = true
+                activeMagnifyAnchor = PinLayout.clampedPoint(screenLocation, to: frame)
+            }
+            lastMagnifyActivityUptime = now
+        }
+
+        guard magnification != 0 else { return }
+        let factor = min(max(1 + magnification, 0.2), 5.0)
+        let anchor = PinLayout.clampedPoint(activeMagnifyAnchor ?? screenLocation, to: frame)
         adjustInteractiveZoom(by: factor, anchor: anchor)
+        if isMagnifySessionActive {
+            activeMagnifyAnchor = PinLayout.clampedPoint(anchor, to: frame)
+        }
+    }
+
+    func resetMagnifySession() {
+        isMagnifySessionActive = false
+        activeMagnifyAnchor = nil
+        lastMagnifyActivityUptime = 0
+    }
+
+    private func shouldSuppressScrollDuringMagnify() -> Bool {
+        let now = gestureUptimeProvider()
+        if isMagnifySessionActive {
+            if lastMagnifyActivityUptime > 0,
+               now - lastMagnifyActivityUptime > Self.magnifySessionStaleTimeout {
+                resetMagnifySession()
+                return false
+            }
+            return true
+        }
+        guard lastMagnifyEndUptime > 0 else { return false }
+        let elapsed = now - lastMagnifyEndUptime
+        return elapsed >= 0 && elapsed < Self.postMagnifyScrollCooldown
     }
 
     func handleScrollWheel(with event: NSEvent) {
@@ -21,9 +118,16 @@ extension PinPanel {
             return
         }
         guard event.momentumPhase.isEmpty else { return }
+        if !isOpacityModifier && shouldSuppressScrollDuringMagnify() {
+            return
+        }
         let delta = event.scrollingDeltaY
         let deltaX = event.scrollingDeltaX
-        guard delta.isFinite, deltaX.isFinite, abs(delta) >= abs(deltaX), delta != 0 else { return }
+        guard delta.isFinite,
+              deltaX.isFinite,
+              abs(delta) >= abs(deltaX) * Self.scrollVerticalDominanceRatio,
+              delta != 0
+        else { return }
         let upDelta = event.isDirectionInvertedFromDevice ? -delta : delta
         let clampedDelta = min(max(upDelta, -120), 120)
         if isOpacityModifier {
@@ -662,7 +766,9 @@ extension PinPanel {
     internal var isCheatSheetVisibleForTesting: Bool { cheatSheetPanel != nil }
     internal var cheatSheetPanelForTesting: NSPanel? { cheatSheetPanel }
     internal var textSelectionViewForTesting: NSTextView? { pinView.textSelectionViewForTesting }
+    internal var textSelectionScrollViewForTesting: NSScrollView? { pinView.textSelectionScrollView }
     internal var hoverToolbarButtonForTesting: NSButton? { pinView.hoverToolbarButton }
+    internal var hoverCloseButtonForTesting: NSButton? { pinView.hoverCloseButton }
     internal var imageLayerForTesting: CALayer { pinView.imageLayer }
     internal var contentOpacityForTesting: CGFloat { pinView.contentOpacity }
     internal var borderLayerForTesting: CALayer { pinView.borderLayerForTesting }
@@ -670,6 +776,7 @@ extension PinPanel {
     internal var clickThroughBadgeForTesting: NSView { pinView.clickThroughBadgeForTesting }
     internal var hudViewForTesting: NSView { pinView.hudViewForTesting }
     internal var hasHoverToolbarButtonForTesting: Bool { pinView.hoverToolbarControl != nil }
+    internal var hasHoverCloseButtonForTesting: Bool { pinView.hoverCloseControl != nil }
     internal var hasClickThroughBadgeForTesting: Bool { pinView.clickThroughBadge != nil }
     internal var hasHUDViewForTesting: Bool { pinView.hudView != nil }
     internal var accessibilityUpdateCountForTesting: Int { pinView.accessibilityUpdateCountForTesting }

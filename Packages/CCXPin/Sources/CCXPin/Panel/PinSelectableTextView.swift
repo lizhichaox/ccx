@@ -1,8 +1,22 @@
 import AppKit
 
+/// Scroll view hosting `PinSelectableTextView` that forwards trackpad pinch-to-zoom gestures
+/// directly to the owning `PinPanel` instead of letting `NSScrollView` absorb them.
+final class PinTextScrollView: NSScrollView {
+    weak var hostPanel: PinPanel?
+
+    override func magnify(with event: NSEvent) {
+        hostPanel?.handleMagnify(with: event)
+    }
+}
+
 /// Read-only selectable text view mounted over `.text` pins during text selection mode.
 final class PinSelectableTextView: NSTextView {
     weak var hostPanel: PinPanel?
+
+    override func magnify(with event: NSEvent) {
+        hostPanel?.handleMagnify(with: event)
+    }
 
     override func mouseDown(with event: NSEvent) {
         hostPanel?.dismissCheatSheet()
