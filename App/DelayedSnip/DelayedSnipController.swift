@@ -76,6 +76,14 @@ final class DelayedSnipController {
         duration.save(to: userDefaults)
     }
 
+    /// Reloads the default duration from `UserDefaults` (e.g. after cycling via the Snip toolbar).
+    @discardableResult
+    func reloadDefaultDurationFromDefaults() -> DelayedSnipDuration {
+        let loaded = DelayedSnipDuration.load(from: userDefaults)
+        defaultDuration = loaded
+        return loaded
+    }
+
     /// Starts (or restarts) a Delayed Snip countdown.
     ///
     /// When `duration` is supplied, it is persisted as the new `defaultDuration`.
@@ -90,7 +98,7 @@ final class DelayedSnipController {
             setDefaultDuration(duration)
             effectiveDuration = duration
         } else {
-            effectiveDuration = defaultDuration
+            effectiveDuration = reloadDefaultDurationFromDefaults()
         }
 
         replaceActiveTask(nil)

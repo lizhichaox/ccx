@@ -173,6 +173,7 @@ final class AppFileSaveCoordinator {
                             alert.alertStyle = .warning
                             alert.messageText = CCXL10n.text("Could Not Save PNG", zh: "无法保存 PNG")
                             alert.informativeText = description
+                            alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
                             alert.runModal()
                         }
                     }
@@ -603,7 +604,9 @@ final class AppFileSaveCoordinator {
             zh: "\(description)\n\n已保留录屏文件，你可以选择其他保存位置。"
         )
         alert.addButton(withTitle: CCXL10n.text("Choose Another Location…", zh: "选择其他位置…"))
-        alert.addButton(withTitle: CCXL10n.text("Discard Recording", zh: "丢弃录屏"))
+        let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard Recording", zh: "丢弃录屏"))
+        discardButton.hasDestructiveAction = true
+        alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         return alert.runModal() == .alertFirstButtonReturn
     }
 

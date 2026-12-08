@@ -31,6 +31,15 @@ enum ReleaseNotesCopy {
     static var updateBannerGitHubLink: String { CCXL10n.text("GitHub ↗", zh: "查看详情 ↗") }
     static var updateNowButton: String { CCXL10n.text("Update", zh: "更新") }
     static var restartToUpdateButton: String { CCXL10n.text("Restart", zh: "立即更新") }
+    static var retryUpdateButton: String { CCXL10n.text("Retry", zh: "重试") }
+    static var cancelDownloadButton: String { CCXL10n.text("Cancel", zh: "取消") }
+    static var verifyingTitle: String { CCXL10n.text("Verifying update…", zh: "正在校验更新…") }
+    static var installingTitle: String { CCXL10n.text("Installing update…", zh: "正在安装更新…") }
+    static var updateFailedTitle: String { CCXL10n.text("Update failed", zh: "更新失败") }
+
+    static func downloadingTitle(version: String, percent: Int) -> String {
+        CCXL10n.text("Downloading v\(version)… \(percent)%", zh: "正在下载 v\(version)… \(percent)%")
+    }
 
     static func updateBannerTitle(version: String, isReady: Bool) -> String {
         if isReady {
@@ -66,12 +75,8 @@ struct ReleaseNotesView: View {
 
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: 10) {
-                        if let banner = pendingUpdateBanner {
-                            ReleaseNotesUpdateBanner(
-                                release: banner.release,
-                                isReady: banner.isReady,
-                                onInstall: { updateManager.installAvailableUpdate() }
-                            )
+                        if shouldShowUpdateBanner {
+                            ReleaseNotesUpdateBanner(updateManager: updateManager)
                         }
 
                         if model.entries.isEmpty {
@@ -109,14 +114,12 @@ struct ReleaseNotesView: View {
         .frame(minWidth: ReleaseNotesCopy.windowWidth)
     }
 
-    private var pendingUpdateBanner: (release: AppReleaseInfo, isReady: Bool)? {
+    private var shouldShowUpdateBanner: Bool {
         switch updateManager.state {
-        case .available(let release):
-            return (release, false)
-        case .readyToInstall(let release):
-            return (release, true)
-        case .idle, .checking, .upToDate, .downloading, .verifying, .installing, .failed:
-            return nil
+        case .available, .downloading, .verifying, .readyToInstall, .installing, .failed:
+            return true
+        case .idle, .checking, .upToDate:
+            return false
         }
     }
 }
@@ -147,34 +150,39 @@ private struct ReleaseNotesHeaderBar: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text("v\(AppVersion.shortDisplay)")
-                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                .foregroundStyle(isHoveringVersion ? Color.primary : Color.secondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule()
-                        .fill(
-                            colorScheme == .dark
-                                ? Color.white.opacity(isHoveringVersion ? 0.11 : 0.065)
-                                : Color.black.opacity(isHoveringVersion ? 0.075 : 0.045)
-                        )
-                )
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(isHoveringVersion ? 0.16 : 0.09), lineWidth: 0.75)
-                )
-                .fixedSize()
-                .onHover { isHoveringVersion = $0 }
-                .help(CCXL10n.text("Right-click to copy version", zh: "右键拷贝版本号"))
-                .accessibilityAction(named: Text(SettingsCopy.copyVersionMenuTitle)) {
+            Button {
+                onCopyVersion(versionString)
+            } label: {
+                Text("v\(AppVersion.shortDisplay)")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                    .foregroundStyle(isHoveringVersion ? Color.primary : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        Capsule()
+                            .fill(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(isHoveringVersion ? 0.11 : 0.065)
+                                    : Color.black.opacity(isHoveringVersion ? 0.075 : 0.045)
+                            )
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(isHoveringVersion ? 0.16 : 0.09), lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .onHover { isHoveringVersion = $0 }
+            .help(CCXL10n.text("Click to copy version", zh: "点击拷贝版本号"))
+            .accessibilityLabel(CCXL10n.text("Version \(AppVersion.shortDisplay)", zh: "版本 \(AppVersion.shortDisplay)"))
+            .accessibilityHint(CCXL10n.text("Click to copy version string", zh: "点击拷贝版本号"))
+            .contextMenu {
+                Button(SettingsCopy.copyVersionMenuTitle) {
                     onCopyVersion(versionString)
                 }
-                .contextMenu {
-                    Button(SettingsCopy.copyVersionMenuTitle) {
-                        onCopyVersion(versionString)
-                    }
-                }
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 26)
@@ -216,13 +224,136 @@ private struct ReleaseNotesFooterBar: View {
 // MARK: - Optional Available-Update Banner
 
 private struct ReleaseNotesUpdateBanner: View {
-    let release: AppReleaseInfo
-    let isReady: Bool
-    let onInstall: () -> Void
+    @ObservedObject var updateManager: AppUpdateManager
 
     @Environment(\.colorScheme) private var colorScheme
 
+    private var palette: CCXBadgePalette {
+        switch updateManager.state {
+        case .available, .readyToInstall: .green
+        case .downloading, .verifying, .installing: .blue
+        case .failed: .orange
+        case .idle, .checking, .upToDate: .blue
+        }
+    }
+
     var body: some View {
+        Group {
+            switch updateManager.state {
+            case .available(let release):
+                actionRow(release: release, isReady: false)
+
+            case .readyToInstall(let release):
+                actionRow(release: release, isReady: true)
+
+            case .downloading(let release, let progress):
+                let pct = Int((progress * 100).rounded())
+                HStack(spacing: 9) {
+                    CCXIconBadge(
+                        symbol: "arrow.down.circle.fill",
+                        palette: .blue,
+                        size: 24,
+                        cornerRadius: 6.5,
+                        symbolSize: 12
+                    )
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(ReleaseNotesCopy.downloadingTitle(version: release.version.description, percent: pct))
+                            .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+
+                        ProgressView(value: progress)
+                            .progressViewStyle(.linear)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button(ReleaseNotesCopy.cancelDownloadButton) {
+                        updateManager.cancelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+
+            case .verifying:
+                HStack(spacing: 9) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(ReleaseNotesCopy.verifyingTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+
+            case .installing:
+                HStack(spacing: 9) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(ReleaseNotesCopy.installingTitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+
+            case .failed(let message, let release):
+                HStack(spacing: 9) {
+                    CCXIconBadge(
+                        symbol: "exclamationmark.triangle.fill",
+                        palette: .orange,
+                        size: 24,
+                        cornerRadius: 6.5,
+                        symbolSize: 12
+                    )
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(ReleaseNotesCopy.updateFailedTitle)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(CCXBadgePalette.orange.labelColor(for: colorScheme))
+                            .lineLimit(1)
+
+                        Text(message)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            NSWorkspace.shared.open(release?.releaseURL ?? AppUpdateURLPolicy.releasesPageURL)
+                        } label: {
+                            Text(ReleaseNotesCopy.updateBannerGitHubLink)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .pointerStyle(.link)
+                        .fixedSize()
+
+                        Button(ReleaseNotesCopy.retryUpdateButton) {
+                            updateManager.installAvailableUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                }
+
+            case .idle, .checking, .upToDate:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(palette.accentColor.opacity(colorScheme == .dark ? 0.10 : 0.06))
+        .ccxSettingsCard(cornerRadius: 12)
+    }
+
+    private func actionRow(release: AppReleaseInfo, isReady: Bool) -> some View {
         HStack(spacing: 9) {
             CCXIconBadge(
                 symbol: "arrow.down.circle.fill",
@@ -259,18 +390,15 @@ private struct ReleaseNotesUpdateBanner: View {
                 .fixedSize()
 
                 Button(
-                    isReady ? ReleaseNotesCopy.restartToUpdateButton : ReleaseNotesCopy.updateNowButton,
-                    action: onInstall
-                )
+                    isReady ? ReleaseNotesCopy.restartToUpdateButton : ReleaseNotesCopy.updateNowButton
+                ) {
+                    updateManager.installAvailableUpdate()
+                }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .fixedSize()
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(CCXBadgePalette.green.accentColor.opacity(colorScheme == .dark ? 0.10 : 0.06))
-        .ccxSettingsCard(cornerRadius: 12)
     }
 }
 

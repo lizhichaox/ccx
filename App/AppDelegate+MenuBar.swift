@@ -53,7 +53,7 @@ extension AppDelegate {
         case .pinned:
             break
         case .allAlreadyPinned:
-            toast.show(CCXL10n.text("All Images Already Pinned", zh: "所有图片均已贴图"), symbolName: "checkmark.circle")
+            toast.show(CCXL10n.text("All Items Already Pinned", zh: "全部内容均已贴图"), symbolName: "checkmark.circle")
         case .nothingAvailable:
             toast.show(CCXL10n.text("Nothing to Pin", zh: "剪贴板无可贴图内容"), symbolName: "exclamationmark.circle")
         }
@@ -264,8 +264,111 @@ extension AppDelegate {
         pinManager.refreshLocalization()
     }
 
+    func showTerminationBlockedToast() {
+        if activityArbiter.isActive(.savePanel) || fileSaveCoordinator.isPresentingSavePanel {
+            if fileSaveCoordinator.focusActiveSavePanelIfPresent() {
+                toast.show(
+                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
+                    symbolName: "square.and.arrow.down"
+                )
+            } else {
+                toast.show(
+                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                    symbolName: "square.and.arrow.down"
+                )
+            }
+        } else if activityArbiter.isActive(.backgroundExport) {
+            toast.show(
+                CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
+                symbolName: "square.and.arrow.down"
+            )
+        } else if activityArbiter.isActive(.scrollCapture) {
+            toast.show(
+                CCXL10n.text("Finish Scroll Capture First", zh: "请先完成当前长截屏"),
+                symbolName: "scroll"
+            )
+        } else if recordingCoordinator.phase == .finalizing {
+            toast.show(
+                CCXL10n.text("Finishing Recording… Try Again Soon", zh: "正在生成录屏，请稍后再试"),
+                symbolName: "hourglass"
+            )
+        } else if activityArbiter.isActive(.recordingSession) {
+            toast.show(
+                CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
+                symbolName: "record.circle.fill"
+            )
+        } else {
+            toast.show(
+                CCXL10n.text("Finish Active Task First", zh: "请先完成当前操作"),
+                symbolName: "hourglass"
+            )
+        }
+    }
+
+    func notifyBlockedByRecordingSession() {
+        switch recordingCoordinator.phase {
+        case .completed:
+            recordingCoordinator.focusCompletedHUDIfPresent()
+            toast.show(
+                CCXL10n.text("Save or Discard Recording First", zh: "请先保存或丢弃当前录屏"),
+                symbolName: "record.circle.fill"
+            )
+        case .finalizing:
+            toast.show(
+                CCXL10n.text("Finishing Recording… Try Again Soon", zh: "正在生成录屏，请稍后再试"),
+                symbolName: "hourglass"
+            )
+        default:
+            toast.show(
+                CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
+                symbolName: "record.circle.fill"
+            )
+        }
+    }
+
+    func pinImageOrNotify(
+        _ image: CGImage,
+        scale: CGFloat,
+        at screenRect: CGRect?,
+        contentIdentity: PinContentIdentity
+    ) {
+        let alreadyPinned = pinManager.existingPanel(matching: contentIdentity) != nil
+        if !pinManager.pin(content: .image(image, scale: scale), at: screenRect, contentIdentity: contentIdentity),
+           !alreadyPinned,
+           pinManager.pinCount >= PinManager.maxActivePins {
+            toast.show(
+                CCXL10n.text("Pin Limit Reached", zh: "贴图数量已达上限"),
+                symbolName: "exclamationmark.circle"
+            )
+        }
+    }
+
+    func clearAllHistoryFromSettings() {
+        let clearedClipboard = clipboardStore.ownsCurrentPasteboardContent
+        clipboardStore.clearHistoryAndOwnedClipboard()
+        pinManager.clearClosedPinHistory()
+        snipCoordinator.purgeCachedResources()
+        let hasActiveRecordingOrExport = activityArbiter.isActive(.recordingSession)
+            || activityArbiter.isActive(.savePanel)
+            || activityArbiter.isActive(.backgroundExport)
+        if !recordingCoordinator.isSessionActive && !hasActiveRecordingOrExport {
+            RecordingCoordinator.cleanupTemporaryRecordings(olderThan: 0)
+        }
+        fileSaveCoordinator.scheduleClearPasteboardRecordings()
+        menuBarController?.refresh()
+        settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
+        settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+        toast.show(
+            clearedClipboard
+                ? CCXL10n.text("History & Clipboard Cleared", zh: "已清空记录与剪贴板")
+                : CCXL10n.text("Snip History Cleared", zh: "已清空截屏记录"),
+            symbolName: "trash"
+        )
+    }
+
     func showSettings(anchoredTo anchorRect: NSRect? = nil) {
         recordingCoordinator.cancelIfInReadyPhase()
+        _ = delayedSnipController.reloadDefaultDurationFromDefaults()
         let hasClearable = hasClearableCCXHistory
         let recordingsFolderPath = fileSaveCoordinator.currentRecordingsFolderDisplayPath()
         let isCustomRecordingsFolder = fileSaveCoordinator.isUsingCustomRecordingsFolder
@@ -339,15 +442,7 @@ extension AppDelegate {
                     )
                 },
                 onClearHistory: { [weak self] in
-                    guard let self else { return }
-                    let clearedClipboard = self.clipboardStore.ownsCurrentPasteboardContent
-                    self.menuBarRequestedClearHistory()
-                    self.toast.show(
-                        clearedClipboard
-                            ? CCXL10n.text("History & Clipboard Cleared", zh: "已清空记录与剪贴板")
-                            : CCXL10n.text("Snip History Cleared", zh: "已清空截屏记录"),
-                        symbolName: "trash"
-                    )
+                    self?.clearAllHistoryFromSettings()
                 },
                 onChangeLanguage: { [weak self] preference in
                     self?.applyLanguagePreference(preference)
@@ -398,6 +493,10 @@ extension AppDelegate {
 
 extension AppDelegate: MenuBarControllerDelegate {
     func menuBarRequestedSnip() {
+        if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
+            recordingCoordinator.switchToSnip()
+            return
+        }
         scheduleDelayedLaunch(milliseconds: 120) { [weak self] in
             self?.startSnip()
         }
@@ -449,13 +548,12 @@ extension AppDelegate: MenuBarControllerDelegate {
         menuBarController?.refresh()
         settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+        toast.show(CCXL10n.text("Clipboard Cleared", zh: "已清空剪贴板"), symbolName: "trash")
     }
 
     func menuBarRequestedPinHistoryEntry(_ entry: SnipHistoryEntry) {
         guard clipboardStore.history.contains(where: { $0.id == entry.id }) else { return }
-        if !pinManager.pin(content: .image(entry.image, scale: entry.scale), at: nil, contentIdentity: entry.pinIdentity) {
-            toast.show(CCXL10n.text("Already Pinned", zh: "已贴图"), symbolName: "pin.fill")
-        }
+        pinImageOrNotify(entry.image, scale: entry.scale, at: nil, contentIdentity: entry.pinIdentity)
     }
 
     func menuBarRequestedCopyHistoryEntry(_ entry: SnipHistoryEntry) {
@@ -477,19 +575,12 @@ extension AppDelegate: MenuBarControllerDelegate {
     }
 
     func menuBarRequestedClearHistory() {
-        clipboardStore.clearHistoryAndOwnedClipboard()
-        pinManager.clearClosedPinHistory()
+        clipboardStore.clearHistory()
         snipCoordinator.purgeCachedResources()
-        let hasActiveRecordingOrExport = activityArbiter.isActive(.recordingSession)
-            || activityArbiter.isActive(.savePanel)
-            || activityArbiter.isActive(.backgroundExport)
-        if !recordingCoordinator.isSessionActive && !hasActiveRecordingOrExport {
-            RecordingCoordinator.cleanupTemporaryRecordings(olderThan: 0)
-        }
-        fileSaveCoordinator.scheduleClearPasteboardRecordings()
         menuBarController?.refresh()
         settingsController?.updateHasClearableHistory(hasClearableCCXHistory)
         settingsController?.refreshResourceUsage(scheduleFollowUp: true)
+        toast.show(CCXL10n.text("Recent Snips Cleared", zh: "已清空最近截屏"), symbolName: "trash")
     }
 
     func menuBarRequestedToggleAllPins() {

@@ -303,4 +303,23 @@ final class AppDelayedSnipTests: XCTestCase {
         controller.cancel(notify: false)
         XCTAssertNil(controller.pendingInitialSelection)
     }
+
+    func testStartWithNilDurationReloadsExternalUserDefaultsChange() {
+        let (defaults, suiteName) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let controller = DelayedSnipController(
+            userDefaults: defaults,
+            tickNanoseconds: 100_000_000,
+            postHideDelayNanoseconds: 10_000_000
+        )
+        defer { controller.cancel(notify: false) }
+
+        XCTAssertEqual(controller.defaultDuration, .threeSeconds)
+        // Simulate Smart Snip toolbar cycling duration directly into UserDefaults.
+        DelayedSnipDuration.tenSeconds.save(to: defaults)
+        controller.start(duration: nil)
+        XCTAssertEqual(controller.defaultDuration, .tenSeconds)
+        XCTAssertEqual(controller.remainingSeconds, 10)
+    }
 }

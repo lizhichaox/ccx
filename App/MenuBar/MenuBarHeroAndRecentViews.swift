@@ -710,8 +710,8 @@ private struct RecentSnipThumbnail: View {
         .frame(width: 60.5, height: 38)
         .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .help(CCXL10n.text(
-            "\(entry.pixelWidth) × \(entry.pixelHeight) · \(ageLabel) · \(isPinned ? "Already pinned" : "Click to pin · Right-click for more")",
-            zh: "\(entry.pixelWidth) × \(entry.pixelHeight) · \(ageLabel) · \(isPinned ? "已贴图" : "点击贴图 · 右键更多操作")"
+            "\(entry.pixelWidth) × \(entry.pixelHeight) · \(ageLabel) · \(isPinned ? "Click to reveal · Right-click for more" : "Click to pin · Right-click for more")",
+            zh: "\(entry.pixelWidth) × \(entry.pixelHeight) · \(ageLabel) · \(isPinned ? "点击显示 · 右键更多操作" : "点击贴图 · 右键更多操作")"
         ))
         .accessibilityLabel(CCXL10n.text(
             "Recent snip \(entry.pixelWidth) by \(entry.pixelHeight), \(ageLabel), \(isPinned ? "already pinned" : "not pinned")",
@@ -727,11 +727,10 @@ private struct RecentSnipThumbnail: View {
         .contextMenu {
             Button(
                 isPinned
-                    ? CCXL10n.text("Already Pinned", zh: "已贴图")
+                    ? CCXL10n.text("Reveal Pin", zh: "显示贴图")
                     : CCXL10n.text("Pin to Screen", zh: "悬浮贴图"),
                 action: onPin
             )
-            .disabled(isPinned)
 
             Button(CCXL10n.text("Copy Image", zh: "拷贝图片"), action: onCopy)
             Button(CCXL10n.text("Recognize Text (OCR)", zh: "识别文字 (OCR)"), action: onOCR)

@@ -560,11 +560,19 @@ private struct ScreenRecordingSettingRow: View {
                         .disabled(isChecking || isResetting)
                         .fixedSize()
                     if showRelaunch {
-                        Button(SettingsCopy.relaunchButton, action: onRelaunch)
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.mini)
-                            .disabled(isResetting)
-                            .fixedSize()
+                        if showReset {
+                            Button(SettingsCopy.relaunchButton, action: onRelaunch)
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(isResetting)
+                                .fixedSize()
+                        } else {
+                            Button(SettingsCopy.relaunchButton, action: onRelaunch)
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                                .disabled(isResetting)
+                                .fixedSize()
+                        }
                     }
                 }
                 .padding(.leading, 43)

@@ -298,6 +298,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         snipCoordinator.onScrollCaptureStateChanged = { [weak self] active in
             self?.activityArbiter.setCondition(.scrollCapture, active: active)
         }
+        snipCoordinator.onDelayedSnipDurationChanged = { [weak self] duration in
+            self?.applyDelayedSnipDuration(duration)
+        }
 
         let observer = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -492,6 +495,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recordingCoordinator.stopActiveRecording()
             } else if case .countdown = recordingCoordinator.phase {
                 recordingCoordinator.cancelActiveSession()
+            } else if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
+                recordingCoordinator.startRecordingIfReady()
             } else {
                 startRecordSelection()
             }
@@ -539,47 +544,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || pinManager.canReopenClosedPin
     }
 
-    func showTerminationBlockedToast() {
-        if activityArbiter.isActive(.savePanel) || fileSaveCoordinator.isPresentingSavePanel {
-            if fileSaveCoordinator.focusActiveSavePanelIfPresent() {
-                toast.show(
-                    CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
-                    symbolName: "square.and.arrow.down"
-                )
-            } else {
-                toast.show(
-                    CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
-                    symbolName: "square.and.arrow.down"
-                )
-            }
-        } else if activityArbiter.isActive(.backgroundExport) {
-            toast.show(
-                CCXL10n.text("Saving File — Please Wait", zh: "正在保存文件，请稍候"),
-                symbolName: "square.and.arrow.down"
-            )
-        } else if activityArbiter.isActive(.scrollCapture) {
-            toast.show(
-                CCXL10n.text("Finish Scroll Capture First", zh: "请先完成当前长截屏"),
-                symbolName: "scroll"
-            )
-        } else if recordingCoordinator.phase == .finalizing {
-            toast.show(
-                CCXL10n.text("Finishing Recording… Try Again Soon", zh: "正在生成录屏，请稍后再试"),
-                symbolName: "hourglass"
-            )
-        } else if activityArbiter.isActive(.recordingSession) {
-            toast.show(
-                CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
-                symbolName: "record.circle.fill"
-            )
-        } else {
-            toast.show(
-                CCXL10n.text("Finish Active Task First", zh: "请先完成当前操作"),
-                symbolName: "hourglass"
-            )
-        }
-    }
-
     func prepareForCaptureSession() -> Bool {
         pendingLaunchTask?.cancel()
         pendingLaunchTask = nil
@@ -593,14 +557,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return false
         }
+        if activityArbiter.isActive(.scrollCapture) {
+            toast.show(
+                CCXL10n.text("Finish Scroll Capture First", zh: "请先完成当前长截屏"),
+                symbolName: "scroll"
+            )
+            return false
+        }
         if snipCoordinator.isSessionActive {
             return false
         }
+        recordingCoordinator.cancelIfInReadyPhase()
         if recordingCoordinator.isSessionActive {
-            toast.show(
-                CCXL10n.text("Finish Active Recording First", zh: "请先结束当前录屏"),
-                symbolName: "record.circle.fill"
-            )
+            notifyBlockedByRecordingSession()
             return false
         }
 
@@ -646,9 +615,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .pin(let result):
             let entry = record(result)
             let identity = entry?.pinIdentity ?? .image(ImageFingerprint(image: result.image))
-            if !pinManager.pin(content: .image(result.image, scale: result.scale), at: result.screenRect, contentIdentity: identity) {
-                toast.show(CCXL10n.text("Already Pinned", zh: "已贴图"), symbolName: "pin.fill")
-            }
+            pinImageOrNotify(result.image, scale: result.scale, at: result.screenRect, contentIdentity: identity)
         case .copy(let result):
             clipboardStore.recordAndCopyImage(result.image, scale: result.scale, screenRect: result.screenRect)
             toast.show(CCXL10n.text("Copied to Clipboard", zh: "已拷贝到剪贴板"))

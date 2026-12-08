@@ -148,8 +148,8 @@ enum SettingsCopy {
     static var delayedSnipCountdownLabel: String { CCXL10n.text("Countdown", zh: "倒计时") }
     static var delayedSnipCountdownTooltip: String {
         CCXL10n.text(
-            "Default delay when triggered by shortcut",
-            zh: "使用快捷键触发时的默认倒计时"
+            "Default countdown for Delayed Snip",
+            zh: "延迟截屏的默认倒计时"
         )
     }
 

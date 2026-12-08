@@ -131,7 +131,7 @@ final class ToastHUD {
         iconView.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
         iconView.contentTintColor = Self.symbolTintColor(for: symbolName)
 
-        let isWarning = symbolName.hasPrefix("exclamationmark.")
+        let isWarning = Self.isWarningSymbol(symbolName)
         present(message: message, isWarning: isWarning)
 
         let holdDuration = Self.holdDuration(for: message, isWarning: isWarning)
@@ -223,11 +223,34 @@ final class ToastHUD {
 
     var isShowingProgressForTesting: Bool { isShowingProgress }
 
-    private static func holdDuration(for message: String, isWarning: Bool) -> TimeInterval {
-        if isWarning || message.count >= 30 {
+    internal static func isWarningSymbol(_ symbolName: String) -> Bool {
+        symbolName.hasPrefix("exclamationmark.")
+            || symbolName == "mic.slash"
+            || symbolName == "display.trianglebadge.exclamationmark"
+    }
+
+    /// Weights CJK/wide scalars at ~2x so Simplified Chinese notices receive comparable
+    /// on-screen reading time to equivalent English notices.
+    internal static func effectiveReadingLength(for message: String) -> Int {
+        var length = 0
+        for scalar in message.unicodeScalars {
+            let v = scalar.value
+            let isWide = (0x2E80...0x9FFF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xFE30...0xFE4F).contains(v)
+                || (0xFF00...0xFFEF).contains(v)
+                || (0x20000...0x2FA1F).contains(v)
+            length += isWide ? 2 : 1
+        }
+        return length
+    }
+
+    internal static func holdDuration(for message: String, isWarning: Bool) -> TimeInterval {
+        let readingLength = effectiveReadingLength(for: message)
+        if isWarning || readingLength >= 30 {
             return extendedHoldDuration
         }
-        if message.count >= 20 {
+        if readingLength >= 20 {
             return mediumHoldDuration
         }
         return shortHoldDuration
@@ -237,7 +260,7 @@ final class ToastHUD {
         if symbolName.hasPrefix("checkmark.") {
             return NSColor(srgbRed: 0.30, green: 0.86, blue: 0.50, alpha: 1)
         }
-        if symbolName.hasPrefix("exclamationmark.") {
+        if isWarningSymbol(symbolName) {
             return NSColor(srgbRed: 1.00, green: 0.72, blue: 0.28, alpha: 1)
         }
         if symbolName.hasPrefix("record.circle") {
@@ -250,6 +273,7 @@ final class ToastHUD {
             return NSColor(srgbRed: 1.00, green: 0.70, blue: 0.28, alpha: 1)
         }
         if symbolName == "text.viewfinder"
+            || symbolName == "qrcode.viewfinder"
             || symbolName == "keyboard"
             || symbolName == "square.and.arrow.down"
             || symbolName == "doc.on.doc"

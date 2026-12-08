@@ -79,4 +79,53 @@ final class AppReleaseNotesTests: XCTestCase {
             }
         }
     }
+
+    func testToastHUDWeightsCJKReadingDurationAndRecognizesWarningSymbols() {
+        XCTAssertTrue(ToastHUD.isWarningSymbol("exclamationmark.triangle"))
+        XCTAssertTrue(ToastHUD.isWarningSymbol("mic.slash"))
+        XCTAssertTrue(ToastHUD.isWarningSymbol("display.trianglebadge.exclamationmark"))
+        XCTAssertFalse(ToastHUD.isWarningSymbol("checkmark.circle.fill"))
+
+        let zhClickThrough = "已开启穿透，可在菜单栏解除" // 13 CJK chars => readingLength 26 => medium (1.75s), not short (1.15s)
+        XCTAssertEqual(ToastHUD.effectiveReadingLength(for: zhClickThrough), 26)
+        XCTAssertGreaterThan(ToastHUD.holdDuration(for: zhClickThrough, isWarning: false), 1.5)
+
+        let zhMicOff = "系统设置已禁用麦克风，将无麦录制" // 16 CJK chars => readingLength 32 => extended (2.30s)
+        XCTAssertGreaterThanOrEqual(ToastHUD.holdDuration(for: zhMicOff, isWarning: false), 2.3)
+        XCTAssertGreaterThanOrEqual(ToastHUD.holdDuration(for: "短提示", isWarning: true), 2.3)
+    }
+
+    func testDismissibleWindowHandlesCmdQUnlessSuppressed() throws {
+        let window = DismissibleWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        var terminateCount = 0
+        window.terminateHandler = { terminateCount += 1 }
+
+        let cmdQ = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: .command,
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "q",
+            charactersIgnoringModifiers: "q",
+            isARepeat: false,
+            keyCode: 12
+        ))
+
+        XCTAssertTrue(window.performKeyEquivalent(with: cmdQ))
+        XCTAssertEqual(terminateCount, 1)
+
+        window.suppressDismissKeyEquivalents = true
+        XCTAssertFalse(window.performKeyEquivalent(with: cmdQ))
+        XCTAssertEqual(terminateCount, 1)
+    }
 }

@@ -231,7 +231,7 @@ private struct PermissionsStepView: View {
                     title: OnboardingCopy.screenRecordingTitle,
                     detail: OnboardingCopy.screenRecordingDetail,
                     granted: model.status.screenRecording,
-                    prominentAction: true,
+                    prominentAction: !flow.requestedScreenRecording && !model.mayHaveStaleScreenRecordingGrant,
                     isDisabled: model.isCheckingScreenRecording || model.isResettingScreenRecording
                 ) {
                     flow.requestedScreenRecording = true
@@ -392,11 +392,19 @@ private struct ScreenRecordingHintStrip: View {
                 .fixedSize()
 
             if showRelaunch {
-                Button(OnboardingCopy.relaunchButton, action: onRelaunch)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isResetting)
-                    .fixedSize()
+                if showReset {
+                    Button(OnboardingCopy.relaunchButton, action: onRelaunch)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+                        .fixedSize()
+                } else {
+                    Button(OnboardingCopy.relaunchButton, action: onRelaunch)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+                        .fixedSize()
+                }
             }
         }
         .padding(.horizontal, 10)
@@ -545,11 +553,7 @@ private struct OnboardingFooterBar: View {
                         .fixedSize()
 
                     case .permissions:
-                        if !model.status.screenRecording && flow.requestedScreenRecording {
-                            Button(OnboardingCopy.relaunchButton, action: onRelaunch)
-                                .buttonStyle(.borderedProminent)
-                                .fixedSize()
-                        } else if model.status.screenRecording {
+                        if model.status.screenRecording {
                             Button(OnboardingCopy.continueButton) {
                                 withAnimation(OnboardingFlowState.springAnimation) {
                                     flow.step = .ready
