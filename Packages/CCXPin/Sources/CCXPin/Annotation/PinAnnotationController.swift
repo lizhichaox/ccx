@@ -175,6 +175,12 @@ final class PinAnnotationController: NSObject {
         toolbar.onSizeEditingStateChanged = { [weak self] editing in
             self?.handleSliderSizeEditingStateChanged(editing)
         }
+        toolbar.onScrollWheel = { [weak self, weak panel] event in
+            guard let self, let panel else { return }
+            let isOpacityModifier = event.modifierFlags.contains(.option) || event.modifierFlags.contains(.control)
+            guard !isOpacityModifier, !panel.shouldSuppressScrollDuringMagnify() else { return }
+            _ = self.handleScrollThickness(event, on: panel)
+        }
         toolbar.onDragMoved = { [weak self, weak panel] topLeft in
             guard let self, let panel else { return }
             self.moveToolbar(toProposedTopLeft: topLeft, relativeTo: panel)
@@ -305,6 +311,7 @@ final class PinAnnotationController: NSObject {
             toolbar.onStyleChanged = nil
             toolbar.onSizeChanged = nil
             toolbar.onSizeEditingStateChanged = nil
+            toolbar.onScrollWheel = nil
             toolbar.onDragMoved = nil
             toolbar.onDragStateChanged = nil
             toolbar.onResetPosition = nil
@@ -489,6 +496,9 @@ final class PinAnnotationController: NSObject {
     func bakedImage(baseSize: CGSize) -> CGImage? {
         if isEditingText, let hostContentView {
             commitInlineTextEditor(in: hostContentView, baseSize: baseSize, on: hostPanel)
+            if let hostPanel {
+                repositionToolbar(for: hostPanel)
+            }
         }
         guard let image = ensureLiveBaseImage() else { return nil }
         guard !document.items.isEmpty else { return image }
@@ -666,6 +676,9 @@ final class PinAnnotationController: NSObject {
             break
         case .cancel:
             requestCancelSession(on: panel)
+        case .closePin:
+            guard !isDiscardConfirmationInFlight else { return }
+            onToolbarAction?(.closePin)
         case .ocr, .done, .copy, .save:
             onToolbarAction?(action)
         }
@@ -686,18 +699,6 @@ final class PinAnnotationController: NSObject {
         )
     }
 
-    func selectOrToggleTool(_ tool: AnnotationTool, on panel: PinPanel?) {
-        if let hostContentView, isEditingText {
-            commitInlineTextEditor(
-                in: hostContentView,
-                baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero,
-                on: panel ?? hostPanel
-            )
-        }
-        let target: AnnotationTool = (tool != .select && activeTool == tool) ? .select : tool
-        setActiveTool(target, on: panel)
-    }
-
     func setActiveTool(_ tool: AnnotationTool, on panel: PinPanel?) {
         guard activeTool != tool else { return }
         activeTool = tool
@@ -710,75 +711,6 @@ final class PinAnnotationController: NSObject {
             repositionToolbar(for: panel)
             refreshCursorAtLastMousePoint(for: panel)
         }
-    }
-
-    private func applyStyle(_ style: AnnotationStyle, on panel: PinPanel?) {
-        undoCoalescer.resetScroll()
-        currentStyle = style
-        onStyleUpdated?(style)
-        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
-            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
-        } else {
-            document.updateSelectedStyle { $0 = style }
-        }
-        onNeedRedraw?(nil)
-        if let panel {
-            repositionToolbar(for: panel)
-            refreshCursorAtLastMousePoint(for: panel)
-        }
-    }
-
-    private func handleSliderSizeEditingStateChanged(_ editing: Bool) {
-        undoCoalescer.setSliderEditing(editing, selectedItemID: document.selectedID)
-    }
-
-    private func handleToolbarSizeChanged(_ size: StrokeSize, on panel: PinPanel?) {
-        let targetID = document.selectedID
-        let shouldRecordUndo = undoCoalescer.shouldRecordUndoForSliderChange(
-            selectedItemID: targetID,
-            isEditingText: isEditingText
-        )
-        let mutated = applyStrokeSize(size, recordUndo: shouldRecordUndo, showHUD: false, on: panel)
-        undoCoalescer.recordSliderChange(selectedItemID: targetID, didMutate: mutated)
-    }
-
-    @discardableResult
-    func applyStrokeSize(
-        _ size: StrokeSize,
-        recordUndo: Bool,
-        showHUD: Bool,
-        on panel: PinPanel?
-    ) -> Bool {
-        currentStyle.size = size
-        onStyleUpdated?(currentStyle)
-
-        let mutatedSelected: Bool
-        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
-            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
-            mutatedSelected = false
-        } else {
-            mutatedSelected = document.updateSelectedStyle(recordUndo: recordUndo) { $0.size = size }
-        }
-
-        if showHUD {
-            let selectedItem = document.selectedItem
-            let effectiveTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
-            let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
-            onShowHUD?(effectiveTool.formattedSizeHUDLabel(for: size, mosaicMode: effectiveStyle.mosaicMode))
-        }
-
-        onNeedRedraw?(nil)
-        if let panel {
-            syncToolbar(on: panel)
-            refreshCursorAtLastMousePoint(for: panel)
-        }
-        return mutatedSelected
-    }
-
-    func setSelectedAnnotationID(_ id: UUID?, on panel: PinPanel?) {
-        guard document.selectedID != id else { return }
-        document.selectedID = id
-        undoCoalescer.resetAll()
     }
 
     private static func visibleFrame(for panel: PinPanel) -> CGRect {

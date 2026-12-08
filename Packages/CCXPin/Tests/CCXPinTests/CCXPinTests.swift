@@ -3297,7 +3297,7 @@ final class PinPanelAndManagerTests: XCTestCase {
         XCTAssertTrue(panel.isToolbarVisible)
         XCTAssertEqual(panel.annotationDocumentForTesting?.items.count, 1)
 
-        // Toolbar X (.cancel) also asks confirmation and keeps editing when declined.
+        // Session cancel (.cancel) also asks confirmation and keeps editing when declined.
         panel.toolbarViewForTesting?.onAction?(.cancel)
         XCTAssertEqual(confirmCalls, 2)
         XCTAssertTrue(panel.isToolbarVisible)
@@ -3484,7 +3484,9 @@ final class PinPanelAndManagerTests: XCTestCase {
         ) else {
             return
         }
+        cgEvent.flags = []
         cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        cgEvent.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
         if let directionInvertedField = CGEventField(rawValue: 137) {
             cgEvent.setIntegerValueField(directionInvertedField, value: 1)
         }

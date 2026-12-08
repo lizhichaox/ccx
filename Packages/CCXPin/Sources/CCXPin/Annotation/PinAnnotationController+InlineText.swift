@@ -86,11 +86,16 @@ extension PinAnnotationController: NSTextFieldDelegate {
         let zoomY = (canvasBounds.height > 0 && contentView.bounds.height.isFinite)
             ? contentView.bounds.height / canvasBounds.height
             : 1
+        let luminance = 0.299 * style.color.r + 0.587 * style.color.g + 0.114 * style.color.b
+        let isDarkInk = luminance < 0.2
         let field = NSTextField(frame: .zero)
+        field.appearance = NSAppearance(named: isDarkInk ? .aqua : .darkAqua)
         field.isBordered = false
         field.isBezeled = false
         field.drawsBackground = true
-        field.backgroundColor = NSColor.black.withAlphaComponent(0.38)
+        field.backgroundColor = isDarkInk
+            ? NSColor.white.withAlphaComponent(0.76)
+            : NSColor.black.withAlphaComponent(0.38)
         field.focusRingType = .none
         field.usesSingleLineMode = false
         field.lineBreakMode = .byWordWrapping
@@ -150,9 +155,11 @@ extension PinAnnotationController: NSTextFieldDelegate {
 
         if styleChanged {
             let luminance = 0.299 * currentStyle.color.r + 0.587 * currentStyle.color.g + 0.114 * currentStyle.color.b
-            let backdropColor = luminance < 0.2
+            let isDarkInk = luminance < 0.2
+            let backdropColor = isDarkInk
                 ? NSColor.white.withAlphaComponent(0.76)
                 : NSColor.black.withAlphaComponent(0.38)
+            field.appearance = NSAppearance(named: isDarkInk ? .aqua : .darkAqua)
             field.font = scaledFont
             field.textColor = textColor
             field.backgroundColor = backdropColor

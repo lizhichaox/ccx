@@ -8,6 +8,14 @@ final class PinTextScrollView: NSScrollView {
     override func magnify(with event: NSEvent) {
         hostPanel?.handleMagnify(with: event)
     }
+
+    override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.control) {
+            hostPanel?.handleScrollWheel(with: event)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
 }
 
 /// Read-only selectable text view mounted over `.text` pins during text selection mode.
@@ -39,6 +47,10 @@ final class PinSelectableTextView: NSTextView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if hostPanel?.cheatSheetPanel != nil {
+            hostPanel?.keyDown(with: event)
+            return
+        }
         let flags = event.modifierFlags
             .intersection(.deviceIndependentFlagsMask)
             .subtracting([.capsLock, .numericPad, .function])

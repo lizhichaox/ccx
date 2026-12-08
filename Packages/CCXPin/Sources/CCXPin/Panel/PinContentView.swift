@@ -141,12 +141,6 @@ final class PinContentView: NSView {
     }
 
     func refreshLocalization() {
-        setAccessibilityHelp(
-            CCXL10n.text(
-                "Drag to move, scroll to zoom, double-click to annotate, right-click for options",
-                zh: "拖动移动，滚轮缩放，双击标注，右键打开选项"
-            )
-        )
         hoverToolbarControl?.updateLocalization()
         hoverCloseControl?.updateLocalization()
         syncVisualState(syncAuxiliaryLayout: true)
@@ -497,10 +491,15 @@ final class PinContentView: NSView {
         accessibilityUpdateCountForTesting += 1
 
         let baseLabel: String
+        let helpText: String
         switch panel.content {
         case .image:
             setAccessibilityRole(.image)
             baseLabel = CCXL10n.text("Pinned image", zh: "贴图图片")
+            helpText = CCXL10n.text(
+                "Drag to move, scroll to zoom, double-click to annotate, right-click for options",
+                zh: "拖动移动，滚轮缩放，双击标注，右键打开选项"
+            )
         case let .text(text):
             setAccessibilityRole(.staticText)
             let preview: String
@@ -514,9 +513,20 @@ final class PinContentView: NSView {
             baseLabel = preview.isEmpty
                 ? CCXL10n.text("Pinned text", zh: "贴图文本")
                 : CCXL10n.text("Pinned text: \(preview)", zh: "贴图文本：\(preview)")
+            helpText = CCXL10n.text(
+                "Drag to move, scroll to zoom, double-click to toggle thumbnail, right-click for options",
+                zh: "拖动移动，滚轮缩放，双击切换缩略图，右键打开选项"
+            )
         case let .color(sample):
             setAccessibilityRole(.colorWell)
             baseLabel = CCXL10n.text("Pinned color \(sample.hexString)", zh: "贴图颜色 \(sample.hexString)")
+            helpText = CCXL10n.text(
+                "Drag to move, scroll to zoom, double-click to toggle thumbnail, right-click for options",
+                zh: "拖动移动，滚轮缩放，双击切换缩略图，右键打开选项"
+            )
+        }
+        if accessibilityHelp() != helpText {
+            setAccessibilityHelp(helpText)
         }
         var qualifiers: [String] = []
         if panel.state.isClickThrough { qualifiers.append(CCXL10n.text("click-through", zh: "鼠标穿透")) }

@@ -1,4 +1,5 @@
 import AppKit
+import CCXAnnotate
 import CCXCore
 @testable import CCXPin
 import XCTest
@@ -204,6 +205,91 @@ final class PinHoverCloseButtonTests: XCTestCase {
                 XCTAssertEqual(glass.style, .clear)
                 XCTAssertNotNil(glass.contentView?.layer?.backgroundColor)
             }
+        }
+    }
+
+    private func findButton(in root: NSView, matchingTooltip tooltip: String) -> NSButton? {
+        if let button = root as? NSButton, button.toolTip == tooltip {
+            return button
+        }
+        for subview in root.subviews {
+            if let match = findButton(in: subview, matchingTooltip: tooltip) {
+                return match
+            }
+        }
+        return nil
+    }
+
+    func testPinToolbarCloseButtonClosesPinDirectlyAndCommitsAnnotationsForReopen() throws {
+        try CCXL10n.withLanguageForTesting(.en) {
+            let manager = PinManager(clipboardStore: makeStore())
+            defer { manager.closeAllPins() }
+
+            // 1. Without edits: clicking toolbar X closes the pin immediately and records reopen history.
+            let imageA = try makeSolidImage(width: 240, height: 140)
+            XCTAssertTrue(manager.pin(content: .image(imageA, scale: 2), at: CGRect(x: 120, y: 120, width: 120, height: 70)))
+            let panelA = try XCTUnwrap(manager.panels.first)
+            var confirmCallsA = 0
+            panelA.confirmDiscardAnnotationsHandler = {
+                confirmCallsA += 1
+                return false
+            }
+
+            panelA.showAnnotationToolbar()
+            let toolbarA = try XCTUnwrap(panelA.toolbarViewForTesting)
+            let closeButtonA = try XCTUnwrap(findButton(in: toolbarA, matchingTooltip: "Close Pin (⌘W)"))
+            closeButtonA.performClick(nil)
+
+            XCTAssertEqual(confirmCallsA, 0)
+            XCTAssertFalse(panelA.isToolbarVisible)
+            XCTAssertNil(panelA.toolbarPanelForTesting)
+            XCTAssertEqual(manager.pinCount, 0)
+            XCTAssertTrue(manager.canReopenClosedPin)
+
+            // 2. With uncommitted annotations: clicking toolbar X commits edits (matching Cmd+W), closes
+            //    the pin without a discard modal, and preserves the annotated pixels when reopened.
+            let imageB = try makeSolidImage(width: 240, height: 140)
+            XCTAssertTrue(manager.pin(content: .image(imageB, scale: 2), at: CGRect(x: 160, y: 140, width: 120, height: 70)))
+            let panelB = try XCTUnwrap(manager.panels.first)
+            var confirmCallsB = 0
+            panelB.confirmDiscardAnnotationsHandler = {
+                confirmCallsB += 1
+                return false
+            }
+
+            panelB.showAnnotationToolbar(initialTool: .rectangle)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: CGPoint(x: 20, y: 15), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+            ))
+            let drag = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDragged, location: CGPoint(x: 90, y: 55), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+            ))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp, location: CGPoint(x: 90, y: 55), modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 3, clickCount: 1, pressure: 1
+            ))
+            panelB.contentView?.mouseDown(with: down)
+            panelB.contentView?.mouseDragged(with: drag)
+            panelB.contentView?.mouseUp(with: up)
+            XCTAssertEqual(panelB.annotationDocumentForTesting?.items.count, 1)
+
+            let toolbarB = try XCTUnwrap(panelB.toolbarViewForTesting)
+            let closeButtonB = try XCTUnwrap(findButton(in: toolbarB, matchingTooltip: "Close Pin (⌘W)"))
+            closeButtonB.performClick(nil)
+
+            XCTAssertEqual(confirmCallsB, 0)
+            XCTAssertFalse(panelB.isToolbarVisible)
+            XCTAssertNil(panelB.toolbarPanelForTesting)
+            XCTAssertEqual(manager.pinCount, 0)
+
+            XCTAssertTrue(manager.reopenLastClosedPin())
+            let reopened = try XCTUnwrap(manager.panels.first)
+            let exported = try XCTUnwrap(reopened.exportImage())
+            let strokePixel = try XCTUnwrap(CCXColorSample.samplePixel(from: exported, pixelX: 40, pixelY: 30))
+            XCTAssertGreaterThan(strokePixel.red, 180)
+            XCTAssertLessThan(strokePixel.blue, 100)
         }
     }
 }

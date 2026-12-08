@@ -163,7 +163,7 @@ final class PinHoverCircleButton: NSButton {
             toolTip = CCXL10n.text("Show Toolbar (E / Double-click)", zh: "显示工具栏 (E / 双击)")
             setAccessibilityLabel(CCXL10n.text("Show Toolbar", zh: "显示工具栏"))
         case .close:
-            toolTip = CCXL10n.text("Close Pin (Esc)", zh: "关闭贴图 (Esc)")
+            toolTip = CCXL10n.text("Close Pin (⌘W)", zh: "关闭贴图 (⌘W)")
             setAccessibilityLabel(CCXL10n.text("Close Pin", zh: "关闭贴图"))
         }
     }

@@ -63,10 +63,16 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     }
     internal var backingScaleFactorOverrideForTesting: CGFloat?
     internal private(set) var shadowInvalidationCountForTesting = 0
+    internal private(set) var makeKeyCallCountForTesting = 0
 
     override public func invalidateShadow() {
         shadowInvalidationCountForTesting += 1
         super.invalidateShadow()
+    }
+
+    override public func makeKey() {
+        makeKeyCallCountForTesting += 1
+        super.makeKey()
     }
 
     let pinView: PinContentView
@@ -175,6 +181,12 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     override public func keyDown(with event: NSEvent) {
         if !handleKeyDown(with: event) {
             super.keyDown(with: event)
+        }
+    }
+
+    override public func flagsChanged(with event: NSEvent) {
+        if !handleFlagsChanged(with: event) {
+            super.flagsChanged(with: event)
         }
     }
 
@@ -438,6 +450,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
               !isToolbarVisible
         else { return }
 
+        dismissCheatSheet()
         pinView.cancelPendingDragAndClicks()
         onToolbarWillOpen?(self)
 
@@ -496,6 +509,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             case .copy: self.copyPin(nil)
             case .save: self.savePin(nil)
             case .done: self.closeToolbar(commit: true)
+            case .closePin: self.closePin(nil)
             case .cancel: self.closeToolbar(commit: false)
             case .undo, .redo, .delayedSnip, .scroll, .record, .pin: break
             }
@@ -524,6 +538,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
     /// Closes the annotation toolbar, either baking committed annotations or rolling back session edits.
     public func closeToolbar(commit: Bool) {
         guard isToolbarVisible, let controller = annotationController else { return }
+        dismissCheatSheet()
         pinView.cancelPendingDragAndClicks()
         if commit {
             if let baked = controller.closeToolbar(on: self, commit: true) {
@@ -630,6 +645,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
                 return
             }
             guard !isTextSelectionActive else { return }
+            dismissCheatSheet()
             isTextSelectionActive = true
             isMovableByWindowBackground = false
             pinView.cancelPendingDragAndClicks()
@@ -643,6 +659,7 @@ public final class PinPanel: NSPanel, NSWindowDelegate {
             pinView.showHUD(CCXL10n.text("Select Text · Esc to exit", zh: "选择文本 · Esc 退出"))
         } else {
             guard isTextSelectionActive else { return }
+            dismissCheatSheet()
             isTextSelectionActive = false
             isMovableByWindowBackground = true
             pinView.unmountTextSelectionView()

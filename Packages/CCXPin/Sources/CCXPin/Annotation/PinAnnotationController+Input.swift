@@ -252,8 +252,8 @@ extension PinAnnotationController {
 
     @discardableResult
     func handleScrollThickness(_ event: NSEvent, on panel: PinPanel) -> Bool {
+        if case .none = activeDrag {} else { return true }
         guard shouldShowStyleBar else { return false }
-        if case .none = activeDrag {} else { return false }
         // Consume trackpad momentum so leftover inertia never falls through to PinPanel zoom.
         guard event.momentumPhase.isEmpty else { return true }
 
@@ -269,7 +269,7 @@ extension PinAnnotationController {
             return true
         }
 
-        let baseSize = document.selectedItem?.style.size ?? currentStyle.size
+        let baseSize = isEditingText ? currentStyle.size : (document.selectedItem?.style.size ?? currentStyle.size)
         let nextSize = baseSize.adjusted(byProgressDelta: progressDelta)
         let targetID = document.selectedID
         let shouldRecordUndo = undoCoalescer.beginScrollStep(
@@ -310,7 +310,8 @@ extension PinAnnotationController {
             isEditingText: isEditingText,
             isDraggingToolbar: toolbarView?.isDragging == true,
             hasActiveDrag: hasActiveDrag,
-            activeTool: activeTool
+            activeTool: activeTool,
+            hasSelectedItem: document.selectedID != nil
         ) {
         case .exitInlineText:
             cancelInlineTextEditor(in: hostContentView)
@@ -345,8 +346,15 @@ extension PinAnnotationController {
                 break
             }
         case .exitDrawingTool:
+            let wasSelectTool = activeTool == .select
             setSelectedAnnotationID(nil, on: panel)
-            setActiveTool(.select, on: panel)
+            if wasSelectTool {
+                onNeedRedraw?(nil)
+                repositionToolbar(for: panel)
+                refreshCursorAtLastMousePoint(for: panel)
+            } else {
+                setActiveTool(.select, on: panel)
+            }
         case .closeOrConfirmDiscard:
             requestCancelSession(on: panel)
         }
@@ -420,7 +428,7 @@ extension PinAnnotationController {
         }
 
         if flags.isEmpty {
-            if chars == "e" {
+            if chars == "e" || chars == " " || event.keyCode == 49 {
                 onToolbarAction?(.done)
                 return true
             }
@@ -449,7 +457,136 @@ extension PinAnnotationController {
         return false
     }
 
+    func handleFlagsChanged(_ event: NSEvent, on panel: PinPanel) -> Bool {
+        guard !isEditingText, let canvasPoint = lastMouseCanvasPoint else { return false }
+        let constrain = event.modifierFlags.contains(.shift)
+        let canvasBounds = CGRect(origin: .zero, size: panel.baseSize)
+
+        switch activeDrag {
+        case let .drawing(tool, origin):
+            guard tool != .pen && tool != .highlighter else { return false }
+            guard let dirtyRect = AnnotationInteractionHelpers.updateDraftItem(
+                document,
+                tool: tool,
+                origin: origin,
+                current: canvasPoint,
+                constrain: constrain,
+                within: canvasBounds,
+                mosaicMode: currentStyle.mosaicMode
+            ) else {
+                return false
+            }
+            onNeedRedraw?(dirtyRect)
+            return true
+        case let .resizingAnnotation(initial, handle, didPushUndo):
+            guard didPushUndo else { return false }
+            let oldBox = document.selectedItem?.boundingBox ?? initial.boundingBox
+            let updated = initial.resized(handle: handle, to: canvasPoint, constrain: constrain, within: canvasBounds)
+            guard updated != document.selectedItem else { return false }
+            document.replaceItem(updated, recordUndo: false)
+            onNeedRedraw?(oldBox.union(updated.boundingBox))
+            return true
+        case .none, .movingAnnotation:
+            return false
+        }
+    }
+
+    // MARK: - Tool, Style & Undo Actions
+
+    private func restoreKeyFocusIfNeeded(on panel: PinPanel?) {
+        guard let resolved = panel ?? hostPanel else { return }
+        if !resolved.isKeyWindow {
+            resolved.makeKey()
+        }
+        resumeCursorTrackingIfPaused(on: resolved)
+    }
+
+    func selectOrToggleTool(_ tool: AnnotationTool, on panel: PinPanel?) {
+        restoreKeyFocusIfNeeded(on: panel)
+        if let hostContentView, isEditingText {
+            commitInlineTextEditor(
+                in: hostContentView,
+                baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero,
+                on: panel ?? hostPanel
+            )
+        }
+        let target: AnnotationTool = (tool != .select && activeTool == tool) ? .select : tool
+        setActiveTool(target, on: panel)
+    }
+
+    func applyStyle(_ style: AnnotationStyle, on panel: PinPanel?) {
+        restoreKeyFocusIfNeeded(on: panel)
+        undoCoalescer.resetScroll()
+        currentStyle = style
+        onStyleUpdated?(style)
+        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
+            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
+        } else {
+            document.updateSelectedStyle { $0 = style }
+        }
+        onNeedRedraw?(nil)
+        if let panel {
+            repositionToolbar(for: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+        }
+    }
+
+    func handleSliderSizeEditingStateChanged(_ editing: Bool) {
+        undoCoalescer.setSliderEditing(editing, selectedItemID: document.selectedID)
+    }
+
+    func handleToolbarSizeChanged(_ size: StrokeSize, on panel: PinPanel?) {
+        restoreKeyFocusIfNeeded(on: panel)
+        let targetID = document.selectedID
+        let shouldRecordUndo = undoCoalescer.shouldRecordUndoForSliderChange(
+            selectedItemID: targetID,
+            isEditingText: isEditingText
+        )
+        let mutated = applyStrokeSize(size, recordUndo: shouldRecordUndo, showHUD: true, on: panel)
+        undoCoalescer.recordSliderChange(selectedItemID: targetID, didMutate: mutated)
+    }
+
+    @discardableResult
+    func applyStrokeSize(
+        _ size: StrokeSize,
+        recordUndo: Bool,
+        showHUD: Bool,
+        on panel: PinPanel?
+    ) -> Bool {
+        currentStyle.size = size
+        onStyleUpdated?(currentStyle)
+
+        let mutatedSelected: Bool
+        if let field = inlineEditor, let hostContentView, let resolvedPanel = panel ?? hostPanel {
+            syncInlineEditorAppearance(field, in: hostContentView, baseSize: resolvedPanel.baseSize)
+            mutatedSelected = false
+        } else {
+            mutatedSelected = document.updateSelectedStyle(recordUndo: recordUndo) { $0.size = size }
+        }
+
+        if showHUD {
+            let selectedItem = document.selectedItem
+            let effectiveTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
+            let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
+            onShowHUD?(effectiveTool.formattedSizeHUDLabel(for: size, mosaicMode: effectiveStyle.mosaicMode))
+        }
+
+        onNeedRedraw?(nil)
+        if let panel {
+            syncToolbar(on: panel)
+            refreshCursorAtLastMousePoint(for: panel)
+        }
+        return mutatedSelected
+    }
+
+    func setSelectedAnnotationID(_ id: UUID?, on panel: PinPanel?) {
+        guard document.selectedID != id else { return }
+        document.selectedID = id
+        undoCoalescer.resetAll()
+    }
+
     func performUndo(on panel: PinPanel? = nil) {
+        restoreKeyFocusIfNeeded(on: panel)
         if let hostContentView {
             commitInlineTextEditor(in: hostContentView, baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero, on: panel ?? hostPanel)
         }
@@ -462,6 +599,7 @@ extension PinAnnotationController {
     }
 
     func performRedo(on panel: PinPanel? = nil) {
+        restoreKeyFocusIfNeeded(on: panel)
         if let hostContentView {
             commitInlineTextEditor(in: hostContentView, baseSize: panel?.baseSize ?? hostPanel?.baseSize ?? .zero, on: panel ?? hostPanel)
         }
@@ -562,11 +700,9 @@ extension PinAnnotationController {
             return BrushCursorCache.shared.cursor(diameter: style.size.lineWidth * safeZoom, kind: .freehand)
         case .highlighter:
             return BrushCursorCache.shared.cursor(diameter: style.size.highlighterWidth * safeZoom, kind: .freehand)
-        case .mosaic:
-            return BrushCursorCache.shared.cursor(diameter: style.size.mosaicBlockSize * safeZoom, kind: .mosaic)
         case .text:
             return .iBeam
-        case .select, .rectangle, .ellipse, .arrow, .counter:
+        case .select, .rectangle, .ellipse, .arrow, .counter, .mosaic:
             return .crosshair
         }
     }
