@@ -3,7 +3,7 @@ import CCXCore
 
 /// Action commands triggered from the floating annotation toolbar.
 public enum AnnotationToolbarAction: Equatable, Sendable {
-    case undo, redo, delayedSnip(DelayedSnipDuration), scroll, record, ocr, pin, done, copy, save, cancel
+    case undo, redo, delayedSnip(DelayedSnipDuration), scroll, record, ocr, pin, done, copy, save, closePin, cancel
 }
 
 /// Visual/action layout preset for `AnnotationActionToolbar`.
@@ -20,7 +20,7 @@ public final class AnnotationActionToolbar: NSView {
     public static let styleBarHeight: CGFloat = 34
     public static let barGap: CGFloat = 6
     public static let snipToolbarWidth: CGFloat = 650
-    public static let pinToolbarWidth: CGFloat = 536
+    public static let pinToolbarWidth: CGFloat = 547
     public static let toolbarWidth: CGFloat = snipToolbarWidth
     public static let preferredSize = CGSize(width: snipToolbarWidth, height: primaryHeight)
     public static let expandedSize = CGSize(width: snipToolbarWidth, height: primaryHeight + barGap + styleBarHeight)
@@ -44,6 +44,8 @@ public final class AnnotationActionToolbar: NSView {
     public var onStyleChanged: ((AnnotationStyle) -> Void)?
     public var onSizeChanged: ((StrokeSize) -> Void)?
     public var onSizeEditingStateChanged: ((Bool) -> Void)?
+    public var onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)?
+    public var onScrollWheel: ((NSEvent) -> Void)?
     public var onDragMoved: ((CGPoint) -> Void)?
     public var onDragStateChanged: ((Bool, CGPoint) -> Void)?
     public var onResetPosition: (() -> Void)?
@@ -190,9 +192,17 @@ public final class AnnotationActionToolbar: NSView {
     override public func rightMouseDown(with event: NSEvent) {
         if isDragging || sizeSlider.isDragging {
             cancelDragging()
-            return
         }
-        super.rightMouseDown(with: event)
+        // Consume right-clicks on toolbar chrome so slight misses near ⏱ never bubble
+        // to SnipOverlayView and wipe the active selection or annotations.
+    }
+
+    override public func scrollWheel(with event: NSEvent) {
+        if let onScrollWheel {
+            onScrollWheel(event)
+        } else {
+            super.scrollWheel(with: event)
+        }
     }
 
     override public func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -391,8 +401,9 @@ public final class AnnotationActionToolbar: NSView {
             delayButton.onTap = { [weak self] duration in
                 self?.onAction?(.delayedSnip(duration))
             }
-            delayButton.onCycleDuration = { next in
+            delayButton.onCycleDuration = { [weak self] next in
                 next.save()
+                self?.onDelayedSnipDurationChanged?(next)
             }
             self.delayedSnipButton = delayButton
             views.append(delayButton)
@@ -416,11 +427,11 @@ public final class AnnotationActionToolbar: NSView {
             views.append(ToolbarIconButton(symbol: "text.viewfinder", tooltip: CCXL10n.text("Copy Text (OCR) (T)", zh: "识别文字 (OCR) (T)"), tint: .systemCyan, width: 30) { [weak self] in
                 self?.onAction?(.ocr)
             })
-            views.append(ToolbarIconButton(symbol: "pin", tooltip: CCXL10n.text("Pin (Return)", zh: "贴图 (Return)"), tint: .systemGreen, width: 32) { [weak self] in
-                self?.onAction?(.pin)
-            })
             views.append(ToolbarIconButton(symbol: "square.and.arrow.down", tooltip: CCXL10n.text("Save (⌘S)", zh: "保存 (⌘S)"), tint: .white, width: 32) { [weak self] in
                 self?.onAction?(.save)
+            })
+            views.append(ToolbarIconButton(symbol: "pin", tooltip: CCXL10n.text("Pin (Return)", zh: "贴图 (Return)"), tint: .systemGreen, width: 32) { [weak self] in
+                self?.onAction?(.pin)
             })
             views.append(ToolbarIconButton(symbol: "doc.on.doc", tooltip: CCXL10n.text("Copy (⌘C)", zh: "拷贝 (⌘C)"), tint: .white, width: 32) { [weak self] in
                 self?.onAction?(.copy)
@@ -439,11 +450,12 @@ public final class AnnotationActionToolbar: NSView {
             views.append(ToolbarIconButton(symbol: "doc.on.doc", tooltip: CCXL10n.text("Copy (⌘C)", zh: "拷贝 (⌘C)"), tint: .white, width: 32) { [weak self] in
                 self?.onAction?(.copy)
             })
-            views.append(ToolbarIconButton(symbol: "checkmark", tooltip: CCXL10n.text("Done (Return)", zh: "完成 (Return)"), tint: .systemGreen, width: 32) { [weak self] in
+            views.append(ToolbarIconButton(symbol: "checkmark", tooltip: CCXL10n.text("Done Editing (Return)", zh: "完成编辑 (Return)"), tint: .systemGreen, width: 32) { [weak self] in
                 self?.onAction?(.done)
             })
-            views.append(ToolbarIconButton(symbol: "xmark", tooltip: CCXL10n.text("Cancel Edits (Esc)", zh: "取消编辑 (Esc)"), tint: .systemRed, width: 32) { [weak self] in
-                self?.onAction?(.cancel)
+            views.append(CCXLiquidGlassSurface.makeHairlineDivider())
+            views.append(ToolbarIconButton(symbol: "xmark", tooltip: CCXL10n.text("Close Pin (⌘W)", zh: "关闭贴图 (⌘W)"), tint: .systemRed, width: 32) { [weak self] in
+                self?.onAction?(.closePin)
             })
         }
 
@@ -544,8 +556,8 @@ public final class AnnotationActionToolbar: NSView {
             // Trailing layout: Copy (32pt) + 2pt spacing + Cancel (32pt) + 8pt right inset => 58pt from maxX.
             snipToolbarWidth - 58
         case .pin:
-            // Trailing layout: Copy (32pt) + 2pt + Done (32pt) + 2pt + Cancel (32pt) + 8pt inset => 92pt from maxX.
-            pinToolbarWidth - 92
+            // Trailing layout: Copy (32pt) + 2pt + Done (32pt) + 2pt + Divider (9pt) + 2pt + Close Pin (32pt) + 8pt inset => 103pt from maxX.
+            pinToolbarWidth - 103
         }
     }
 

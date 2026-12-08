@@ -37,7 +37,7 @@ public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
         case .togglePins:
             CCXL10n.text("Toggle Pins", zh: "显隐贴图")
         case .unlockClickThrough:
-            CCXL10n.text("Unlock Pins", zh: "解除穿透")
+            CCXL10n.text("Unlock Click-Through", zh: "解除穿透")
         case .delayedSnip:
             CCXL10n.text("Delayed Snip", zh: "延迟截屏")
         }
@@ -185,7 +185,7 @@ public enum HotKeyConflict: Equatable, Sendable, LocalizedError {
             )
         case .internalConflict(let combo, let action):
             CCXL10n.text(
-                "\(combo.displayString) is already used by \(action.displayName).",
+                "\(combo.displayString) is used by \(action.displayName).",
                 zh: "\(combo.displayString) 已被「\(action.displayName)」占用"
             )
         case .inUseByAnotherApp(let combo):

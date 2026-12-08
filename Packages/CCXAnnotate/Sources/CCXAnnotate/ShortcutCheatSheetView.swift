@@ -30,11 +30,13 @@ public final class ShortcutCheatSheetView: NSView {
             ShortcutCheatSheetEntry(keys: "V", description: CCXL10n.text("Select / move item", zh: "选择 / 移动标注")),
             ShortcutCheatSheetEntry(keys: "[ / ]", description: CCXL10n.text("Adjust stroke size", zh: "调整粗细 / 强度")),
             ShortcutCheatSheetEntry(keys: "⌘Z / ⇧⌘Z", description: CCXL10n.text("Undo / redo", zh: "撤销 / 重做")),
+            ShortcutCheatSheetEntry(keys: "⌘D", description: CCXL10n.text("Duplicate selected item", zh: "复制选中标注")),
             ShortcutCheatSheetEntry(keys: "⌘A", description: CCXL10n.text("Select full screen", zh: "全选整个屏幕")),
+            ShortcutCheatSheetEntry(keys: "R (Hover)", description: CCXL10n.text("Repeat last region", zh: "复用上次选区")),
             ShortcutCheatSheetEntry(keys: "Space + Drag", description: CCXL10n.text("Reposition selection", zh: "拖动调整选区位置")),
             ShortcutCheatSheetEntry(keys: "⌥ + Arrows", description: CCXL10n.text("Resize selection", zh: "微调选区尺寸")),
             ShortcutCheatSheetEntry(keys: "Shift + Drag", description: CCXL10n.text("Lock 1:1 / snap", zh: "锁定比例 / 对齐")),
-            ShortcutCheatSheetEntry(keys: "C", description: CCXL10n.text("Copy pixel color", zh: "拷贝吸管色值")),
+            ShortcutCheatSheetEntry(keys: "C / ⇧", description: CCXL10n.text("Copy color / cycle format", zh: "拷贝色值 / 切换格式")),
             ShortcutCheatSheetEntry(keys: "T / L / R / D", description: CCXL10n.text("OCR / Scroll / Record / Delay", zh: "识字 / 长截屏 / 录屏 / 延迟")),
             ShortcutCheatSheetEntry(keys: "⌘C", description: CCXL10n.text("Copy selection", zh: "拷贝选区图片")),
             ShortcutCheatSheetEntry(keys: "⌘S / ⇧⌘S", description: CCXL10n.text("Save / Quick Save", zh: "保存 / 快速保存")),
@@ -48,11 +50,51 @@ public final class ShortcutCheatSheetView: NSView {
             ShortcutCheatSheetEntry(keys: "⌥ + Scroll", description: CCXL10n.text("Adjust opacity", zh: "调节不透明度")),
             ShortcutCheatSheetEntry(keys: "E / 1–8", description: CCXL10n.text("Edit / annotate", zh: "开启或切换标注")),
             ShortcutCheatSheetEntry(keys: "R / H / V", description: CCXL10n.text("Rotate 90° / Flip", zh: "旋转 90° / 翻转")),
-            ShortcutCheatSheetEntry(keys: "T", description: CCXL10n.text("Copy text (OCR) / select", zh: "识别文字 / 选择文本")),
+            ShortcutCheatSheetEntry(keys: "T", description: CCXL10n.text("Copy text (OCR)", zh: "识别文字 (OCR)")),
             ShortcutCheatSheetEntry(keys: "⇧⌘T", description: CCXL10n.text("Reopen closed pin", zh: "恢复刚关闭的贴图")),
             ShortcutCheatSheetEntry(keys: "⌘C / ⌘S", description: CCXL10n.text("Copy / save PNG", zh: "拷贝 / 保存图片")),
-            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Annotate / commit / restore", zh: "标注 / 完成编辑 / 还原缩略图")),
-            ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Step back / exit edit / close", zh: "逐步退出编辑 / 关闭贴图")),
+            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Annotate / restore", zh: "开启标注 / 还原缩略图")),
+            ShortcutCheatSheetEntry(keys: "Esc / ⌘W", description: CCXL10n.text("Close pin", zh: "关闭贴图")),
+        ]
+    }
+
+    public static var pinAnnotationEntries: [ShortcutCheatSheetEntry] {
+        [
+            ShortcutCheatSheetEntry(keys: "1–8", description: CCXL10n.text("Annotation tools", zh: "切换标注工具")),
+            ShortcutCheatSheetEntry(keys: "V", description: CCXL10n.text("Select / move item", zh: "选择 / 移动标注")),
+            ShortcutCheatSheetEntry(keys: "[ / ] / Scroll", description: CCXL10n.text("Adjust stroke size", zh: "调整粗细 / 强度")),
+            ShortcutCheatSheetEntry(keys: "⌘Z / ⇧⌘Z", description: CCXL10n.text("Undo / redo", zh: "撤销 / 重做")),
+            ShortcutCheatSheetEntry(keys: "⌘D / ⌫", description: CCXL10n.text("Duplicate / delete item", zh: "复制 / 删除标注")),
+            ShortcutCheatSheetEntry(keys: "T", description: CCXL10n.text("Copy text (OCR)", zh: "识别文字 (OCR)")),
+            ShortcutCheatSheetEntry(keys: "⌘C / ⌘S", description: CCXL10n.text("Copy / save PNG", zh: "拷贝 / 保存图片")),
+            ShortcutCheatSheetEntry(keys: "↩ / E / Space", description: CCXL10n.text("Done editing", zh: "完成并收起工具栏")),
+            ShortcutCheatSheetEntry(keys: "Esc", description: CCXL10n.text("Step back / discard edits", zh: "逐步退回 / 取消编辑")),
+            ShortcutCheatSheetEntry(keys: "⌘W", description: CCXL10n.text("Commit & close pin", zh: "提交标注并关闭贴图")),
+        ]
+    }
+
+    public static var pinTextEntries: [ShortcutCheatSheetEntry] {
+        [
+            ShortcutCheatSheetEntry(keys: "Scroll / ⌘0", description: CCXL10n.text("Zoom / reset 100%", zh: "缩放 / 重置大小")),
+            ShortcutCheatSheetEntry(keys: "⌥ + Scroll", description: CCXL10n.text("Adjust opacity", zh: "调节不透明度")),
+            ShortcutCheatSheetEntry(keys: "E / T", description: CCXL10n.text("Toggle text selection", zh: "切换选择文本")),
+            ShortcutCheatSheetEntry(keys: "R / H / V", description: CCXL10n.text("Rotate 90° / Flip", zh: "旋转 90° / 翻转")),
+            ShortcutCheatSheetEntry(keys: "⇧⌘T", description: CCXL10n.text("Reopen closed pin", zh: "恢复刚关闭的贴图")),
+            ShortcutCheatSheetEntry(keys: "⌘C / ⌘S", description: CCXL10n.text("Copy / save PNG", zh: "拷贝 / 保存图片")),
+            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Toggle thumbnail", zh: "切换缩略图模式")),
+            ShortcutCheatSheetEntry(keys: "Esc / ⌘W", description: CCXL10n.text("Exit select / close pin", zh: "退出选字 / 关闭贴图")),
+        ]
+    }
+
+    public static var pinColorEntries: [ShortcutCheatSheetEntry] {
+        [
+            ShortcutCheatSheetEntry(keys: "Scroll / ⌘0", description: CCXL10n.text("Zoom / reset 100%", zh: "缩放 / 重置大小")),
+            ShortcutCheatSheetEntry(keys: "⌥ + Scroll", description: CCXL10n.text("Adjust opacity", zh: "调节不透明度")),
+            ShortcutCheatSheetEntry(keys: "R / H / V", description: CCXL10n.text("Rotate 90° / Flip", zh: "旋转 90° / 翻转")),
+            ShortcutCheatSheetEntry(keys: "⇧⌘T", description: CCXL10n.text("Reopen closed pin", zh: "恢复刚关闭的贴图")),
+            ShortcutCheatSheetEntry(keys: "⌘C / ⌘S", description: CCXL10n.text("Copy HEX / save PNG", zh: "拷贝色值 / 保存图片")),
+            ShortcutCheatSheetEntry(keys: "Double-Click", description: CCXL10n.text("Toggle thumbnail", zh: "切换缩略图模式")),
+            ShortcutCheatSheetEntry(keys: "Esc / ⌘W", description: CCXL10n.text("Close pin", zh: "关闭贴图")),
         ]
     }
 

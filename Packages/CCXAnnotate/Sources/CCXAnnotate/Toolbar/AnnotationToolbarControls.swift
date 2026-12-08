@@ -63,6 +63,10 @@ internal class HoverButton: NSButton {
         isHovering = false
     }
 
+    override func rightMouseDown(with event: NSEvent) {
+        // Consume right-clicks on toolbar buttons (DelayedSnipToolbarButton overrides to cycle duration).
+    }
+
     func updateVisuals() {}
 }
 
@@ -462,9 +466,7 @@ internal final class StrokeSizeSlider: NSView {
     override func rightMouseDown(with event: NSEvent) {
         if isDragging {
             cancelDragging()
-            return
         }
-        super.rightMouseDown(with: event)
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -752,6 +754,8 @@ internal final class ToolbarDragHandleView: NSView {
     override func mouseUp(with event: NSEvent) {
         onMouseUp?(event)
     }
+
+    override func rightMouseDown(with event: NSEvent) {}
 
     override func draw(_ dirtyRect: NSRect) {
         if isDragging || isHovering {

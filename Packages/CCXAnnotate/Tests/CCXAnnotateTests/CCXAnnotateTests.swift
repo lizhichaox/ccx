@@ -672,11 +672,11 @@ struct CCXAnnotateTests {
         }
     }
 
-    @Test func toolbarSavePrecedesCopyInSnipAndPinPresets() throws {
+    @Test func toolbarActionOrderSeparatesPinDoneFromCloseAndPlacesSnipPinBesideCopy() throws {
         let currentDelay = DelayedSnipDuration.load()
         let expectations: [(preset: AnnotationToolbarPreset, saveTooltip: String, actions: [AnnotationToolbarAction])] = [
-            (.snip, "Save (⌘S)", [.undo, .redo, .delayedSnip(currentDelay), .scroll, .record, .ocr, .pin, .save, .copy, .cancel]),
-            (.pin, "Save PNG (⌘S)", [.undo, .redo, .ocr, .save, .copy, .done, .cancel]),
+            (.snip, "Save (⌘S)", [.undo, .redo, .delayedSnip(currentDelay), .scroll, .record, .ocr, .save, .pin, .copy, .cancel]),
+            (.pin, "Save PNG (⌘S)", [.undo, .redo, .ocr, .save, .copy, .done, .closePin]),
         ]
 
         try CCXL10n.withLanguageForTesting(.en) {
@@ -695,11 +695,25 @@ struct CCXAnnotateTests {
                 let saveIndex = try #require(arranged.firstIndex { ($0 as? NSButton)?.toolTip == expectedSaveTooltip })
                 let copyIndex = try #require(arranged.firstIndex { ($0 as? NSButton)?.toolTip == "Copy (⌘C)" })
                 #expect(saveIndex < copyIndex)
-                #expect(copyIndex == saveIndex + 1)
+                #expect(arranged[saveIndex].frame.minX < arranged[copyIndex].frame.minX)
 
-                let saveButton = arranged[saveIndex]
-                let copyButton = arranged[copyIndex]
-                #expect(saveButton.frame.minX < copyButton.frame.minX)
+                switch preset {
+                case .snip:
+                    let pinIndex = try #require(arranged.firstIndex { ($0 as? NSButton)?.toolTip == "Pin (Return)" })
+                    #expect(pinIndex == saveIndex + 1)
+                    #expect(copyIndex == pinIndex + 1)
+                    #expect(arranged[saveIndex].frame.minX < arranged[pinIndex].frame.minX)
+                    #expect(arranged[pinIndex].frame.minX < arranged[copyIndex].frame.minX)
+                case .pin:
+                    let doneIndex = try #require(arranged.firstIndex { ($0 as? NSButton)?.toolTip == "Done Editing (Return)" })
+                    let closeIndex = try #require(arranged.firstIndex { ($0 as? NSButton)?.toolTip == "Close Pin (⌘W)" })
+                    #expect(copyIndex == saveIndex + 1)
+                    #expect(doneIndex == copyIndex + 1)
+                    // Hairline divider sits between Done Editing (✓) and Close Pin (×).
+                    #expect(closeIndex == doneIndex + 2)
+                    #expect(!(arranged[doneIndex + 1] is NSButton))
+                    #expect(arranged[doneIndex].frame.maxX < arranged[closeIndex].frame.minX)
+                }
 
                 var triggeredActions: [AnnotationToolbarAction] = []
                 toolbar.onAction = { triggeredActions.append($0) }
@@ -710,6 +724,13 @@ struct CCXAnnotateTests {
                 }
                 #expect(triggeredActions == expectedActions)
             }
+        }
+
+        try CCXL10n.withLanguageForTesting(.zhHans) {
+            let pinToolbar = AnnotationActionToolbar(preset: .pin)
+            let tooltips = pinToolbar.primaryStack.arrangedSubviews.compactMap { ($0 as? NSButton)?.toolTip }
+            #expect(tooltips.contains("完成编辑 (Return)"))
+            #expect(tooltips.contains("关闭贴图 (⌘W)"))
         }
     }
 
@@ -2555,40 +2576,62 @@ struct CCXAnnotateTests {
         // 1. Verify corrected English/Chinese copy and added core Snip shortcuts.
         CCXL10n.withLanguageForTesting(.en) {
             let snipEntries = ShortcutCheatSheetView.snipOverlayEntries
-            let colorEntry = snipEntries.first { $0.keys == "C" }
-            #expect(colorEntry?.description == "Copy pixel color")
+            let colorEntry = snipEntries.first { $0.keys == "C / ⇧" }
+            #expect(colorEntry?.description == "Copy color / cycle format")
             #expect(!snipEntries.contains { $0.description.localizedCaseInsensitiveContains("hex") })
 
             let snipKeys = Set(snipEntries.map(\.keys))
             #expect(snipKeys.contains("⌘C"))
             #expect(snipKeys.contains("⌘S / ⇧⌘S"))
             #expect(snipKeys.contains("⌘A"))
+            #expect(snipKeys.contains("⌘D"))
+            #expect(snipKeys.contains("R (Hover)"))
             #expect(snipKeys.contains("⌥ + Arrows"))
 
             let pinEntries = ShortcutCheatSheetView.pinWindowEntries
             let doubleClick = pinEntries.first { $0.keys == "Double-Click" }
-            let esc = pinEntries.first { $0.keys == "Esc" }
+            let esc = pinEntries.first { $0.keys == "Esc / ⌘W" }
             #expect(doubleClick != nil && doubleClick?.description != "Annotate / thumbnail")
             #expect(doubleClick?.description.contains("Annotate") == true)
-            #expect(esc != nil && esc?.description != "Dismiss / close pin")
-            #expect(esc?.description.contains("close") == true)
+            #expect(esc?.description.contains("Close") == true)
+
+            let annotationKeys = Set(ShortcutCheatSheetView.pinAnnotationEntries.map(\.keys))
+            #expect(annotationKeys.contains("V"))
+            #expect(annotationKeys.contains("⌘Z / ⇧⌘Z"))
+            #expect(annotationKeys.contains("⌘W"))
+            #expect(!annotationKeys.contains("R / H / V"))
+
+            let textDoubleClick = ShortcutCheatSheetView.pinTextEntries.first { $0.keys == "Double-Click" }
+            #expect(textDoubleClick?.description == "Toggle thumbnail")
+            let colorKeys = Set(ShortcutCheatSheetView.pinColorEntries.map(\.keys))
+            #expect(!colorKeys.contains("E / 1–8"))
+            #expect(!colorKeys.contains("E / T"))
         }
 
         CCXL10n.withLanguageForTesting(.zhHans) {
             let snipEntries = ShortcutCheatSheetView.snipOverlayEntries
-            #expect(snipEntries.first { $0.keys == "C" }?.description == "拷贝吸管色值")
+            #expect(snipEntries.first { $0.keys == "C / ⇧" }?.description == "拷贝色值 / 切换格式")
             let snipKeys = Set(snipEntries.map(\.keys))
             #expect(snipKeys.contains("⌘C"))
             #expect(snipKeys.contains("⌘S / ⇧⌘S"))
             #expect(snipKeys.contains("⌘A"))
+            #expect(snipKeys.contains("⌘D"))
+            #expect(snipKeys.contains("R (Hover)"))
             #expect(snipKeys.contains("⌥ + Arrows"))
         }
 
-        // 2. Verify uniform keycap pill width and aligned description column in both presets and languages.
+        // 2. Verify uniform keycap pill width and aligned description column across all presets and languages.
         let descFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         for language in CCXLanguage.allCases {
             try CCXL10n.withLanguageForTesting(language) {
-                for entries in [ShortcutCheatSheetView.snipOverlayEntries, ShortcutCheatSheetView.pinWindowEntries] {
+                let allPresets = [
+                    ShortcutCheatSheetView.snipOverlayEntries,
+                    ShortcutCheatSheetView.pinWindowEntries,
+                    ShortcutCheatSheetView.pinAnnotationEntries,
+                    ShortcutCheatSheetView.pinTextEntries,
+                    ShortcutCheatSheetView.pinColorEntries,
+                ]
+                for entries in allPresets {
                     let hud = ShortcutCheatSheetView(entries: entries)
                     let fitting = hud.fittingSize
                     hud.frame = CGRect(origin: .zero, size: fitting)
@@ -2803,7 +2846,7 @@ struct CCXAnnotateTests {
                     let dividers = toolbar.primaryStack.arrangedSubviews.filter {
                         !($0 is NSButton) && $0 !== toolbar.dragHandleView
                     }
-                    #expect(dividers.count == 2)
+                    #expect(dividers.count == (preset == .pin ? 3 : 2))
                     for divider in dividers {
                         #expect(abs(divider.frame.width - 9) <= 0.5)
                         #expect(abs(divider.frame.height - 20) <= 0.5)

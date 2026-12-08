@@ -70,7 +70,7 @@ final class HotKeyConflictTests: XCTestCase {
             )
             XCTAssertEqual(
                 HotKeyConflict.internalConflict(combo, action: .snip).localizedDescription,
-                "⇧⌘4 is already used by Snip."
+                "⇧⌘4 is used by Snip."
             )
             XCTAssertEqual(
                 HotKeyConflict.inUseByAnotherApp(combo).localizedDescription,
