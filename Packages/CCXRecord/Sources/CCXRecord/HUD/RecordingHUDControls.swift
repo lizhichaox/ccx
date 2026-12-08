@@ -113,6 +113,8 @@ final class FormatSegmentedControl: NSView {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var mouseDownCanMoveWindow: Bool { false }
 }
 
 private final class FormatSegmentButton: HUDHoverButton {
@@ -183,7 +185,7 @@ final class FPSPickerControl: NSView {
 
     private let fpsLabel = NSTextField(labelWithString: "60 fps")
     private let chevronView = NSImageView()
-    private var isHovering = false {
+    private(set) var isHovering = false {
         didSet {
             guard oldValue != isHovering else { return }
             updateAppearance()
@@ -306,6 +308,16 @@ final class FPSPickerControl: NSView {
         isMenuOpen = true
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
         isMenuOpen = false
+        syncHoverState(windowPoint: window?.mouseLocationOutsideOfEventStream)
+    }
+
+    func syncHoverState(windowPoint: CGPoint?) {
+        guard window != nil, let windowPoint else {
+            isHovering = false
+            return
+        }
+        let localPoint = convert(windowPoint, from: nil)
+        isHovering = bounds.contains(localPoint)
     }
 
     @objc private func fpsItemChosen(_ sender: NSMenuItem) {
@@ -336,6 +348,7 @@ final class HUDIconToggleButton: HUDHoverButton {
     private var inactiveSymbol: String
     private var activeTint: NSColor
     private var renderedSymbolName: String?
+    var renderedSymbolNameForTesting: String? { renderedSymbolName }
 
     var isActive = false {
         didSet {
@@ -527,7 +540,7 @@ final class CloseIconButton: HUDHoverButton {
         let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
         image = NSImage(systemSymbolName: "xmark", accessibilityDescription: tooltip)?
             .withSymbolConfiguration(config)
-        contentTintColor = NSColor.white.withAlphaComponent(0.88)
+        contentTintColor = .systemRed
         isBordered = false
         bezelStyle = .regularSquare
         imagePosition = .imageOnly
@@ -556,11 +569,10 @@ final class CloseIconButton: HUDHoverButton {
     @objc private func pressed() { handler() }
 
     override func updateAppearance() {
+        contentTintColor = .systemRed
         if isHovering {
-            contentTintColor = .systemRed
-            layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.18).cgColor
+            layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.22).cgColor
         } else {
-            contentTintColor = NSColor.white.withAlphaComponent(0.88)
             layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
         }
     }
@@ -568,9 +580,18 @@ final class CloseIconButton: HUDHoverButton {
 
 @MainActor
 final class ArrowCursorContainerView: NSView {
+    var onDoubleClick: (() -> Void)?
     private var cursorArea: NSTrackingArea?
 
     override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount >= 2 {
+            onDoubleClick?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)

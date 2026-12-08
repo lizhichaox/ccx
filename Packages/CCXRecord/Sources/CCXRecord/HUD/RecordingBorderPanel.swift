@@ -20,6 +20,7 @@ final class RecordingBorderPanel: NSPanel {
     var borderContentView: NSView { borderView }
     var isSizeLabelHidden: Bool { borderView.isSizeLabelHidden }
     var sizeLabelText: String { borderView.sizeLabelText }
+    var sizeLabelFrameForTesting: CGRect { borderView.sizeLabelFrame }
     var sizeLabelCornerCurveForTesting: CALayerCornerCurve? { borderView.sizeLabelCornerCurve }
     var renderCountForTesting: Int { borderView.renderCount }
     var hasActiveShapeLayerBackingForTesting: Bool { borderView.hasActiveShapeLayerBacking }
@@ -83,6 +84,12 @@ final class RecordingBorderPanel: NSPanel {
         applyCaptureChrome(phase: .ready, region: region)
     }
 
+    /// Updates the visible control HUD frame (in screen coordinates) so the `.ready` size pill
+    /// avoids colliding with the floating HUD.
+    func updateHUDFrame(_ hudFrameInScreen: CGRect?) {
+        borderView.updateHUDFrame(hudFrameInScreen)
+    }
+
     /// Re-syncs overlay bounds after a display resolution or arrangement change during `.ready`.
     func updateDisplayBounds(region: RecordingRegion, topInset: CGFloat, settings: RecordingSettings) {
         guard isInteractive, !lockedForCapture else { return }
@@ -90,6 +97,10 @@ final class RecordingBorderPanel: NSPanel {
             setFrame(region.displayFrame, display: false)
         }
         borderView.updateDisplayBounds(region: region, topInset: topInset, settings: settings)
+    }
+
+    func handleKeyDownForTesting(_ event: NSEvent) -> Bool {
+        borderView.handleKeyDown(event)
     }
 
     /// Releases callbacks, tracking areas, and closes the panel cleanly.
@@ -151,25 +162,27 @@ final class RecordingBorderPanel: NSPanel {
 }
 
 @MainActor
-private final class RecordingBorderView: NSView {
+final class RecordingBorderView: NSView {
     var onRegionChanged: ((RecordingRegion) -> Void)?
     var onInteractionStateChanged: ((Bool) -> Void)?
 
-    private enum CursorKind: Equatable {
+    enum CursorKind: Equatable {
         case crosshair, openHand, closedHand, arrow, resize(RecordingResizeHandle)
     }
 
-    private(set) var currentRegion: RecordingRegion
-    private var adjuster: RecordingFrameAdjuster
-    private var topInset: CGFloat
-    private var settings: RecordingSettings
-    private var phase: RecordingPhase = .ready
-    private var isInteractive = true
+    var currentRegion: RecordingRegion
+    var adjuster: RecordingFrameAdjuster
+    var topInset: CGFloat
+    var settings: RecordingSettings
+    var phase: RecordingPhase = .ready
+    var isInteractive = true
 
-    private var isSpaceDown = false
-    private var lastMousePoint: CGPoint?
-    private var lastCursorKind: CursorKind?
-    private var lastSizeLabelText: String?
+    var isSpaceDown = false
+    var isShiftDown = false
+    var hudFrameInScreen: CGRect?
+    var lastMousePoint: CGPoint?
+    var lastCursorKind: CursorKind?
+    var lastSizeLabelText: String?
     private var lastRenderedBounds: CGRect = .zero
     private var trackingArea: NSTrackingArea?
     private(set) var renderCount = 0
@@ -186,7 +199,7 @@ private final class RecordingBorderView: NSView {
     private let dashedRightEdge = CAShapeLayer()
     // Eight plain CALayer squares render the resize handles with zero backing-store allocation.
     private let handleLayers: [CALayer] = (0..<RecordingResizeHandle.allCases.count).map { _ in CALayer() }
-    private let sizeLabel = NonInteractiveBorderLabel(labelWithString: "")
+    let sizeLabel = NonInteractiveBorderLabel(labelWithString: "")
     private let countdownBadgeView = NSView()
     private let countdownBadgeLabel = NonInteractiveBorderLabel(labelWithString: "")
 
@@ -194,6 +207,7 @@ private final class RecordingBorderView: NSView {
     var isRedrawing: Bool { isInteractive && adjuster.isRedrawing }
     var isSizeLabelHidden: Bool { sizeLabel.isHidden }
     var sizeLabelText: String { sizeLabel.stringValue }
+    var sizeLabelFrame: CGRect { sizeLabel.frame }
     var sizeLabelCornerCurve: CALayerCornerCurve? { sizeLabel.layer?.cornerCurve }
     var isCountdownBadgeVisible: Bool { !countdownBadgeView.isHidden }
     var countdownBadgeText: String { countdownBadgeLabel.stringValue }
@@ -282,6 +296,8 @@ private final class RecordingBorderView: NSView {
         self.adjuster.cancelInteraction()
         self.isInteractive = false
         self.isSpaceDown = false
+        self.isShiftDown = false
+        self.hudFrameInScreen = nil
         self.lastMousePoint = nil
         self.lastCursorKind = nil
         self.phase = phase
@@ -290,6 +306,14 @@ private final class RecordingBorderView: NSView {
             updateTrackingAreas()
         }
         render()
+    }
+
+    func updateHUDFrame(_ newFrame: CGRect?) {
+        guard !optionalRectsNearlyEqual(hudFrameInScreen, newFrame) else { return }
+        hudFrameInScreen = newFrame
+        if isInteractive {
+            updateSizeLabel(for: adjuster.activeRect)
+        }
     }
 
     func updateDisplayBounds(region: RecordingRegion, topInset: CGFloat, settings: RecordingSettings) {
@@ -309,6 +333,8 @@ private final class RecordingBorderView: NSView {
         adjuster.cancelInteraction()
         isInteractive = false
         isSpaceDown = false
+        isShiftDown = false
+        hudFrameInScreen = nil
         lastMousePoint = nil
         lastCursorKind = nil
         if let trackingArea {
@@ -341,6 +367,7 @@ private final class RecordingBorderView: NSView {
         guard isInteractive, adjuster.isInteracting else { return nil }
         adjuster.cancelInteraction()
         isSpaceDown = false
+        isShiftDown = false
         let restored = currentRegion.updating(localRect: adjuster.rect)
         currentRegion = restored
         render()
@@ -348,111 +375,6 @@ private final class RecordingBorderView: NSView {
         onRegionChanged?(restored)
         onInteractionStateChanged?(false)
         return restored
-    }
-
-    // MARK: - Mouse & Keyboard
-
-    override func mouseEntered(with event: NSEvent) {
-        guard isInteractive else { return }
-        lastMousePoint = convert(event.locationInWindow, from: nil)
-        lastCursorKind = nil
-        updateCursor()
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        guard isInteractive else { return }
-        lastMousePoint = convert(event.locationInWindow, from: nil)
-        updateCursor()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        guard isInteractive, !adjuster.isInteracting else { return }
-        lastMousePoint = nil
-        lastCursorKind = nil
-        NSCursor.arrow.set()
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
-        guard isInteractive else {
-            super.cursorUpdate(with: event)
-            return
-        }
-        lastCursorKind = nil
-        updateCursor()
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        guard isInteractive else {
-            super.mouseDown(with: event)
-            return
-        }
-        window?.makeKey()
-        window?.makeFirstResponder(self)
-        let point = convert(event.locationInWindow, from: nil)
-        lastMousePoint = point
-        adjuster.mouseDown(at: point)
-        render()
-        updateCursor()
-        if adjuster.isInteracting {
-            onInteractionStateChanged?(true)
-        }
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard isInteractive, adjuster.isInteracting else {
-            super.mouseDragged(with: event)
-            return
-        }
-        let point = convert(event.locationInWindow, from: nil)
-        lastMousePoint = point
-        let previousActiveRect = adjuster.activeRect
-        let constrain = event.modifierFlags.contains(.shift)
-        adjuster.mouseDragged(to: point, constrainSquare: constrain, moveOrigin: isSpaceDown)
-        let nextActiveRect = adjuster.activeRect
-        let updated = currentRegion.updating(localRect: nextActiveRect)
-        if updated != currentRegion {
-            currentRegion = updated
-            onRegionChanged?(updated)
-        }
-        if nextActiveRect != previousActiveRect {
-            render()
-        }
-        updateCursor()
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard isInteractive, adjuster.isInteracting else {
-            super.mouseUp(with: event)
-            return
-        }
-        let point = convert(event.locationInWindow, from: nil)
-        lastMousePoint = point
-        adjuster.mouseUp(at: point)
-        isSpaceDown = false
-        let updated = currentRegion.updating(localRect: adjuster.rect)
-        if updated != currentRegion {
-            currentRegion = updated
-            onRegionChanged?(updated)
-        }
-        render()
-        updateCursor()
-        onInteractionStateChanged?(false)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if event.keyCode == 49 && isInteractive && adjuster.isRedrawing {
-            isSpaceDown = true
-            return
-        }
-        super.keyDown(with: event)
-    }
-
-    override func keyUp(with event: NSEvent) {
-        if event.keyCode == 49 {
-            isSpaceDown = false
-            return
-        }
-        super.keyUp(with: event)
     }
 
     // MARK: - Layer Setup & Rendering
@@ -594,7 +516,7 @@ private final class RecordingBorderView: NSView {
         configureVertical(dashedRightEdge, x: rect.maxX)
     }
 
-    private func render() {
+    func render() {
         renderCount += 1
         lastRenderedBounds = bounds
         CATransaction.begin()
@@ -718,80 +640,23 @@ private final class RecordingBorderView: NSView {
         }
     }
 
-    private func updateSizeLabel(for rect: CGRect) {
-        let liveRegion = currentRegion.updating(localRect: rect)
-        let pixelSize = liveRegion.pixelSize(for: settings.format)
-        let formatted = " \(Int(pixelSize.width)) × \(Int(pixelSize.height)) · \(settings.effectiveFPS) fps "
-        if formatted != lastSizeLabelText {
-            lastSizeLabelText = formatted
-            sizeLabel.stringValue = formatted
-            sizeLabel.sizeToFit()
-        }
-
-        let usableMaxY = max(bounds.minY, bounds.maxY - topInset)
-        var origin = CGPoint(x: rect.minX, y: rect.maxY + 6)
-        if origin.y + sizeLabel.frame.height > usableMaxY {
-            let insideTopY = min(rect.maxY, usableMaxY) - sizeLabel.frame.height - 6
-            origin.y = insideTopY >= rect.minY ? insideTopY : rect.minY - sizeLabel.frame.height - 6
-        }
-        let maxOriginX = max(bounds.minX + 4, bounds.maxX - sizeLabel.frame.width - 4)
-        let maxOriginY = max(bounds.minY + 4, usableMaxY - sizeLabel.frame.height - 4)
-        origin.x = min(max(origin.x, bounds.minX + 4), maxOriginX)
-        origin.y = min(max(origin.y, bounds.minY + 4), maxOriginY)
-        sizeLabel.setFrameOrigin(origin)
-        if sizeLabel.isHidden { sizeLabel.isHidden = false }
-    }
-
-    private func updateCursor() {
-        guard isInteractive else {
-            applyCursor(.arrow, cursor: .arrow)
-            return
-        }
-        let (kind, cursor): (CursorKind, NSCursor)
-        switch adjuster.interaction {
-        case .moving:
-            (kind, cursor) = (.closedHand, .closedHand)
-        case let .resizing(_, handle):
-            (kind, cursor) = (.resize(handle), Self.cursor(for: handle))
-        case .redrawing:
-            (kind, cursor) = (.crosshair, .crosshair)
-        case .idle:
-            guard let point = lastMousePoint else { return }
-            switch adjuster.hitTarget(at: point) {
-            case let .handle(handle): (kind, cursor) = (.resize(handle), Self.cursor(for: handle))
-            case .interior: (kind, cursor) = (.openHand, .openHand)
-            case .outside: (kind, cursor) = (.crosshair, .crosshair)
-            }
-        }
-        applyCursor(kind, cursor: cursor)
-    }
-
-    private func applyCursor(_ kind: CursorKind, cursor: NSCursor) {
-        guard kind != lastCursorKind || NSCursor.current != cursor else { return }
-        lastCursorKind = kind
-        cursor.set()
-    }
-
-    private static func cursor(for handle: RecordingResizeHandle) -> NSCursor {
-        let position: NSCursor.FrameResizePosition = switch handle {
-        case .topLeft: .topLeft
-        case .top: .top
-        case .topRight: .topRight
-        case .right: .right
-        case .bottomRight: .bottomRight
-        case .bottom: .bottom
-        case .bottomLeft: .bottomLeft
-        case .left: .left
-        }
-        return NSCursor.frameResize(position: position, directions: .all)
-    }
-
-    private func rectsNearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
+    func rectsNearlyEqual(_ lhs: CGRect, _ rhs: CGRect) -> Bool {
         abs(lhs.minX - rhs.minX) < 0.25 && abs(lhs.minY - rhs.minY) < 0.25
             && abs(lhs.width - rhs.width) < 0.25 && abs(lhs.height - rhs.height) < 0.25
     }
+
+    private func optionalRectsNearlyEqual(_ lhs: CGRect?, _ rhs: CGRect?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (l?, r?):
+            return rectsNearlyEqual(l, r)
+        default:
+            return false
+        }
+    }
 }
 
-private final class NonInteractiveBorderLabel: NSTextField {
+final class NonInteractiveBorderLabel: NSTextField {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }

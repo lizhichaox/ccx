@@ -7,11 +7,11 @@ extension RecordingCoordinator {
 
     var requiresDiscardConfirmation: Bool {
         switch phase {
-        case .completed:
+        case .completed, .finalizing:
             true
         case .recording, .paused:
             currentElapsedSeconds() >= Self.discardConfirmationThresholdSeconds
-        case .ready, .countdown, .finalizing:
+        case .ready, .countdown:
             false
         }
     }
@@ -40,10 +40,11 @@ extension RecordingCoordinator {
                 if pausedForDiscardPrompt, case .paused = phase {
                     resumePausedRecording()
                 }
-                if isRecordingOrPaused {
+                switch phase {
+                case .recording, .paused, .finalizing:
                     controlPanel?.resignKeyFocusIfNeeded()
                     reactivatePreviousApplication(previousApp)
-                } else {
+                case .ready, .countdown, .completed:
                     controlPanel?.makeKeyAndOrderFront(nil)
                 }
                 return
@@ -73,12 +74,18 @@ extension RecordingCoordinator {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = CCXL10n.text("Discard Recording?", zh: "丢弃录屏？")
-        if case .completed = phase {
+        switch phase {
+        case .completed:
             alert.informativeText = CCXL10n.text(
                 "This unsaved recording will be permanently deleted.",
                 zh: "这段尚未保存的录屏将被永久删除。"
             )
-        } else {
+        case .finalizing:
+            alert.informativeText = CCXL10n.text(
+                "This recording is still finalizing. Discarding now will permanently delete it.",
+                zh: "这段录屏仍在生成中，丢弃后将被永久删除。"
+            )
+        case .ready, .countdown, .recording, .paused:
             alert.informativeText = CCXL10n.text(
                 "Discarding now will permanently delete the recording in progress.",
                 zh: "现在丢弃将永久删除正在录制的内容。"
@@ -183,6 +190,7 @@ extension RecordingCoordinator {
                 region = synced
                 controlPanel?.updateVisibleFrame(matchedScreen.visibleFrame)
                 controlPanel?.updateCaptureRect(synced.screenRect)
+                borderPanel?.updateHUDFrame(controlPanel?.visibleHUDFrameInScreen)
             }
         } else {
             controlPanel?.updateVisibleFrame(matchedScreen.visibleFrame)
@@ -323,6 +331,7 @@ extension RecordingCoordinator {
                 if let updated {
                     region = updated
                     controlPanel?.updateCaptureRect(updated.screenRect)
+                    borderPanel?.updateHUDFrame(controlPanel?.visibleHUDFrameInScreen)
                 }
                 return true
             }
@@ -330,6 +339,7 @@ extension RecordingCoordinator {
                 if let updated = borderPanel?.selectAll() {
                     region = updated
                     controlPanel?.updateCaptureRect(updated.screenRect)
+                    borderPanel?.updateHUDFrame(controlPanel?.visibleHUDFrameInScreen)
                 }
                 return true
             }

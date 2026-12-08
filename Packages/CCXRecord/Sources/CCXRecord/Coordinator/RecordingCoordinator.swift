@@ -263,15 +263,20 @@ public final class RecordingCoordinator {
         border.onRegionChanged = { [weak self] updated in
             guard let self, self.isSessionActive, self.phase == .ready, !self.isStartingRecording else { return }
             self.region = updated
-            if self.borderPanel?.isActivelyAdjusting != true {
-                self.controlPanel?.updateCaptureRect(updated.screenRect)
+            if self.borderPanel?.isActivelyAdjusting != true,
+               let controlPanel = self.controlPanel,
+               controlPanel.captureRect != updated.screenRect {
+                controlPanel.updateCaptureRect(updated.screenRect)
             }
         }
         border.onInteractionStateChanged = { [weak self] isAdjusting in
             guard let self, self.isSessionActive, self.phase == .ready, !self.isStartingRecording else { return }
             self.controlPanel?.setTemporarilyHidden(isAdjusting)
-            if !isAdjusting, let rect = self.region?.screenRect {
-                self.controlPanel?.updateCaptureRect(rect)
+            if !isAdjusting,
+               let rect = self.region?.screenRect,
+               let controlPanel = self.controlPanel,
+               controlPanel.captureRect != rect {
+                controlPanel.updateCaptureRect(rect)
             }
         }
 
@@ -282,6 +287,7 @@ public final class RecordingCoordinator {
             self.refreshChrome()
         }
         control.onStart = { [weak self] in self?.beginRecording() }
+        control.onSkipCountdown = { [weak self] in self?.skipCountdownAndStartRecording() }
         control.onSwitchToSnip = { [weak self] in self?.switchToSnip() }
         control.onTogglePause = { [weak self] in self?.togglePause() }
         control.onStop = { [weak self] in self?.stopActiveRecording() }
@@ -291,10 +297,17 @@ public final class RecordingCoordinator {
         control.onQuickSave = { [weak self] in self?.emitCompleted(.quickSave) }
         control.onReveal = { [weak self] in self?.emitCompleted(.reveal) }
         control.onDiscard = { [weak self] in self?.requestUserDiscard() }
+        control.onHUDFrameChanged = { [weak self] hudFrame in
+            guard let self, self.isSessionActive, self.phase == .ready, !self.isStartingRecording,
+                  !self.isBorderHiddenForDisconnectedDisplay
+            else { return }
+            self.borderPanel?.updateHUDFrame(hudFrame)
+        }
 
         self.borderPanel = border
         self.controlPanel = control
 
+        border.updateHUDFrame(control.visibleHUDFrameInScreen)
         border.update(phase: .ready, region: initialRegion, settings: settings)
         border.orderFrontRegardless()
         control.makeKeyAndOrderFront(nil)
@@ -302,6 +315,18 @@ public final class RecordingCoordinator {
         installMonitors()
         installScreenParametersObserver()
         emitMenuBarStatus()
+    }
+
+    /// Starts recording when an active session is currently waiting in `.ready` phase.
+    public func startRecordingIfReady() {
+        guard isSessionActive, case .ready = phase else { return }
+        beginRecording()
+    }
+
+    /// Brings the completed recording HUD forward and gives it key focus when active.
+    public func focusCompletedHUDIfPresent() {
+        guard isSessionActive, case .completed = phase, !isSavePanelInFlight else { return }
+        controlPanel?.makeKeyAndOrderFront(nil)
     }
 
     /// Cancels the active session and returns `true` only when currently in `.ready` phase.
@@ -415,7 +440,7 @@ public final class RecordingCoordinator {
     }
 
     /// Requests discarding the active session with user confirmation when a live recording
-    /// has reached 2 seconds or a completed recording has not yet been saved.
+    /// has reached 2 seconds, a recording is finalizing, or a completed recording has not yet been saved.
     public func requestDiscardActiveSession() {
         requestUserDiscard()
     }
@@ -483,10 +508,13 @@ public final class RecordingCoordinator {
     func refreshChrome() {
         let displaySettings = effectiveSettings ?? pendingCountdownSettings ?? settings
         let elapsed = currentElapsedSeconds()
+        controlPanel?.update(phase: phase, settings: displaySettings, elapsedSeconds: elapsed)
         if let region, !isBorderHiddenForDisconnectedDisplay {
+            if case .ready = phase {
+                borderPanel?.updateHUDFrame(controlPanel?.visibleHUDFrameInScreen)
+            }
             borderPanel?.update(phase: phase, region: region, settings: displaySettings)
         }
-        controlPanel?.update(phase: phase, settings: displaySettings, elapsedSeconds: elapsed)
     }
 
     func emitMenuBarStatus(elapsed: TimeInterval? = nil) {

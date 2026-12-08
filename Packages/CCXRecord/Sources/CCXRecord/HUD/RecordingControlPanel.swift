@@ -7,13 +7,13 @@ import QuartzCore
 /// `ready`, `recording`, `paused`, `finalizing`, and `completed` phases.
 @MainActor
 final class RecordingControlPanel: NSPanel, NSWindowDelegate {
-    private static let panelHeight: CGFloat = 44
+    static let panelHeight: CGFloat = 44
     private static let cornerRadius: CGFloat = 14
-    private static let controlHeight: CGFloat = 30
     private static let pulseAnimationKey = "ccx.recording.pulse"
 
     var onSettingsChanged: ((RecordingSettings) -> Void)?
     var onStart: (() -> Void)?
+    var onSkipCountdown: (() -> Void)?
     var onSwitchToSnip: (() -> Void)?
     var onTogglePause: (() -> Void)?
     var onStop: (() -> Void)?
@@ -23,69 +23,78 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
     var onQuickSave: (() -> Void)?
     var onReveal: (() -> Void)?
     var onDiscard: (() -> Void)?
+    var onHUDFrameChanged: ((CGRect?) -> Void)?
 
     private(set) var renderedPhase: RecordingPhase = .ready
     private(set) var hasCustomPosition = false
-    private var isProgrammaticFrameUpdate = false
+    var isProgrammaticFrameUpdate = false
     private var lastRenderedSettings: RecordingSettings?
     private var lastRenderedTimerText = "00:00"
     private var lastRenderedFinalizingPercent: Int?
     private var settings: RecordingSettings
-    private var captureRect: CGRect
-    private var visibleFrame: CGRect
+    private(set) var captureRect: CGRect
+    var visibleFrame: CGRect
+    private(set) var shadowInvalidationCountForTesting = 0
 
-    private let contentContainer = ArrowCursorContainerView(frame: .zero)
-    private let readyRow = NSStackView()
-    private let countdownRow = NSStackView()
-    private let recordingRow = NSStackView()
-    private let finalizingRow = NSStackView()
-    private let completedRow = NSStackView()
-    private weak var activeRow: NSStackView?
+    let contentContainer = ArrowCursorContainerView(frame: .zero)
+    let readyRow = NSStackView()
+    let countdownRow = NSStackView()
+    let recordingRow = NSStackView()
+    let finalizingRow = NSStackView()
+    let completedRow = NSStackView()
+    weak var activeRow: NSStackView?
 
-    private let formatControl = FormatSegmentedControl()
-    private let fpsPicker = FPSPickerControl()
-    private let systemAudioButton = HUDIconToggleButton(
+    let formatControl = FormatSegmentedControl()
+    let fpsPicker = FPSPickerControl()
+    let systemAudioButton = HUDIconToggleButton(
         activeSymbol: "speaker.wave.2.fill",
         inactiveSymbol: "speaker.slash",
         activeTint: .systemCyan
     )
-    private let micButton = HUDIconToggleButton(
+    let micButton = HUDIconToggleButton(
         activeSymbol: "mic.fill",
         inactiveSymbol: "mic.slash",
         activeTint: .systemGreen
     )
-    private let cursorButton = HUDIconToggleButton(
+    let cursorButton = HUDIconToggleButton(
         activeSymbol: "cursorarrow",
-        inactiveSymbol: "cursorarrow",
-        activeTint: .white
+        inactiveSymbol: "cursorarrow.slash",
+        activeTint: .systemBlue
     )
-    private let countdownButton = HUDIconToggleButton(
+    let countdownButton = HUDIconToggleButton(
         activeSymbol: "timer",
         inactiveSymbol: "timer",
         activeTint: .systemYellow
     )
 
-    private let countdownDot = NSView()
-    private let countdownLabel = NSTextField(labelWithString: "")
+    let countdownDot = NSView()
+    let countdownLabel = NSTextField(labelWithString: "")
 
-    private let statusDot = NSView()
-    private let timerLabel = NSTextField(labelWithString: "00:00")
-    private let recordingBadgeLabel = NSTextField(labelWithString: "")
-    private let micLevelMeter = MicLevelMeterView()
-    private let pauseResumeButton = HUDIconToggleButton(
+    let statusDot = NSView()
+    let timerLabel = NSTextField(labelWithString: "00:00")
+    let recordingBadgeLabel = NSTextField(labelWithString: "")
+    let micLevelMeter = MicLevelMeterView()
+    let pauseResumeButton = HUDIconToggleButton(
         activeSymbol: "pause.fill",
         inactiveSymbol: "pause.fill",
         activeTint: .white
     )
 
-    private let spinner = NSProgressIndicator()
-    private let finalizingLabel = NSTextField(labelWithString: CCXL10n.text("Finalizing...", zh: "正在生成…"))
+    let spinner = NSProgressIndicator()
+    let finalizingLabel = NSTextField(labelWithString: CCXL10n.text("Finalizing...", zh: "正在生成…"))
 
-    private let summaryLabel = NSTextField(labelWithString: "")
+    let summaryLabel = NSTextField(labelWithString: "")
 
+    var visibleHUDFrameInScreen: CGRect? {
+        guard alphaValue > 0, !ignoresMouseEvents else { return nil }
+        return frame
+    }
     var areAudioTogglesEnabled: Bool {
         systemAudioButton.isEnabled && micButton.isEnabled
     }
+    var cursorButtonSymbolForTesting: String? { cursorButton.renderedSymbolNameForTesting }
+    var contentContainerViewForTesting: ArrowCursorContainerView { contentContainer }
+    var countdownToolTipForTesting: String? { countdownLabel.toolTip }
 
     var isReadyContainerVisible: Bool { activeRow === readyRow }
     var isCountdownContainerVisible: Bool { activeRow === countdownRow }
@@ -154,6 +163,9 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         delegate = self
 
         buildHierarchy()
+        contentContainer.onDoubleClick = { [weak self] in
+            self?.resetCustomPosition()
+        }
         contentContainer.autoresizingMask = [.width, .height]
         let surface = CCXLiquidGlassSurface.makeBackgroundView(
             cornerRadius: Self.cornerRadius,
@@ -170,9 +182,32 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         makeFirstResponder(nil)
     }
 
+    override func invalidateShadow() {
+        shadowInvalidationCountForTesting += 1
+        super.invalidateShadow()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown,
+           event.clickCount >= 2,
+           let hitView = contentView?.hitTest(event.locationInWindow),
+           hitView.mouseDownCanMoveWindow {
+            contentContainer.mouseDown(with: event)
+            return
+        }
+        super.sendEvent(event)
+    }
+
     func windowDidMove(_ notification: Notification) {
         guard !isProgrammaticFrameUpdate else { return }
         hasCustomPosition = true
+        notifyHUDFrameChanged()
+    }
+
+    func resetCustomPosition() {
+        guard hasCustomPosition else { return }
+        hasCustomPosition = false
+        resizeToFitActiveRow(recenter: true)
     }
 
     func updateCaptureRect(_ newRect: CGRect) {
@@ -186,15 +221,21 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
               newVisibleFrame.width > 0, newVisibleFrame.height > 0
         else { return }
         visibleFrame = newVisibleFrame
+        var originMoved = false
         if hasCustomPosition {
             let clamped = Self.clampedFrame(frame, within: newVisibleFrame)
             if clamped.origin != frame.origin {
                 isProgrammaticFrameUpdate = true
                 setFrameOrigin(clamped.origin)
                 isProgrammaticFrameUpdate = false
+                originMoved = true
             }
         }
+        let frameBeforeResize = frame
         resizeToFitActiveRow(recenter: !hasCustomPosition)
+        if originMoved && frame == frameBeforeResize {
+            notifyHUDFrameChanged()
+        }
     }
 
     /// Stops animations, clears delegate and callbacks, and closes the panel cleanly.
@@ -203,16 +244,28 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         spinner.stopAnimation(nil)
         micLevelMeter.setLevel(0)
         delegate = nil
+        contentContainer.onDoubleClick = nil
         onSettingsChanged = nil
-        onStart = nil; onSwitchToSnip = nil; onTogglePause = nil; onStop = nil; onCancel = nil
+        onStart = nil; onSkipCountdown = nil; onSwitchToSnip = nil
+        onTogglePause = nil; onStop = nil; onCancel = nil
         onCopy = nil; onSave = nil; onQuickSave = nil; onReveal = nil; onDiscard = nil
+        onHUDFrameChanged = nil
         orderOut(nil)
         close()
     }
 
     func setTemporarilyHidden(_ hidden: Bool) {
-        alphaValue = hidden ? 0 : 1
+        let nextAlpha: CGFloat = hidden ? 0 : 1
+        let changed = alphaValue != nextAlpha || ignoresMouseEvents != hidden
+        alphaValue = nextAlpha
         ignoresMouseEvents = hidden
+        if changed {
+            notifyHUDFrameChanged()
+        }
+    }
+
+    func notifyHUDFrameChanged() {
+        onHUDFrameChanged?(visibleHUDFrameInScreen)
     }
 
     /// Releases key window focus whenever the HUD is in a non-key capture phase so user
@@ -346,7 +399,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             pauseResumeButton.configure(
                 symbol: "pause.fill",
                 tint: .white,
-                tooltip: CCXL10n.text("Pause (Space)", zh: "暂停 (Space)"),
+                tooltip: CCXL10n.text("Pause", zh: "暂停"),
                 isActive: false
             )
             spinner.stopAnimation(nil)
@@ -365,7 +418,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             pauseResumeButton.configure(
                 symbol: "play.fill",
                 tint: .systemCyan,
-                tooltip: CCXL10n.text("Resume (Space)", zh: "继续 (Space)"),
+                tooltip: CCXL10n.text("Resume", zh: "继续"),
                 isActive: true
             )
             spinner.stopAnimation(nil)
@@ -377,7 +430,7 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
             lastRenderedFinalizingPercent = nil
             finalizingLabel.stringValue = settings.format == .gif
                 ? CCXL10n.text("Encoding GIF...", zh: "正在生成 GIF…")
-                : CCXL10n.text("Saving \(settings.format.label)...", zh: "正在保存 \(settings.format.label)…")
+                : CCXL10n.text("Finalizing \(settings.format.label)...", zh: "正在生成 \(settings.format.label)…")
             spinner.startAnimation(nil)
 
         case .completed(let result):
@@ -465,303 +518,5 @@ final class RecordingControlPanel: NSPanel, NSWindowDelegate {
         updated.countdownSeconds = (updated.countdownSeconds == 3) ? 0 : 3
         settings = updated
         onSettingsChanged?(updated)
-    }
-
-    // MARK: - Layout & Construction
-
-    private func buildHierarchy() {
-        buildReadyRow()
-        buildCountdownRow()
-        buildRecordingRow()
-        buildFinalizingRow()
-        buildCompletedRow()
-    }
-
-    private func mountActiveRow(_ row: NSStackView) {
-        guard activeRow !== row else { return }
-        activeRow?.removeFromSuperview()
-        row.translatesAutoresizingMaskIntoConstraints = false
-        contentContainer.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            row.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            row.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
-        ])
-        activeRow = row
-        makeFirstResponder(nil)
-    }
-
-    private func resizeToFitActiveRow(recenter: Bool) {
-        guard let activeRow else { return }
-        activeRow.layoutSubtreeIfNeeded()
-        let targetWidth = max(156, ceil(activeRow.fittingSize.width))
-        let targetSize = CGSize(width: targetWidth, height: Self.panelHeight)
-        let shouldRecenter = recenter && !hasCustomPosition
-        let widthChanged = abs(frame.width - targetSize.width) >= 1
-        let heightChanged = abs(frame.height - targetSize.height) >= 1
-        guard shouldRecenter || widthChanged || heightChanged else { return }
-
-        let nextFrame: CGRect
-        if shouldRecenter {
-            nextFrame = Self.frame(for: captureRect, size: targetSize, visibleFrame: visibleFrame)
-        } else {
-            let clampFrame = resolvedClampFrameForCustomPosition()
-            let centeredX = (frame.midX - targetSize.width / 2).rounded()
-            let maxX = max(clampFrame.minX + 8, clampFrame.maxX - targetSize.width - 8)
-            let clampedX = min(max(centeredX, clampFrame.minX + 8), maxX)
-            let maxY = max(clampFrame.minY + 6, clampFrame.maxY - targetSize.height - 6)
-            let clampedY = min(max(frame.minY, clampFrame.minY + 6), maxY)
-            nextFrame = CGRect(x: clampedX, y: clampedY, width: targetSize.width, height: targetSize.height)
-        }
-        isProgrammaticFrameUpdate = true
-        setFrame(nextFrame, display: true)
-        isProgrammaticFrameUpdate = false
-        let boundsRect = CGRect(origin: .zero, size: targetSize)
-        contentView?.frame = boundsRect
-        contentContainer.frame = boundsRect
-        contentView?.layoutSubtreeIfNeeded()
-    }
-
-    private func buildReadyRow() {
-        readyRow.orientation = .horizontal
-        readyRow.alignment = .centerY
-        readyRow.spacing = 6
-        readyRow.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
-
-        formatControl.onSelectFormat = { [weak self] selected in
-            self?.selectFormat(selected)
-        }
-        fpsPicker.onSelectFPS = { [weak self] fps in
-            self?.selectFPS(fps)
-        }
-
-        systemAudioButton.onTap = { [weak self] in self?.toggleSystemAudio() }
-        micButton.onTap = { [weak self] in self?.toggleMicrophone() }
-        cursorButton.onTap = { [weak self] in self?.toggleCursor() }
-        countdownButton.onTap = { [weak self] in self?.toggleCountdown() }
-
-        let audioTogglesStack = NSStackView(views: [systemAudioButton, micButton, cursorButton, countdownButton])
-        audioTogglesStack.orientation = .horizontal
-        audioTogglesStack.alignment = .centerY
-        audioTogglesStack.spacing = 4
-        audioTogglesStack.setHuggingPriority(.required, for: .horizontal)
-
-        let snipButton = HUDIconOnlyButton(
-            symbol: "viewfinder",
-            tooltip: CCXL10n.text("Switch to Snip (S)", zh: "切换为截屏 (S)")
-        ) { [weak self] in
-            self?.onSwitchToSnip?()
-        }
-        let startButton = PrimaryPillButton(
-            symbol: "record.circle.fill",
-            title: CCXL10n.text("Start", zh: "开始录制"),
-            backgroundColor: .systemRed,
-            tooltip: CCXL10n.text("Start Recording (Return / Space)", zh: "开始录制 (Return / Space)")
-        ) { [weak self] in
-            self?.onStart?()
-        }
-        let cancelButton = CloseIconButton(tooltip: CCXL10n.text("Cancel (Esc)", zh: "取消 (Esc)")) { [weak self] in
-            self?.onCancel?()
-        }
-
-        readyRow.addArrangedSubview(formatControl)
-        readyRow.addArrangedSubview(fpsPicker)
-        readyRow.addArrangedSubview(Self.makeDivider())
-        readyRow.addArrangedSubview(audioTogglesStack)
-        readyRow.addArrangedSubview(Self.makeDivider())
-        readyRow.addArrangedSubview(snipButton)
-        readyRow.addArrangedSubview(startButton)
-        readyRow.addArrangedSubview(cancelButton)
-    }
-
-    private func buildCountdownRow() {
-        countdownRow.orientation = .horizontal
-        countdownRow.alignment = .centerY
-        countdownRow.spacing = 8
-        countdownRow.edgeInsets = NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 10)
-
-        countdownDot.wantsLayer = true
-        countdownDot.layer?.cornerRadius = 4
-        countdownDot.layer?.backgroundColor = NSColor.systemYellow.cgColor
-        countdownDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            countdownDot.widthAnchor.constraint(equalToConstant: 8),
-            countdownDot.heightAnchor.constraint(equalToConstant: 8),
-        ])
-
-        countdownLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        countdownLabel.textColor = .white
-        countdownLabel.setContentHuggingPriority(.required, for: .horizontal)
-        countdownLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let cancelButton = CloseIconButton(tooltip: CCXL10n.text("Cancel (Esc)", zh: "取消 (Esc)")) { [weak self] in
-            self?.onCancel?()
-        }
-
-        countdownRow.addArrangedSubview(countdownDot)
-        countdownRow.addArrangedSubview(countdownLabel)
-        countdownRow.addArrangedSubview(cancelButton)
-    }
-
-    private func buildRecordingRow() {
-        recordingRow.orientation = .horizontal
-        recordingRow.alignment = .centerY
-        recordingRow.spacing = 6
-        recordingRow.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
-
-        statusDot.wantsLayer = true
-        statusDot.layer?.cornerRadius = 4
-        statusDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            statusDot.widthAnchor.constraint(equalToConstant: 8),
-            statusDot.heightAnchor.constraint(equalToConstant: 8),
-        ])
-
-        timerLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .bold)
-        timerLabel.textColor = .white
-        timerLabel.setContentHuggingPriority(.required, for: .horizontal)
-        timerLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        recordingBadgeLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        recordingBadgeLabel.textColor = NSColor.white.withAlphaComponent(0.76)
-        recordingBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
-        recordingBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let infoStack = NSStackView(views: [timerLabel, recordingBadgeLabel])
-        infoStack.orientation = .horizontal
-        infoStack.alignment = .firstBaseline
-        infoStack.spacing = 6
-        infoStack.setHuggingPriority(.required, for: .horizontal)
-
-        pauseResumeButton.onTap = { [weak self] in
-            self?.onTogglePause?()
-            self?.resignKeyFocusIfNeeded()
-        }
-
-        let stopButton = PrimaryPillButton(
-            symbol: "stop.fill",
-            title: CCXL10n.text("Stop", zh: "停止"),
-            backgroundColor: .systemRed,
-            tooltip: CCXL10n.text("Stop Recording (Return)", zh: "停止录制 (Return)")
-        ) { [weak self] in
-            self?.onStop?()
-            self?.resignKeyFocusIfNeeded()
-        }
-        let discardButton = CloseIconButton(tooltip: CCXL10n.text("Cancel Recording (Esc)", zh: "取消录制 (Esc)")) { [weak self] in
-            self?.onCancel?()
-            self?.resignKeyFocusIfNeeded()
-        }
-
-        recordingRow.addArrangedSubview(statusDot)
-        recordingRow.addArrangedSubview(infoStack)
-        recordingRow.addArrangedSubview(micLevelMeter)
-        recordingRow.addArrangedSubview(Self.makeDivider())
-        recordingRow.addArrangedSubview(pauseResumeButton)
-        recordingRow.addArrangedSubview(stopButton)
-        recordingRow.addArrangedSubview(discardButton)
-    }
-
-    private func resolvedClampFrameForCustomPosition() -> CGRect {
-        let center = CGPoint(x: frame.midX, y: frame.midY)
-        if let matchingScreen = NSScreen.screens.first(where: { $0.frame.contains(center) }) {
-            return matchingScreen.visibleFrame
-        }
-        if let currentScreen = screen {
-            return currentScreen.visibleFrame
-        }
-        return visibleFrame
-    }
-
-    private func buildFinalizingRow() {
-        finalizingRow.orientation = .horizontal
-        finalizingRow.alignment = .centerY
-        finalizingRow.spacing = 8
-        finalizingRow.edgeInsets = NSEdgeInsets(top: 7, left: 16, bottom: 7, right: 10)
-
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isIndeterminate = true
-
-        finalizingLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        finalizingLabel.textColor = .white
-        finalizingLabel.setContentHuggingPriority(.required, for: .horizontal)
-        finalizingLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let cancelButton = CloseIconButton(tooltip: CCXL10n.text("Cancel Finalizing", zh: "取消保存")) { [weak self] in
-            self?.onCancel?()
-        }
-
-        finalizingRow.addArrangedSubview(spinner)
-        finalizingRow.addArrangedSubview(finalizingLabel)
-        finalizingRow.addArrangedSubview(cancelButton)
-    }
-
-    private func buildCompletedRow() {
-        completedRow.orientation = .horizontal
-        completedRow.alignment = .centerY
-        completedRow.spacing = 6
-        completedRow.edgeInsets = NSEdgeInsets(top: 7, left: 12, bottom: 7, right: 10)
-
-        let doneIcon = NSImageView()
-        let doneConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        doneIcon.image = NSImage(
-            systemSymbolName: "checkmark.circle.fill",
-            accessibilityDescription: CCXL10n.text("Recorded", zh: "录制完成")
-        )?
-            .withSymbolConfiguration(doneConfig)
-        doneIcon.contentTintColor = .systemGreen
-        doneIcon.imageScaling = .scaleNone
-        doneIcon.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            doneIcon.widthAnchor.constraint(equalToConstant: 16),
-            doneIcon.heightAnchor.constraint(equalToConstant: 16),
-        ])
-
-        summaryLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-        summaryLabel.textColor = .white
-        summaryLabel.lineBreakMode = .byTruncatingMiddle
-        summaryLabel.setContentHuggingPriority(.required, for: .horizontal)
-        summaryLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        let summaryStack = NSStackView(views: [doneIcon, summaryLabel])
-        summaryStack.orientation = .horizontal
-        summaryStack.alignment = .centerY
-        summaryStack.spacing = 5
-        summaryStack.setHuggingPriority(.required, for: .horizontal)
-
-        let copyButton = HUDIconOnlyButton(symbol: "doc.on.doc", tooltip: CCXL10n.text("Copy File (⌘C)", zh: "拷贝文件 (⌘C)")) { [weak self] in
-            self?.onCopy?()
-        }
-        let saveButton = HUDIconOnlyButton(symbol: "square.and.arrow.down", tooltip: CCXL10n.text("Save As (⌘S)", zh: "另存为 (⌘S)")) { [weak self] in
-            self?.onSave?()
-        }
-        let revealButton = HUDIconOnlyButton(symbol: "folder", tooltip: CCXL10n.text("Save & Reveal in Finder (⌘R)", zh: "保存并在访达中显示 (⌘R)")) { [weak self] in
-            self?.onReveal?()
-        }
-        let actionsStack = NSStackView(views: [saveButton, revealButton])
-        actionsStack.orientation = .horizontal
-        actionsStack.alignment = .centerY
-        actionsStack.spacing = 4
-        actionsStack.setHuggingPriority(.required, for: .horizontal)
-
-        let quickSaveButton = PrimaryPillButton(
-            symbol: "arrow.down.circle.fill",
-            title: CCXL10n.text("Quick Save", zh: "快速保存"),
-            backgroundColor: .systemGreen,
-            tooltip: CCXL10n.text("Quick Save (Return / ⇧⌘S)", zh: "快速保存 (Return / ⇧⌘S)")
-        ) { [weak self] in
-            self?.onQuickSave?()
-        }
-        let discardButton = CloseIconButton(tooltip: CCXL10n.text("Discard (Esc)", zh: "丢弃 (Esc)")) { [weak self] in
-            self?.onDiscard?()
-        }
-
-        completedRow.addArrangedSubview(summaryStack)
-        completedRow.addArrangedSubview(Self.makeDivider())
-        completedRow.addArrangedSubview(actionsStack)
-        completedRow.addArrangedSubview(quickSaveButton)
-        completedRow.addArrangedSubview(copyButton)
-        completedRow.addArrangedSubview(discardButton)
     }
 }

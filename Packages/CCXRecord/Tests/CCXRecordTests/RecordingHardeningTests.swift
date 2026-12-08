@@ -132,7 +132,7 @@ struct RecordingHardeningTests {
             pixelSize: CGSize(width: 800, height: 600),
             screenRect: region.screenRect
         )
-        for alertPhase in [RecordingPhase.recording, RecordingPhase.paused, RecordingPhase.completed(fakeResult)] {
+        for alertPhase in [RecordingPhase.recording, RecordingPhase.paused, RecordingPhase.finalizing, RecordingPhase.completed(fakeResult)] {
             let alert = RecordingCoordinator.makeDiscardConfirmationAlert(for: alertPhase)
             let behavior = alert.window.collectionBehavior
             #expect(behavior.contains(.canJoinAllSpaces))
