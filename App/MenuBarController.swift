@@ -10,6 +10,9 @@ import SwiftUI
 @MainActor
 protocol MenuBarControllerDelegate: AnyObject {
     func menuBarRequestedSnip()
+    func menuBarRequestedDelayedSnip(duration: DelayedSnipDuration)
+    func menuBarRequestedSnipNowFromCountdown()
+    func menuBarRequestedCancelDelayedSnip()
     func menuBarRequestedRecord()
     func menuBarRequestedOpenRecordingsFolder()
     func menuBarRequestedStopRecording()
@@ -78,7 +81,7 @@ final class MenuBarController: NSObject {
         let format: RecordingFormat
     }
 
-    private enum RecordingButtonMode: Equatable {
+    private enum ActiveStatusButtonMode: Equatable {
         case countdown
         case recording
         case paused
@@ -88,7 +91,7 @@ final class MenuBarController: NSObject {
     private static let countdownStatusIcon: NSImage? = makeRecordingStatusIcon(
         symbolName: "timer",
         tintColor: .systemOrange,
-        accessibilityDescription: CCXL10n.text("Starting Recording", zh: "录制倒计时")
+        accessibilityDescription: CCXL10n.text("Countdown", zh: "倒计时")
     )
     private static let recordingStatusIcon: NSImage? = makeRecordingStatusIcon(
         symbolName: "record.circle.fill",
@@ -131,9 +134,11 @@ final class MenuBarController: NSObject {
     private var updateCancellables = Set<AnyCancellable>()
     private var lastUpdateLayoutKey: UpdatePopoverLayoutKey?
     var recordingStatus: RecordingMenuBarStatus?
+    private var delayedSnipRemainingSeconds: Int?
+    private var delayedSnipDuration: DelayedSnipDuration = .threeSeconds
     private var lastStatusButtonKey: StatusButtonRenderKey?
-    private var isShowingRecordingButton = false
-    private var lastRecordingMode: RecordingButtonMode?
+    private var isShowingActiveStatusButton = false
+    private var lastActiveButtonMode: ActiveStatusButtonMode?
     private var brandButtonImage: NSImage?
     private var snipHotKeyCombo: HotKeyCombo = .defaultSnip
     private var isSnipHotKeyRegistered = true
@@ -259,6 +264,32 @@ final class MenuBarController: NSObject {
         }
     }
 
+    func updateDelayedSnipState(remainingSeconds: Int?, defaultDuration: DelayedSnipDuration) {
+        let previousRemaining = delayedSnipRemainingSeconds
+        let previousDuration = delayedSnipDuration
+        guard previousRemaining != remainingSeconds || previousDuration != defaultDuration else {
+            return
+        }
+        delayedSnipRemainingSeconds = remainingSeconds
+        delayedSnipDuration = defaultDuration
+
+        if previousRemaining != remainingSeconds {
+            updateStatusButtonAppearance()
+            updateStatusTooltip()
+        }
+
+        guard panel?.isVisible == true else { return }
+
+        let isTickOnly = previousRemaining != nil
+            && remainingSeconds != nil
+            && previousDuration == defaultDuration
+        if isTickOnly {
+            model.updateDelayedSnipStatusOnly(remainingSeconds)
+        } else {
+            refresh()
+        }
+    }
+
     func updateSnipHotKey(combo: HotKeyCombo, isRegistered: Bool) {
         guard snipHotKeyCombo != combo || isSnipHotKeyRegistered != isRegistered else { return }
         snipHotKeyCombo = combo
@@ -273,6 +304,16 @@ final class MenuBarController: NSObject {
     /// so cleared or evicted screenshots do not stay retained in memory.
     func handleHistoryChanged() {
         model.syncRecentSnipsOnly(clipboardStore: clipboardStore)
+        if panel?.isVisible == true {
+            refresh()
+        }
+    }
+
+    /// Refreshes localized copy, status item tooltip, and popover layout after an in-app
+    /// language switch.
+    func handleLanguageChanged() {
+        model.bumpLanguageRevision()
+        syncModel()
         if panel?.isVisible == true {
             refresh()
         }
@@ -457,6 +498,18 @@ final class MenuBarController: NSObject {
                     self?.hidePanel()
                     self?.delegate?.menuBarRequestedSnip()
                 },
+                onDelayedSnip: { [weak self] duration in
+                    self?.hidePanel()
+                    self?.delegate?.menuBarRequestedDelayedSnip(duration: duration)
+                },
+                onSnipNowFromCountdown: { [weak self] in
+                    self?.hidePanel()
+                    self?.delegate?.menuBarRequestedSnipNowFromCountdown()
+                },
+                onCancelDelayedSnip: { [weak self] in
+                    self?.hidePanel()
+                    self?.delegate?.menuBarRequestedCancelDelayedSnip()
+                },
                 onRecord: { [weak self] in
                     self?.hidePanel()
                     self?.delegate?.menuBarRequestedRecord()
@@ -589,7 +642,9 @@ final class MenuBarController: NSObject {
             clipboardStore: clipboardStore,
             recordingStatus: recordingStatus,
             snipShortcut: snipHotKeyCombo.displayString,
-            isSnipHotKeyRegistered: isSnipHotKeyRegistered
+            isSnipHotKeyRegistered: isSnipHotKeyRegistered,
+            delayedSnipRemainingSeconds: delayedSnipRemainingSeconds,
+            delayedSnipDuration: delayedSnipDuration
         )
         updateStatusTooltip()
     }
@@ -605,6 +660,11 @@ final class MenuBarController: NSObject {
                 CCXL10n.text("Recording", zh: "录制中")
             }
             nextTooltip = "CCX — \(stateWord) \(recordingStatus.format.label) (\(recordingStatus.formattedElapsed))"
+        } else if let remaining = delayedSnipRemainingSeconds {
+            nextTooltip = CCXL10n.text(
+                "CCX — Delayed Snip in \(remaining)s",
+                zh: "CCX — \(remaining) 秒后截屏"
+            )
         } else if pinManager.hasClickThroughPins {
             nextTooltip = CCXL10n.text(
                 "CCX — Click-through pin active (click to unlock)",
@@ -633,10 +693,25 @@ final class MenuBarController: NSObject {
 
     private func updateStatusButtonAppearance() {
         guard let button = statusItem.button else { return }
-        guard let status = recordingStatus else {
-            guard isShowingRecordingButton else { return }
-            isShowingRecordingButton = false
-            lastRecordingMode = nil
+
+        let nextMode: ActiveStatusButtonMode
+        let nextBadgeText: String
+        if let status = recordingStatus {
+            nextMode = if status.isCountingDown {
+                .countdown
+            } else if status.isPaused {
+                .paused
+            } else {
+                .recording
+            }
+            nextBadgeText = " \(status.formattedElapsed)"
+        } else if let remaining = delayedSnipRemainingSeconds {
+            nextMode = .countdown
+            nextBadgeText = " \(remaining)s"
+        } else {
+            guard isShowingActiveStatusButton else { return }
+            isShowingActiveStatusButton = false
+            lastActiveButtonMode = nil
             statusItem.length = NSStatusItem.squareLength
             button.image = brandButtonImage
             button.imagePosition = .imageOnly
@@ -645,16 +720,9 @@ final class MenuBarController: NSObject {
             return
         }
 
-        let nextMode: RecordingButtonMode = if status.isCountingDown {
-            .countdown
-        } else if status.isPaused {
-            .paused
-        } else {
-            .recording
-        }
-        if !isShowingRecordingButton || lastRecordingMode != nextMode {
-            isShowingRecordingButton = true
-            lastRecordingMode = nextMode
+        if !isShowingActiveStatusButton || lastActiveButtonMode != nextMode {
+            isShowingActiveStatusButton = true
+            lastActiveButtonMode = nextMode
             statusItem.length = NSStatusItem.variableLength
             switch nextMode {
             case .countdown:
@@ -670,7 +738,7 @@ final class MenuBarController: NSObject {
             button.imagePosition = .imageLeading
         }
         button.attributedTitle = NSAttributedString(
-            string: " \(status.formattedElapsed)",
+            string: nextBadgeText,
             attributes: [
                 .font: Self.statusTimerFont,
                 .foregroundColor: NSColor.labelColor,

@@ -31,6 +31,13 @@ enum MenuBarPopoverCopy {
     static var resumeRecording: String { CCXL10n.text("Resume", zh: "继续") }
     static var stopRecording: String { CCXL10n.text("Stop", zh: "停止") }
 
+    static var delayedSnipTitle: String { CCXL10n.text("Delayed Snip", zh: "延迟截屏") }
+    static var snipNowButton: String { CCXL10n.text("Snip Now", zh: "立即截屏") }
+    static var cancelDelayedSnip: String { CCXL10n.text("Cancel", zh: "取消") }
+    static var delayedSnipAccessoryTooltip: String {
+        CCXL10n.text("Delayed Snip (3s / 5s / 10s)", zh: "延迟截屏 (3 / 5 / 10 秒)")
+    }
+
     static var readyDockTitle: String { CCXL10n.text("Ready", zh: "就绪") }
     static var guideDockTitle: String { CCXL10n.text("Guide", zh: "指南") }
     static var settingsDockTitle: String { CCXL10n.text("Settings", zh: "设置") }
@@ -84,6 +91,8 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var permissions: CCXPermissionStatus = PermissionManager.currentStatus()
     @Published private(set) var recentSnips: [SnipHistoryEntry] = []
     @Published private(set) var recordingStatus: RecordingMenuBarStatus?
+    @Published private(set) var delayedSnipRemainingSeconds: Int?
+    @Published private(set) var delayedSnipDuration: DelayedSnipDuration = .threeSeconds
 
     @Published private(set) var snipShortcut = HotKeyCombo.defaultSnip.displayString
     @Published private(set) var isSnipHotKeyRegistered = true
@@ -91,10 +100,21 @@ final class MenuBarPanelModel: ObservableObject {
     @Published private(set) var isPinBadgeDimmed = true
     @Published private(set) var hasClipboardContent = false
     @Published private(set) var pinnedHistoryIDs: Set<UUID> = []
+    @Published private(set) var languageRevision: UInt64 = 0
+
+    func bumpLanguageRevision() {
+        languageRevision &+= 1
+    }
 
     func updateRecordingStatusOnly(_ recordingStatus: RecordingMenuBarStatus?) {
         if self.recordingStatus != recordingStatus {
             self.recordingStatus = recordingStatus
+        }
+    }
+
+    func updateDelayedSnipStatusOnly(_ remainingSeconds: Int?) {
+        if delayedSnipRemainingSeconds != remainingSeconds {
+            delayedSnipRemainingSeconds = remainingSeconds
         }
     }
 
@@ -117,7 +137,9 @@ final class MenuBarPanelModel: ObservableObject {
         clipboardStore: ClipboardStore,
         recordingStatus: RecordingMenuBarStatus? = nil,
         snipShortcut: String = HotKeyCombo.defaultSnip.displayString,
-        isSnipHotKeyRegistered: Bool = true
+        isSnipHotKeyRegistered: Bool = true,
+        delayedSnipRemainingSeconds: Int? = nil,
+        delayedSnipDuration: DelayedSnipDuration = .threeSeconds
     ) {
         let nextPinCount = pinManager.pinCount
         if pinCount != nextPinCount { pinCount = nextPinCount }
@@ -144,6 +166,10 @@ final class MenuBarPanelModel: ObservableObject {
 
         syncRecentSnipsOnly(clipboardStore: clipboardStore)
         updateRecordingStatusOnly(recordingStatus)
+        updateDelayedSnipStatusOnly(delayedSnipRemainingSeconds)
+        if self.delayedSnipDuration != delayedSnipDuration {
+            self.delayedSnipDuration = delayedSnipDuration
+        }
 
         let nextHasClipboard = clipboardStore.hasPasteboardContent
         if hasClipboardContent != nextHasClipboard { hasClipboardContent = nextHasClipboard }
@@ -179,6 +205,9 @@ final class MenuBarPanelModel: ObservableObject {
 /// the panel; in-place actions such as Clear keep it open).
 struct MenuBarPopoverActions {
     let onSnip: () -> Void
+    let onDelayedSnip: (DelayedSnipDuration) -> Void
+    let onSnipNowFromCountdown: () -> Void
+    let onCancelDelayedSnip: () -> Void
     let onRecord: () -> Void
     let onOpenRecordingsFolder: () -> Void
     let onStopRecording: () -> Void

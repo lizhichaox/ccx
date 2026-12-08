@@ -120,6 +120,7 @@ struct OnboardingView: View {
                 .padding(.horizontal, 18)
                 .frame(height: 48)
             }
+            .id(flow.languageRevision)
         }
         .frame(width: OnboardingWindowController.windowSize.width, height: OnboardingWindowController.windowSize.height)
     }

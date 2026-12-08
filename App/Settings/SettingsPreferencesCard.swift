@@ -19,26 +19,30 @@ struct SettingsView: View {
     let onResetRecordingsFolder: () -> Void
     let onCopyRecordingsFolderPath: () -> Void
     let onCopyVersion: (String) -> Void
+    let onOpenReleaseNotes: () -> Void
     let onToggleSection: @MainActor (SettingsDisclosureSection) -> Void
     let onOpenGuide: () -> Void
     let onClearHistory: () -> Void
+    let onChangeLanguage: @MainActor (CCXLanguagePreference) -> Void
     let onChangeHistoryRetention: @MainActor (SnipHistoryRetention) -> Void
     let onToggleConcealClipboard: @MainActor (Bool) -> Void
     let onRelaunch: () -> Void
     let onPermissionReset: @MainActor (Bool) -> Void
+    let onChangeDelayedSnipDuration: @MainActor (DelayedSnipDuration) -> Void
     let onContentHeightChange: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let innerContent = VStack(alignment: .center, spacing: 12) {
-            SettingsIdentityHeader(onCopyVersion: onCopyVersion)
+            SettingsIdentityHeader(
+                onCopyVersion: onCopyVersion,
+                onOpenReleaseNotes: onOpenReleaseNotes
+            )
 
             VStack(spacing: 10) {
-                // Card 1 — Core General & Primary Shortcut
+                // Card 1 — Core General & Primary Shortcut (ordered shortest to longest trailing control)
                 VStack(spacing: 0) {
-                    UpdatesSettingRow(updateManager: updateManager)
-                    Divider().padding(.leading, 42)
                     LaunchAtLoginRow(state: launchAtLoginState)
                     Divider().padding(.leading, 42)
                     SnipShortcutRow(
@@ -52,6 +56,13 @@ struct SettingsView: View {
                         onReset: onResetSnipHotKey,
                         onRetry: { onRetryHotKey(.snip) }
                     )
+                    Divider().padding(.leading, 42)
+                    LanguageRow(
+                        preference: hotKeyState.languagePreference,
+                        onChange: onChangeLanguage
+                    )
+                    Divider().padding(.leading, 42)
+                    UpdatesSettingRow(updateManager: updateManager)
                 }
                 .ccxSettingsCard(cornerRadius: 12)
 
@@ -64,7 +75,8 @@ struct SettingsView: View {
                         onStartRecording: onStartRecordingShortcut,
                         onCancelRecording: onCancelRecordingShortcut,
                         onClear: onClearOptionalHotKey,
-                        onRetry: onRetryHotKey
+                        onRetry: onRetryHotKey,
+                        onChangeDelayedSnipDuration: onChangeDelayedSnipDuration
                     )
                     Divider().padding(.leading, 42)
                     StorageAndPrivacyDisclosureSection(
@@ -140,6 +152,7 @@ struct SettingsView: View {
             SettingsFooter()
                 .frame(maxWidth: .infinity, alignment: .center)
         }
+        .id(hotKeyState.languageRevision)
         .padding(.horizontal, 16)
         .padding(.top, 28)
         .padding(.bottom, 16)
@@ -190,6 +203,9 @@ struct SettingsView: View {
             onContentHeightChange()
         }
         .onChange(of: hotKeyState.maxContentHeight) { _, _ in
+            onContentHeightChange()
+        }
+        .onChange(of: hotKeyState.languageRevision) { _, _ in
             onContentHeightChange()
         }
     }
@@ -320,78 +336,24 @@ struct SettingsRow<Trailing: View>: View {
     }
 }
 
-// MARK: - Header, Footer & General Preference Rows
+// MARK: - General Preference Rows
 
-private struct SettingsIdentityHeader: View {
-    let onCopyVersion: (String) -> Void
-
-    var body: some View {
-        let versionString = "CCX v\(AppVersion.shortDisplay)"
-        VStack(spacing: 4) {
-            CCXBrandIcon(size: 44)
-
-            VStack(spacing: 1.5) {
-                Text("Control · Command · X")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.primary)
-                Text("v\(AppVersion.shortDisplay)")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .help(CCXL10n.text("Right-click to copy version", zh: "右键拷贝版本号"))
-                    .accessibilityAction(named: Text(CCXL10n.text("Copy Version", zh: "拷贝版本号"))) {
-                        onCopyVersion(versionString)
-                    }
-                    .contextMenu {
-                        Button(CCXL10n.text("Copy Version", zh: "拷贝版本号")) {
-                            onCopyVersion(versionString)
-                        }
-                    }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .center)
-    }
-}
-
-private struct SettingsFooter: View {
-    private static let authorURL = URL(string: "https://lizhichao.com")
-    @State private var isHoveringAuthor = false
+struct LanguageRow: View {
+    let preference: CCXLanguagePreference
+    let onChange: @MainActor (CCXLanguagePreference) -> Void
 
     var body: some View {
-        VStack(spacing: 3) {
-            Text(SettingsCopy.footerTagline)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 0) {
-                Text("Made By ")
-                    .foregroundStyle(.tertiary)
-
-                Button {
-                    if let url = Self.authorURL {
-                        NSWorkspace.shared.open(url)
-                    }
-                } label: {
-                    Text("LIZHICHAO")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(isHoveringAuthor ? Color.accentColor : Color.secondary)
-                        .underline(isHoveringAuthor)
-                }
-                .buttonStyle(.plain)
-                .pointerStyle(.link)
-                .onHover { hovering in
-                    isHoveringAuthor = hovering
-                }
-
-                Text(" with ❤️.")
-                    .foregroundStyle(.tertiary)
-            }
-            .font(.system(size: 11))
-            .lineLimit(1)
-            .fixedSize(horizontal: false, vertical: true)
+        SettingsRow(symbol: "globe", palette: .indigo, title: SettingsCopy.languageTitle) {
+            FullWidthSegmentedPicker(
+                options: CCXLanguagePreference.allCases,
+                titleProvider: { $0.localizedTitle },
+                selection: preference,
+                accessibilityLabel: SettingsCopy.languageTitle,
+                onSelect: onChange
+            )
+            .frame(width: SettingsCopy.wideTrailingControlWidth)
+            .help(SettingsCopy.languageTooltip(for: preference))
         }
-        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -450,7 +412,7 @@ private struct LaunchAtLoginRow: View {
     }
 }
 
-private struct UpdatesSettingRow: View {
+struct UpdatesSettingRow: View {
     @ObservedObject var updateManager: AppUpdateManager
     @Environment(\.colorScheme) private var colorScheme
 
@@ -507,13 +469,22 @@ private struct UpdatesSettingRow: View {
         }
     }
 
-    private var hasStatusSubRow: Bool {
-        switch updateManager.state {
-        case .available, .readyToInstall, .failed:
-            return true
-        case .idle, .checking, .upToDate, .downloading, .verifying, .installing:
-            return false
-        }
+    private var currentUpdateMode: SettingsUpdateMode {
+        SettingsUpdateMode.from(
+            autoCheck: updateManager.automaticallyChecksForUpdates,
+            autoInstall: updateManager.automaticallyInstallsUpdates
+        )
+    }
+
+    private var updateModeBinding: Binding<SettingsUpdateMode> {
+        Binding(
+            get: { currentUpdateMode },
+            set: { newMode in
+                Task { @MainActor in
+                    newMode.apply(to: updateManager)
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -544,34 +515,13 @@ private struct UpdatesSettingRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7.5)
 
-            if updateManager.automaticallyChecksForUpdates {
-                HStack(spacing: 6) {
-                    Text(SettingsCopy.autoInstallUpdatesTitle)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-
-                    Spacer(minLength: 6)
-
-                    Toggle("", isOn: $updateManager.automaticallyInstallsUpdates)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                        .controlSize(.mini)
-                        .accessibilityLabel(SettingsCopy.autoInstallUpdatesTitle)
-                        .help(SettingsCopy.autoInstallUpdatesTooltip)
-                }
-                .padding(.leading, 43)
-                .padding(.trailing, 10)
-                .padding(.bottom, hasStatusSubRow ? 2 : 7)
-            }
-
             switch updateManager.state {
             case .available(let release):
                 HStack(spacing: 6) {
                     Button {
                         NSWorkspace.shared.open(release.releaseURL)
                     } label: {
-                        Text(CCXL10n.text("Release Notes ↗", zh: "更新日志 ↗"))
+                        Text(SettingsCopy.availableReleaseNotesLink)
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                             .lineLimit(1)
@@ -647,122 +597,111 @@ private struct UpdatesSettingRow: View {
 
     @ViewBuilder
     private var trailingControls: some View {
+        let totalWidth = SettingsCopy.wideTrailingControlWidth
+        let buttonWidth = SettingsCopy.updateActionButtonWidth
+        let spacing = SettingsCopy.trailingControlSpacing
+
         switch updateManager.state {
         case .idle, .upToDate:
-            HStack(spacing: 6) {
-                Button(CCXL10n.text("Check", zh: "检查")) {
+            HStack(spacing: spacing) {
+                updateActionButton(title: SettingsCopy.checkUpdatesButton, prominent: false, width: buttonWidth) {
                     updateManager.checkForUpdates(userInitiated: true)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
-                autoCheckToggle
+                updateModePicker
             }
+            .frame(width: totalWidth, alignment: .trailing)
 
         case .checking:
-            HStack(spacing: 6) {
-                Button(CCXL10n.text("Checking…", zh: "检查中…")) {}
-                    .buttonStyle(.bordered)
+            HStack(spacing: spacing) {
+                ProgressView()
                     .controlSize(.small)
-                    .disabled(true)
-                    .fixedSize()
-                autoCheckToggle
+                    .frame(width: buttonWidth)
+                updateModePicker
             }
+            .frame(width: totalWidth, alignment: .trailing)
 
         case .available:
-            HStack(spacing: 6) {
-                Button(CCXL10n.text("Update", zh: "更新")) {
+            HStack(spacing: spacing) {
+                updateActionButton(title: SettingsCopy.updateNowButton, prominent: true, width: buttonWidth) {
                     updateManager.installAvailableUpdate()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize()
-                autoCheckToggle
+                updateModePicker
             }
+            .frame(width: totalWidth, alignment: .trailing)
 
         case .readyToInstall:
-            HStack(spacing: 6) {
-                Button(CCXL10n.text("Restart", zh: "立即更新")) {
+            HStack(spacing: spacing) {
+                updateActionButton(title: SettingsCopy.restartToUpdateButton, prominent: true, width: buttonWidth) {
                     updateManager.installAvailableUpdate()
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .fixedSize()
-                autoCheckToggle
+                updateModePicker
             }
+            .frame(width: totalWidth, alignment: .trailing)
 
         case .downloading(_, let progress):
-            HStack(spacing: 6) {
+            HStack(spacing: spacing) {
                 ProgressView(value: progress)
                     .progressViewStyle(.linear)
-                    .frame(width: 66)
-                Button(CCXL10n.text("Cancel", zh: "取消")) {
+                    .frame(maxWidth: .infinity)
+                updateActionButton(title: CCXL10n.text("Cancel", zh: "取消"), prominent: false, width: buttonWidth) {
                     updateManager.cancelDownload()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
             }
+            .frame(width: totalWidth, alignment: .trailing)
 
         case .verifying, .installing:
             ProgressView()
                 .controlSize(.small)
+                .frame(width: totalWidth, alignment: .trailing)
 
         case .failed(_, let release):
-            HStack(spacing: 6) {
-                Button(SettingsCopy.retryButton) {
+            HStack(spacing: spacing) {
+                updateActionButton(title: SettingsCopy.retryButton, prominent: false, width: buttonWidth) {
                     if release != nil {
                         updateManager.installAvailableUpdate()
                     } else {
                         updateManager.checkForUpdates(userInitiated: true)
                     }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize()
-                autoCheckToggle
+                updateModePicker
             }
+            .frame(width: totalWidth, alignment: .trailing)
         }
     }
 
-    private var autoCheckToggle: some View {
-        Toggle("", isOn: $updateManager.automaticallyChecksForUpdates)
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .accessibilityLabel(SettingsCopy.autoCheckUpdatesAccessibilityLabel)
-            .help(SettingsCopy.autoCheckUpdatesTooltip)
+    @ViewBuilder
+    private func updateActionButton(
+        title: String,
+        prominent: Bool,
+        width: CGFloat,
+        action: @escaping () -> Void
+    ) -> some View {
+        let button = Button(action: action) {
+            Text(title)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+        }
+        .controlSize(.small)
+        .frame(width: width)
+
+        if prominent {
+            button.buttonStyle(.borderedProminent)
+        } else {
+            button.buttonStyle(.bordered)
+        }
     }
-}
 
-// MARK: - Settings Card Surface
-
-private struct CCXSettingsCardModifier: ViewModifier {
-    let cornerRadius: CGFloat
-    @Environment(\.colorScheme) private var colorScheme
-
-    func body(content: Content) -> some View {
-        let fallbackTint = colorScheme == .dark
-            ? Color.white.opacity(0.065)
-            : Color.white.opacity(0.82)
-        let borderColor = colorScheme == .dark
-            ? Color.white.opacity(0.14)
-            : Color.black.opacity(0.085)
-        let shadowColor = colorScheme == .dark ? Color.black.opacity(0.24) : Color.black.opacity(0.035)
-        let shadowRadius: CGFloat = colorScheme == .dark ? 8 : 6
-
-        content
-            .ccxGlassSurface(
-                cornerRadius: cornerRadius,
-                fallbackTint: fallbackTint,
-                borderColor: borderColor
-            )
-            .shadow(color: shadowColor, radius: shadowRadius, x: 0, y: 2)
-    }
-}
-
-private extension View {
-    func ccxSettingsCard(cornerRadius: CGFloat = 12) -> some View {
-        modifier(CCXSettingsCardModifier(cornerRadius: cornerRadius))
+    private var updateModePicker: some View {
+        Picker("", selection: updateModeBinding) {
+            ForEach(SettingsUpdateMode.allCases, id: \.self) { mode in
+                Text(mode.localizedTitle).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .controlSize(.small)
+        .frame(width: SettingsCopy.updateModePickerWidth)
+        .accessibilityLabel(SettingsCopy.updateModeAccessibilityLabel)
+        .help(currentUpdateMode.localizedTooltip)
     }
 }

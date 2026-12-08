@@ -360,6 +360,7 @@ struct MoreShortcutsDisclosureSection: View {
     let onCancelRecording: @MainActor () -> Void
     let onClear: @MainActor (CCXHotKeyAction) -> Void
     let onRetry: @MainActor (CCXHotKeyAction) -> Void
+    let onChangeDelayedSnipDuration: @MainActor (DelayedSnipDuration) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -413,10 +414,12 @@ struct MoreShortcutsDisclosureSection: View {
                             isRecording: hotKeyState.recordingAction == action,
                             liveModifiers: hotKeyState.liveRecordingModifiers,
                             feedback: hotKeyState.optionalFeedbackAction == action ? hotKeyState.optionalFeedbackMessage : nil,
+                            delayedSnipDuration: action == .delayedSnip ? hotKeyState.delayedSnipDuration : nil,
                             onStartRecording: { onStartRecording(action) },
                             onCancelRecording: onCancelRecording,
                             onClear: { onClear(action) },
-                            onRetry: { onRetry(action) }
+                            onRetry: { onRetry(action) },
+                            onChangeDelayedSnipDuration: action == .delayedSnip ? onChangeDelayedSnipDuration : nil
                         )
                     }
                 }
@@ -435,10 +438,12 @@ private struct OptionalShortcutRow: View {
     let isRecording: Bool
     let liveModifiers: NSEvent.ModifierFlags
     let feedback: String?
+    var delayedSnipDuration: DelayedSnipDuration? = nil
     let onStartRecording: @MainActor () -> Void
     let onCancelRecording: @MainActor () -> Void
     let onClear: @MainActor () -> Void
     let onRetry: @MainActor () -> Void
+    var onChangeDelayedSnipDuration: (@MainActor (DelayedSnipDuration) -> Void)? = nil
 
     @State private var isHoveringPill = false
     @State private var isHoveringClear = false
@@ -569,7 +574,8 @@ private struct OptionalShortcutRow: View {
             }
             .padding(.leading, 43)
             .padding(.trailing, 10)
-            .padding(.vertical, 5.5)
+            .padding(.top, 5.5)
+            .padding(.bottom, action == .delayedSnip ? 2 : 5.5)
 
             if let feedback {
                 Text(feedback)
@@ -605,6 +611,41 @@ private struct OptionalShortcutRow: View {
                 .padding(.leading, 43)
                 .padding(.trailing, 10)
                 .padding(.bottom, 5)
+            }
+
+            if action == .delayedSnip,
+               let delayedSnipDuration,
+               let onChangeDelayedSnipDuration
+            {
+                HStack(spacing: 8) {
+                    Text(SettingsCopy.delayedSnipCountdownLabel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    Spacer(minLength: 8)
+
+                    Picker("", selection: Binding(
+                        get: { delayedSnipDuration },
+                        set: { newValue in
+                            Task { @MainActor in onChangeDelayedSnipDuration(newValue) }
+                        }
+                    )) {
+                        ForEach(DelayedSnipDuration.allCases, id: \.self) { option in
+                            Text(option.localizedShortLabel).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.mini)
+                    .fixedSize()
+                    .accessibilityLabel(SettingsCopy.delayedSnipCountdownLabel)
+                    .help(SettingsCopy.delayedSnipCountdownTooltip)
+                }
+                .padding(.leading, 43)
+                .padding(.trailing, 10)
+                .padding(.bottom, 6)
             }
         }
     }

@@ -1,0 +1,1234 @@
+{
+  "entries": [
+    {
+      "version": "0.13.0",
+      "date": "2026-12-08",
+      "summary": {
+        "en": "Delayed Snip, in-app Release Notes, live language switch, and smoother Pin controls",
+        "zhHans": "延迟截屏、应用内更新记录、实时语言切换与贴图交互升级"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Delayed Snip (3s / 5s / 10s)",
+                "zhHans": "延迟截屏（3 / 5 / 10 秒）"
+              },
+              "detail": {
+                "en": "Capture hover menus, tooltips, and popovers with a non-activating floating countdown HUD via the Smart Snip toolbar (D), menu bar quick bar, or optional global shortcut—preserving your selected region when triggered from Snip.",
+                "zhHans": "通过截屏工具栏（D 键，右键切换秒数）、菜单栏快捷栏或可选全局快捷键启动不抢焦点的悬浮倒计时，轻松定格悬停菜单与弹出浮层，工具栏触发时自动保留当前选区。"
+              }
+            },
+            {
+              "title": {
+                "en": "In-App Release Notes & Live Language Switcher",
+                "zhHans": "应用内更新记录与中英实时切换"
+              },
+              "detail": {
+                "en": "Browse full bilingual release history right from Settings, and switch between System, English, and Simplified Chinese instantly without restarting CCX.",
+                "zhHans": "在设置页可直接打开内置双语更新记录窗口，并支持在跟随系统、简体中文与英文之间即时切换，无需重启应用。"
+              }
+            },
+            {
+              "title": {
+                "en": "Hover Close Button on Floating Pins",
+                "zhHans": "贴图左上角悬停关闭按钮"
+              },
+              "detail": {
+                "en": "Hover any image, text, color, or thumbnail pin to reveal a Liquid Glass × button in the top-left corner—one click closes even when CCX is in the background, and ⇧⌘T restores if needed.",
+                "zhHans": "悬停任意图片、文字、色卡或缩略图贴图即可在左上角呼出毛玻璃 × 按钮，后台单击即可直接关闭，误点仍可 ⇧⌘T 一键恢复。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Streamlined Settings & 3-Mode Updates Picker",
+                "zhHans": "设置页精简排版与三档更新策略"
+              },
+              "detail": {
+                "en": "Replaces the update toggles with a single Automatic / Check Only / Manual selector aligned edge-to-edge with the Language picker.",
+                "zhHans": "将更新选项整合为「自动安装 / 仅检查 / 手动检查」三档选择器，并与语言分段控件严格对齐。"
+              }
+            },
+            {
+              "title": {
+                "en": "Crisp Dark Smoked Liquid Glass Contrast",
+                "zhHans": "深色烟熏液态玻璃清晰度升级"
+              },
+              "detail": {
+                "en": "Eliminates washed-out gray glass over bright light-mode backgrounds so the Pin annotation toolbar, zoom HUD, and floating controls stay razor-sharp on white, colorful, and dark screens.",
+                "zhHans": "彻底消除浅色背景与非焦点浮窗下毛玻璃发灰泛白的问题，贴图标注工具栏、缩放提示与各浮层在纯白、彩色与深色画面上都清晰通透。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Reliable Trackpad Pinch & Scroll Zoom on Pins",
+                "zhHans": "修复贴图触控板双指缩放偶发失效"
+              },
+              "detail": {
+                "en": "Routes background trackpad pinch gestures directly to the hovered pin (swallowing underlying app zoom with Accessibility), locks the anchor mid-shrink, relaxes diagonal scroll tolerance, and forwards pinch gestures through selectable text pins.",
+                "zhHans": "支持后台悬停贴图直接双指捏合缩放（授权辅助功能时屏蔽底层应用联动缩放），缩小贴图不中途断触，放宽双指斜向滚动容差，并支持文字贴图选词模式捏合缩放。"
+              }
+            },
+            {
+              "title": {
+                "en": "Scroll Capture Auto Button Alignment",
+                "zhHans": "修复滚动截屏自动按钮图标偏移"
+              },
+              "detail": {
+                "en": "Centers the play/pause icon tightly beside the Auto label inside the Scroll Capture HUD pill.",
+                "zhHans": "修复滚动截屏 HUD 中 Auto 按钮图标偏离文字与边框的问题，保持图标与文案紧凑居中。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.12.1",
+      "date": "2026-12-07",
+      "summary": {
+        "en": "Lighter memory, zero-interference focus, and tighter privacy",
+        "zhHans": "内存瘦身、焦点无干扰与隐私边界加固"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Lower Resident Memory",
+                "zhHans": "更低的常驻内存"
+              },
+              "detail": {
+                "en": "Automatically releases GPU mosaic, scroll stitching, and idle pin caches while capping Retina backing stores on text and color pins.",
+                "zhHans": "自动释放马赛克 GPU、长截屏拼接与闲置贴图缓存，并限制文字和色卡贴图的 Retina 显存占用。"
+              }
+            },
+            {
+              "title": {
+                "en": "Smoother Multi-Display & Accessibility Tracking",
+                "zhHans": "更流畅的多屏与元素识别"
+              },
+              "detail": {
+                "en": "Eliminates redundant multi-display cursor updates and adapts UI element queries on slow apps to keep 120Hz tracking responsive.",
+                "zhHans": "消除多屏下冗余的光标刷新，并对响应较慢的应用自适应节流，保持 120Hz 框选顺滑。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Non-Intrusive Recording & Full-Screen Prompts",
+                "zhHans": "录屏与全屏空间焦点不打扰"
+              },
+              "detail": {
+                "en": "Releases window focus while recording so typing stays in your active app, turns off the mic during pause, and keeps confirmation alerts over full-screen Spaces.",
+                "zhHans": "录屏期间自动让出焦点确保按键直达目标应用，暂停时关闭麦克风采集，并在全屏空间中稳定显示确认弹窗。"
+              }
+            },
+            {
+              "title": {
+                "en": "Scroll HUD & Disk-Full Recording Safeguards",
+                "zhHans": "长截屏 HUD 与磁盘空间保护"
+              },
+              "detail": {
+                "en": "Keeps document keyboard scrolling active during scroll capture and stops GIF recording cleanly if disk space runs out.",
+                "zhHans": "长截屏时不再抢占文档键盘滚动焦点，GIF 录屏遇到磁盘空间不足时即时提示并安全收尾。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "Password-Manager Clipboard Boundary",
+                "zhHans": "自动跳过敏感剪贴板内容"
+              },
+              "detail": {
+                "en": "Automatically ignores concealed and transient clipboard items created by third-party password managers.",
+                "zhHans": "自动忽略密码管理器等第三方应用写入的隐藏或临时剪贴板内容。"
+              }
+            },
+            {
+              "title": {
+                "en": "Check-Only Default Updates & Stronger Verification",
+                "zhHans": "默认仅检查更新与更强校验"
+              },
+              "detail": {
+                "en": "Background updates now check metadata only unless auto-install is opted in, with hardened post-exit signature checks and temporary update cache accounting.",
+                "zhHans": "后台更新默认仅检查版本信息（自动安装需手动开启），并强化安装前签名校验与更新缓存体积统计。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.12.0",
+      "date": "2026-12-06",
+      "summary": {
+        "en": "Record-to-Snip switching, faster OCR, and streaming GIF",
+        "zhHans": "录屏与截屏双向切换、OCR 提速与流式 GIF"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Symmetric Record ↔ Snip Switching",
+                "zhHans": "录屏准备态与智能截屏双向切换"
+              },
+              "detail": {
+                "en": "Press S or click the Snip button in Recording's ready bar to jump straight back to Smart Snip with your exact selected region intact.",
+                "zhHans": "在录屏准备栏按 S 或点击截屏按钮，即可保留当前选区直接切回智能截屏。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Faster Bilingual OCR & Code Punctuation",
+                "zhHans": "更快的本地 OCR 与代码标点还原"
+              },
+              "detail": {
+                "en": "Eliminates OCR cold-start delays with unified CJK+Latin recognition, batches QR scanning, normalizes code punctuation automatically, and shows a live progress toast.",
+                "zhHans": "直接启用统一中英识别模型消除冷启动延迟，单次并行识别二维码，智能还原代码/日志英文标点，并新增持续进度提示。"
+              }
+            },
+            {
+              "title": {
+                "en": "Unified Dark Liquid Glass HUDs",
+                "zhHans": "统一深色烟熏液态玻璃浮层"
+              },
+              "detail": {
+                "en": "Refines recording, scroll capture, annotation, and toast HUDs with higher contrast, zero stray focus rings, and fuller VoiceOver labels.",
+                "zhHans": "统一录屏、长截屏、标注工具栏与轻提示的深色玻璃对比度，消除多余焦点框并完善旁白朗读。"
+              }
+            },
+            {
+              "title": {
+                "en": "Streaming GIF Encoder & Vectorized Audio",
+                "zhHans": "流式 GIF 编码与加速混音"
+              },
+              "detail": {
+                "en": "Streams GIF export directly to disk with bounded RAM, accelerates dual-audio mixing via Accelerate, and skips unchanged frames during scroll capture.",
+                "zhHans": "纯原生流式写入 GIF 显著压低峰值内存，采用向量化加速双路音频混音，长截屏预过滤静止帧。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Workflow Safety & Pin Ergonomics",
+                "zhHans": "工作流防误丢与贴图细节修复"
+              },
+              "detail": {
+                "en": "Guards quitting during active exports, preserves unsaved recordings when Save As is cancelled, allows skipping countdown with Return/Space, and keeps click-through outlines legible at low opacity.",
+                "zhHans": "导出或录屏中退出给出确认保护，取消另存为不再丢失录屏，支持回车/空格跳过倒计时，低透明度下仍清晰显示穿透边框。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "End-to-End Updater Trust Chain & Zero-Disk Mode",
+                "zhHans": "更新信任链加固与纯内存历史模式"
+              },
+              "detail": {
+                "en": "Adds optional offline Ed25519 manifest signatures, archive bomb guards, strict notarization checks, and makes Clear on Quit history strictly in-memory.",
+                "zhHans": "新增离线 Ed25519 清单验签、压缩包炸弹防护与严格公证校验，「退出时清空」历史全程不落盘。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.11.0",
+      "date": "2026-11-28",
+      "summary": {
+        "en": "Extra global shortcuts, history privacy, and recording countdown",
+        "zhHans": "扩展全局快捷键、历史留存策略与录屏倒计时"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "More Global Shortcuts & Quick OCR",
+                "zhHans": "扩展全局快捷键与快速识字"
+              },
+              "detail": {
+                "en": "Bind optional global hotkeys for Quick OCR, Pin from Clipboard, Start/Stop Recording, Toggle All Pins, and Unlock Click-Through with live conflict detection.",
+                "zhHans": "可在设置中为快速识字、剪贴板贴图、开始/停止录屏、显隐贴图与解除穿透配置全局快捷键，并实时检测冲突。"
+              }
+            },
+            {
+              "title": {
+                "en": "Spatial OCR Layout & QR Decoding",
+                "zhHans": "排版还原 OCR 与二维码识别"
+              },
+              "detail": {
+                "en": "Preserves columns, paragraphs, and CJK spacing during OCR, and automatically decodes QR and 2D barcodes.",
+                "zhHans": "智能还原表格分栏、段落与中文间距，并自动识别二维码及常见二维条码。"
+              }
+            },
+            {
+              "title": {
+                "en": "History Retention & Private Clipboard",
+                "zhHans": "历史留存策略与隐私剪贴板"
+              },
+              "detail": {
+                "en": "Choose to keep 20 snips, auto-clear after 24h, clear on quit, or disable history, plus mark CCX copies to skip third-party clipboard managers.",
+                "zhHans": "支持保留 20 条、24 小时自动清理、退出时清空或不保存记录，并可对第三方剪贴板工具隐身。"
+              }
+            },
+            {
+              "title": {
+                "en": "Text Pin Selection, Reopen Closed Pins & Cheat Sheet",
+                "zhHans": "文字贴图选词、恢复贴图与快捷键速查"
+              },
+              "detail": {
+                "en": "Select and copy text inside text pins, reopen recently closed pins with ⇧⌘T, press ? for a shortcut cheat sheet, and use a 3-second countdown with a live mic meter while recording.",
+                "zhHans": "支持文字贴图内划词拷贝、⇧⌘T 恢复最近关闭的贴图、按 ? 呼出快捷键速查，录屏新增 3 秒倒计时与实时麦克风电平表。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Compact Accordion Settings & Cursor-Anchored Toolbar",
+                "zhHans": "双卡片折叠设置页与跟随光标工具栏"
+              },
+              "detail": {
+                "en": "Streamlines Settings into two clean cards with collapsible sections, anchors the snip toolbar near your cursor, and scopes mosaic blur to the active selection.",
+                "zhHans": "设置页重组为精简双卡片折叠布局，截屏工具栏就近停靠于鼠标位置，马赛克仅渲染有效选区以降低显存占用。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "Unified Activity Arbitration & Atomic File Safety",
+                "zhHans": "全局活动仲裁与原子文件安全"
+              },
+              "detail": {
+                "en": "Prevents silent updates or temp cleanup from interrupting active recordings, exports, or save dialogs.",
+                "zhHans": "统一仲裁录屏、导出与保存对话框状态，避免静默更新或缓存清理误中断进行中的任务。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.10.1",
+      "date": "2026-11-27",
+      "summary": {
+        "en": "Adaptive right-aligned floating toolbars on wide selections",
+        "zhHans": "宽选区悬浮工具栏自适应右对齐"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Smarter Floating Toolbar Alignment",
+                "zhHans": "更顺手的悬浮工具栏对齐"
+              },
+              "detail": {
+                "en": "Right-aligns the annotation toolbar on wide selections so primary actions sit directly under your cursor after dragging, while staying centered on smaller regions.",
+                "zhHans": "宽选区下工具栏自动右对齐，拖选松手后主操作触手可及；窄选区保持居中并平滑过渡。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.10.0",
+      "date": "2026-11-26",
+      "summary": {
+        "en": "Workflow polish, cohesive Liquid Glass, and deep hardening",
+        "zhHans": "全链路交互微调、液态玻璃统一与纵深安全加固"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Recent Snips Context Menu & Popover ⌘V Pinning",
+                "zhHans": "最近截屏右键菜单与 ⌘V 快速贴图"
+              },
+              "detail": {
+                "en": "Right-click any recent snip to Pin, Copy, OCR, or Save, press ⌘V inside the popover to pin from clipboard, and reset or copy the recordings path inline.",
+                "zhHans": "最近截屏支持右键直接贴图、拷贝、识字或保存，弹窗内支持 ⌘V 直接贴图，录屏目录支持一键恢复默认。"
+              }
+            },
+            {
+              "title": {
+                "en": "Progressive Esc, Modifier Cues & Click-Through Badge",
+                "zhHans": "渐进式 Esc、操作状态提示与穿透角标"
+              },
+              "detail": {
+                "en": "Adds multi-step Esc rollback while annotating, live 1:1/Move/REC pills, a persistent click-through badge on pins, and live W × H · fps readouts before recording.",
+                "zhHans": "新增标注多级 Esc 退回、1:1/移动/录屏实时徽标、贴图穿透角标，以及录屏前尺寸与帧率实时显示。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Cohesive Liquid Glass & Dark Mode Contrast",
+                "zhHans": "全界面液态玻璃统一与深色对比度优化"
+              },
+              "detail": {
+                "en": "Unifies macOS 26 Liquid Glass and squircle corner styling across all panels, refines Dark Mode tints, and splits the magnifier crosshair to leave the center pixel unobstructed.",
+                "zhHans": "统一所有弹窗与浮层的液态玻璃圆角规范，提升深色模式对比度，取色放大镜十字线镂空中心像素。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "Updater & Local Storage Defense-in-Depth",
+                "zhHans": "更新器与本地存储纵深防护"
+              },
+              "detail": {
+                "en": "Hardens redirect policies, archive collision checks, exclusive recording moves, and input bounds across capture, annotation, pin, and recording pipelines.",
+                "zhHans": "加固更新重定向与压缩包校验、录屏独占原子移动，以及截屏、标注、贴图和录屏全链路边界防护。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.9.4",
+      "date": "2026-11-26",
+      "summary": {
+        "en": "Stale Screen Recording permission recovery & unified signing",
+        "zhHans": "失效录屏权限一键恢复与统一签名体验"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "One-Click Stale Permission Reset",
+                "zhHans": "失效屏幕录制权限一键重置"
+              },
+              "detail": {
+                "en": "Automatically detects stale macOS Screen Recording entries after relaunch and offers a one-click Reset button in Settings and Setup Guide.",
+                "zhHans": "重启后自动检测失效的系统屏幕录制授权记录，并在设置与使用指南中提供一键重置入口。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Consistent Signing Identity Across Upgrades",
+                "zhHans": "升级后保持权限不失效"
+              },
+              "detail": {
+                "en": "Aligns local and release signing identities so upgrading CCX preserves macOS Screen Recording and Accessibility grants.",
+                "zhHans": "统一开发与发布版签名身份，更新或覆盖安装后不再导致录屏与辅助功能权限失效。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.9.3",
+      "date": "2026-11-26",
+      "summary": {
+        "en": "Resource Usage overview, lower idle footprint, and hardening",
+        "zhHans": "资源占用面板、待机降耗与底层安全加固"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Resource Usage Overview in Settings",
+                "zhHans": "设置页新增资源占用概览"
+              },
+              "detail": {
+                "en": "Inspect live memory footprint, retained snips, active pins, and local cache size in a collapsible card with zero polling while closed or hidden.",
+                "zhHans": "折叠面板实时展示内存、历史截屏、贴图与缓存体积，收起或关闭窗口时零后台轮询。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Lower Idle Memory, VRAM & CPU Usage",
+                "zhHans": "全面降低待机内存、显存与 CPU 占用"
+              },
+              "detail": {
+                "en": "Uses lazy PNG-backed history, native NV12 video capture (62.5% less VRAM), faster scroll stitching, and 1fps throttling while recording is paused.",
+                "zhHans": "历史截屏按需解码，视频录制切换至原生 NV12 节省 62.5% 显存，加速长截屏拼接并在暂停录屏时降至 1fps。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "Stricter Archive, Signature & File-Descriptor Guards",
+                "zhHans": "更严格的压缩包、签名与文件句柄安全防护"
+              },
+              "detail": {
+                "en": "Hardens update archive validation, nested code-signature verification, atomic Quick Save PNG creation, and symlink-safe private cache operations.",
+                "zhHans": "加固更新包结构与嵌套签名校验、快速保存原子防冲突，以及私密缓存目录防符号链接攻击。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.9.2",
+      "date": "2026-11-25",
+      "summary": {
+        "en": "Translucent rounded windows and transparent pin annotations",
+        "zhHans": "半透明圆角窗口截屏与透明底贴图标注修复"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Translucent Window Corners & Display Scale",
+                "zhHans": "半透明窗口圆角与屏幕缩放修复"
+              },
+              "detail": {
+                "en": "Preserves translucent titlebars and sidebars on rounded window snips and discards stale corner masks if a window moves or resizes.",
+                "zhHans": "圆角窗口截屏完整保留半透明标题栏与侧边栏，窗口移动或缩放时自动失效旧圆角遮罩。"
+              }
+            },
+            {
+              "title": {
+                "en": "Transparent-Background Pin Annotations & Mosaic",
+                "zhHans": "透明背景贴图标注与马赛克保留 Alpha"
+              },
+              "detail": {
+                "en": "Retains annotations and blur/pixelation cleanly over transparent backgrounds while preserving rounded edges and refreshing scroll HUD shadows.",
+                "zhHans": "透明背景图片上的标注与模糊/马赛克导出不再破坏原有透明度与圆角，并修复长截屏浮层阴影刷新。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.9.1",
+      "date": "2026-11-25",
+      "summary": {
+        "en": "Distinct custom Pen and Highlighter toolbar icons",
+        "zhHans": "画笔与荧光笔工具栏图标区分优化"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Unmistakable Pen & Highlighter Silhouettes",
+                "zhHans": "清晰可辨的画笔与荧光笔图标"
+              },
+              "detail": {
+                "en": "Replaces visually similar diagonal pen icons with a clean S-wave for Pen and a chisel-nib highlight swath for Highlighter across both English and Chinese.",
+                "zhHans": "将易混淆的斜向笔形替换为清晰的自由曲线（画笔）与宽斜头笔锋（荧光笔），中英文界面视觉完全一致。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.9.0",
+      "date": "2026-11-25",
+      "summary": {
+        "en": "Adaptive smart rounded-corner window capture and pins",
+        "zhHans": "自适应智能圆角窗口截屏与无框圆角贴图"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Adaptive Smart Window-Corner Capture",
+                "zhHans": "自适应真实窗口圆角截取"
+              },
+              "detail": {
+                "en": "Automatically preserves true macOS rounded corners on window and overlay card snips while keeping custom drag regions cleanly square.",
+                "zhHans": "截取窗口与系统浮层卡片时自动保留真实 macOS 圆角，手动框选或子元素仍保持利落直角。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Borderless Rounded Pins & Clean Mosaic Corners",
+                "zhHans": "无框圆角贴图阴影与马赛克防溢边"
+              },
+              "detail": {
+                "en": "Renders rounded-corner pins with natural WindowServer shadows across rotations and flips, and keeps blur/pixelation strictly inside transparent window edges.",
+                "zhHans": "圆角贴图在旋转和翻转下呈现自然圆角阴影，模糊与马赛克严格裁切在窗口透明边缘之内。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.8.3",
+      "date": "2026-11-25",
+      "summary": {
+        "en": "Crisp Liquid Glass corner clipping and toolbar icon polish",
+        "zhHans": "液态玻璃圆角裁切与文字工具图标优化"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Clean Continuous Corners on Popover & Floating HUDs",
+                "zhHans": "消除菜单栏弹窗与浮层四角阴影溢色"
+              },
+              "detail": {
+                "en": "Clips Liquid Glass surfaces cleanly to continuous rounded corners across the menu bar popover, annotation toolbar, scroll HUD, and recording controls.",
+                "zhHans": "修复菜单栏弹窗、标注栏、长截屏与录屏浮层的液态玻璃圆角裁切，彻底消除直角阴影伪影。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Locale-Independent Text Tool Icon",
+                "zhHans": "中英一致的文字工具图标"
+              },
+              "detail": {
+                "en": "Uses a dedicated T-beam vector icon for the Text tool and unifies hover pill sizing across all annotation toolbar buttons.",
+                "zhHans": "为文字标注换用统一的 T| 矢量图标，并统一全部工具栏按钮的悬停与选中胶囊尺寸。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.8.2",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Updater archive validation and file-safety hardening",
+        "zhHans": "更新压缩包校验与本地文件安全加固"
+      },
+      "sections": [
+        {
+          "kind": "security",
+          "items": [
+            {
+              "title": {
+                "en": "Pre-Extraction ZIP Validation & Host Allowlisting",
+                "zhHans": "解压前更新包检查与域名白名单"
+              },
+              "detail": {
+                "en": "Inspects update ZIP archives for path traversal, symlinks, and oversized payloads before extraction under a strict GitHub host allowlist.",
+                "zhHans": "解压前严格检查更新包路径穿越、符号链接与体积上限，并锁定官方 GitHub 下载域名白名单。"
+              }
+            },
+            {
+              "title": {
+                "en": "Symlink-Safe Saving & Security Policy",
+                "zhHans": "防符号链接保存与安全政策文档"
+              },
+              "detail": {
+                "en": "Hardens PNG quick-save, recording file moves, and pasteboard cleanup against symlinks, and publishes SECURITY.md.",
+                "zhHans": "加固图片快速保存、录屏移动与临时剪贴板清理的符号链接防护，并发布 SECURITY.md 安全说明。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.8.1",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Vibrant Apple-calibrated icon badges and pin editing access",
+        "zhHans": "全新渐变图标徽章与更顺手的贴图标注入口"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Vibrant Visual Refresh Across Popover, Settings & Guide",
+                "zhHans": "弹窗、设置与指南视觉焕新"
+              },
+              "detail": {
+                "en": "Introduces luminous Apple-calibrated gradient icon badges, soft top surface washes, and crisper contrast across Light and Dark Modes.",
+                "zhHans": "引入通透的渐变圆角图标徽章、顶部柔光背景与更高对比度控件，浅色与深色模式同样精致。"
+              }
+            },
+            {
+              "title": {
+                "en": "Easier Pin Annotation Summoning",
+                "zhHans": "更快捷地呼出贴图标注工具栏"
+              },
+              "detail": {
+                "en": "Adds a hover edit button in the corner of image pins, promotes Show Toolbar to the top of the context menu, and improves double-click reliability.",
+                "zhHans": "贴图右下角新增悬停编辑按钮，右键菜单置顶「显示工具栏」，并优化双击响应防止与拖拽冲突。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.8.0",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Seamless background pre-download and silent idle updates",
+        "zhHans": "后台预下载与空闲/退出静默自动更新"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Background Pre-Download & Smooth Idle Install",
+                "zhHans": "后台校验预下载与空闲平滑更新"
+              },
+              "detail": {
+                "en": "Downloads and verifies eligible releases in the background, then installs cleanly once CCX is idle or when you quit — or immediately via one click on Restart.",
+                "zhHans": "后台预先下载并校验更新包，在无活动任务时或退出应用时平滑完成替换，也可一键立即重启更新。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Ergonomic Toolbar Action Order",
+                "zhHans": "更符合直觉的拷贝/保存按钮顺序"
+              },
+              "detail": {
+                "en": "Places Copy in the trailing primary slot across Smart Snip, Pin Annotation, and Scroll Capture toolbars.",
+                "zhHans": "将「拷贝」统一置于截屏、贴图标注与长截屏工具栏最右侧的主操作位。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.7.0",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Automatic Simplified Chinese and English localization",
+        "zhHans": "原生简体中文与英文自动双语适配"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Full Bilingual Support (English & Simplified Chinese)",
+                "zhHans": "全应用自动中英双语界面"
+              },
+              "detail": {
+                "en": "Automatically follows macOS Language & Region across Settings, Popover, Setup Guide, overlays, floating pins, recording HUDs, toasts, and permission prompts.",
+                "zhHans": "自动跟随 macOS 系统语言与地区，覆盖设置、弹窗、指南、截屏/录屏浮层、贴图菜单与系统权限提示。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Single-Line Bilingual Layout Precision",
+                "zhHans": "双语单行无截断布局打磨"
+              },
+              "detail": {
+                "en": "Refines every button, badge, and hint so both English and Simplified Chinese render crisply without wrapping or truncation.",
+                "zhHans": "逐项精调按钮、徽标与提示文案，确保中英文在紧凑窗口内均单行清晰呈现、不折行不截断。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.6.0",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Customizable global Snip shortcut with conflict detection",
+        "zhHans": "自定义全局截屏快捷键与冲突检测"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Custom Snip Shortcut Recorder",
+                "zhHans": "自定义全局截屏快捷键"
+              },
+              "detail": {
+                "en": "Click the Snip Shortcut keycaps in Settings to record your preferred combo with one-click reset to ⌃⌘X and live macOS/app conflict detection.",
+                "zhHans": "点击设置页截屏快捷键即可录制自定义组合键，支持一键恢复默认 ⌃⌘X 及系统/应用冲突实时提示。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Two-Card Settings Layout",
+                "zhHans": "清晰的双卡片设置页布局"
+              },
+              "detail": {
+                "en": "Groups Preferences and Permissions into two crisp Liquid Glass cards so aligned toggles never shift when hints appear.",
+                "zhHans": "将偏好设置与系统权限清晰分区为两张液态玻璃卡片，提示展开时不引起周边控件跳动。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.5.0",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Verified native in-app updater powered by GitHub Releases",
+        "zhHans": "原生内置安全更新器上线"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Zero-Dependency Verified In-App Updater",
+                "zhHans": "零依赖安全应用内更新"
+              },
+              "detail": {
+                "en": "Checks GitHub Releases over HTTPS with streaming SHA-256 verification, Apple Developer ID signature validation, and rollback-safe atomic replacement.",
+                "zhHans": "通过 HTTPS 检查 GitHub Releases，内置流式 SHA-256 校验、Developer ID 签名验证与可回滚原子替换。"
+              }
+            },
+            {
+              "title": {
+                "en": "Settings & Popover Update Controls",
+                "zhHans": "设置与菜单栏更新提醒"
+              },
+              "detail": {
+                "en": "Adds update status and progress controls in Settings plus a non-intrusive dismissible banner in the menu bar popover.",
+                "zhHans": "在设置页新增检查更新与下载进度条，并在菜单栏弹窗顶部提供可收起的新版本提示条。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.4.4",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Dedicated recordings folder with popover quick-open",
+        "zhHans": "独立录屏目录与菜单栏快捷打开"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Dedicated Recordings Folder",
+                "zhHans": "独立默认录屏保存目录"
+              },
+              "detail": {
+                "en": "Saves MP4, MOV, and GIF recordings to ~/Movies/CCX independently from screenshot save paths, customizable in Settings.",
+                "zhHans": "录屏默认保存至 ~/Movies/CCX，与 PNG 截屏保存路径互不干扰，可在设置中自由更改。"
+              }
+            },
+            {
+              "title": {
+                "en": "Quick-Open Recordings from Popover",
+                "zhHans": "弹窗一键直达录屏文件夹"
+              },
+              "detail": {
+                "en": "Hover or right-click the Record tile in the menu bar popover to jump straight to your recordings folder in Finder.",
+                "zhHans": "悬停或右键点击菜单栏弹窗中的「录屏」磁贴，即可在访达中快速打开录屏目录。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.4.3",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Accurate hit-testing on ultra-wide and tall recent snips",
+        "zhHans": "修复超宽/超长最近截屏缩略图点击越界"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Recent Snips Thumbnail Hit-Testing",
+                "zhHans": "缩略图点击热区精准约束"
+              },
+              "detail": {
+                "en": "Keeps each recent snip's hover and click hit-test strictly inside its thumbnail bounds so ultra-wide or tall snips never block neighbors.",
+                "zhHans": "严格限制每张最近截屏缩略图的悬停与点击热区，超宽或超长截屏不再遮挡相邻项点击。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.4.2",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Scrollable 20-item Recent Snips strip with edge fade",
+        "zhHans": "最近截屏升级为 20 条可滑动预览条"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Full 20-Item Recent Snips Strip",
+                "zhHans": "完整展示最近 20 条截屏记录"
+              },
+              "detail": {
+                "en": "Upgrades the menu bar popover strip to smoothly scroll across up to 20 saved snips with edge fading, count badge, and hover step arrows.",
+                "zhHans": "菜单栏弹窗支持平滑横向浏览最多 20 条历史截屏，新增数量徽标、边缘渐隐与鼠标翻页按钮。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.4.1",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Multi-display window placement and crisp window sizing",
+        "zhHans": "多显示器窗口定位与紧凑窗口尺寸修复"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Settings, Setup Guide & Popover Sizing",
+                "zhHans": "修复设置、指南与弹窗底部裁切"
+              },
+              "detail": {
+                "en": "Eliminates titlebar safe-area clipping so Settings, Setup Guide, and the menu bar popover render with balanced breathing room.",
+                "zhHans": "修复透明标题栏安全区引发的底部裁切，让设置页、使用指南与菜单栏弹窗留白均衡舒适。"
+              }
+            },
+            {
+              "title": {
+                "en": "Multi-Display Window Placement & Popover Capture",
+                "zhHans": "多屏居中定位与弹窗自身可截取"
+              },
+              "detail": {
+                "en": "Opens Settings and Setup Guide on the active monitor and restores capturing CCX's own menu bar popover via ⌃⌘X.",
+                "zhHans": "确保设置与使用指南始终在当前活动屏幕弹出，并恢复使用 ⌃⌘X 截取 CCX 自身菜单栏弹窗。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.4.0",
+      "date": "2026-11-24",
+      "summary": {
+        "en": "Hardware-accelerated Screen Recording, inline pin editing & Universal Binary",
+        "zhHans": "硬件加速录屏、贴图二次标注与通用二进制发布"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Hardware-Accelerated Screen Recording",
+                "zhHans": "硬件加速区域与全屏录屏"
+              },
+              "detail": {
+                "en": "Record MP4 (H.264), MOV (HEVC), or GIF via VideoToolbox with system audio + microphone mixing, true pause/resume, and quick save or copy.",
+                "zhHans": "支持 MP4、MOV 与 GIF 硬件加速录制，提供系统声音与麦克风双路混音、真正暂停续录及一键拷贝保存。"
+              }
+            },
+            {
+              "title": {
+                "en": "Persistent Recent Snips & Inline Pin Annotation",
+                "zhHans": "持久化最近截屏与贴图内二次标注"
+              },
+              "detail": {
+                "en": "Saves recent snips privately across restarts with duplicate pin prevention, and lets you annotate floating image pins directly.",
+                "zhHans": "跨重启私密保存最近截屏并自动防重复贴图，同时支持在悬浮贴图内随时二次标注。"
+              }
+            },
+            {
+              "title": {
+                "en": "Universal Binary & Setup Guide Polish",
+                "zhHans": "Apple Silicon / Intel 通用版与引导完善"
+              },
+              "detail": {
+                "en": "Ships signed Universal Binary (arm64 + x86_64) releases with Hardened Runtime and streamlined first-run onboarding.",
+                "zhHans": "支持 Apple Silicon 与 Intel 双架构通用发布包，启用强化运行时并打磨首次启动引导。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "GPU Compositing, Memory Budgets & File Safety",
+                "zhHans": "GPU 合成加速、内存上限与隐私目录安全"
+              },
+              "detail": {
+                "en": "Upgrades magnifier and image pins to GPU compositing, scopes keyboard monitors cleanly, and hardens private cache permissions.",
+                "zhHans": "取色放大镜与贴图升级为 GPU 合成渲染，精准限定快捷键作用域并加固私密缓存目录权限。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.3.3",
+      "date": "2026-11-22",
+      "summary": {
+        "en": "Smarter region detection and smoother annotation editing",
+        "zhHans": "区域识别优化、直接编辑标注框与平滑线宽调节"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Detection, Annotation Editing & Mosaic Clarity",
+                "zhHans": "识别精度、标注交互与马赛克清晰度提升"
+              },
+              "detail": {
+                "en": "Improves smart region detection, direct annotation box resizing/moving, mosaic clarity, and continuous stroke-size control.",
+                "zhHans": "提升智能区域识别准确度，支持直接拖拽调整标注框，增强马赛克效果清晰度与连续粗细调节。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.3.2",
+      "date": "2026-11-22",
+      "summary": {
+        "en": "Scroll capture accuracy and consistent menu bar toggling",
+        "zhHans": "长截屏拼接精度提升与菜单栏点击统一"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Scroll Stitching & Menu Bar Click Behavior",
+                "zhHans": "长截屏尺寸同步、侧栏识别与菜单栏一致触发"
+              },
+              "detail": {
+                "en": "Fixes scrolling capture dimension sync, sidebar detection, and small-scroll stitching accuracy, and toggles the popover consistently on left or right click.",
+                "zhHans": "修复长截屏尺寸同步、侧边栏识别与小幅滚动拼接精度，统一菜单栏左/右键切换弹窗体验。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.3.1",
+      "date": "2026-11-22",
+      "summary": {
+        "en": "Fixed-sidebar detection during scrolling capture",
+        "zhHans": "长截屏新增固定侧边栏识别与圆角裁切"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Sidebar-Aware Scroll Stitching",
+                "zhHans": "固定侧边栏识别与圆角遮罩"
+              },
+              "detail": {
+                "en": "Detects fixed sidebars and preserves window corner masking while stitching scrolling screenshots.",
+                "zhHans": "长截屏拼接时自动识别页面固定侧边栏，并保留窗口圆角裁切效果。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.3.0",
+      "date": "2026-11-22",
+      "summary": {
+        "en": "Native scrolling screenshot capture and 120Hz magnifier",
+        "zhHans": "原生滚动长截屏与 120Hz 高刷取色框选"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "Native Scroll Capture with Live Preview",
+                "zhHans": "原生滚动长截屏与实时拼接预览"
+              },
+              "detail": {
+                "en": "Press L during snip to capture long pages with sticky-header stitching, live preview strip, and optional auto-scroll.",
+                "zhHans": "截屏选区后按 L 开启长截屏，支持吸顶栏智能拼接、实时预览条与自动滚动。"
+              }
+            },
+            {
+              "title": {
+                "en": "120Hz Selection & Precision Controls",
+                "zhHans": "120Hz 顺滑跟踪与精细选区控制"
+              },
+              "detail": {
+                "en": "Optimizes 120Hz magnifier and element detection while adding Shift square drag, Space move, and Option-arrow edge resizing.",
+                "zhHans": "优化 120Hz 放大镜与界面元素识别，新增 Shift 正方形拖拽、空格平移与 Option+方向键微调。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "version": "0.2.0",
+      "date": "2026-11-22",
+      "summary": {
+        "en": "Smart Snip, Vision OCR, floating pins, and quick onboarding",
+        "zhHans": "智能截屏、本地 OCR、悬浮贴图与新手引导初版"
+      },
+      "sections": [
+        {
+          "kind": "added",
+          "items": [
+            {
+              "title": {
+                "en": "On-Device OCR, Quick Save & Repeat Snip",
+                "zhHans": "本地 Vision OCR、快速保存与重复上次区域"
+              },
+              "detail": {
+                "en": "Introduces native Apple Vision text recognition, repeat-last-region snipping, quick-save PNG, and a draggable annotation toolbar.",
+                "zhHans": "上线原生 Apple Vision 文字识别、重复上次区域截屏、快速保存 PNG 与可拖拽标注工具栏。"
+              }
+            },
+            {
+              "title": {
+                "en": "Floating Pin Transforms & Trackpad Onboarding",
+                "zhHans": "悬浮贴图变换控制与触控板滑动引导"
+              },
+              "detail": {
+                "en": "Adds pin flip, border/shadow toggles, live zoom HUD, fast clipboard peek, and a swipeable Setup Guide.",
+                "zhHans": "支持贴图翻转、边框与阴影开关、缩放 HUD、零解码剪贴板预览，以及支持触控板滑动的使用指南。"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

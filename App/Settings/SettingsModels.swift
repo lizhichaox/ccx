@@ -10,14 +10,111 @@ enum SettingsDisclosureSection: Hashable, Sendable {
     case resourceUsage
 }
 
+/// Unified 3-state update preference backed by `AppUpdateManager.automaticallyChecksForUpdates`
+/// and `AppUpdateManager.automaticallyInstallsUpdates`.
+enum SettingsUpdateMode: String, CaseIterable, Hashable, Sendable {
+    case manual
+    case autoCheck
+    case autoInstall
+
+    static func from(autoCheck: Bool, autoInstall: Bool) -> SettingsUpdateMode {
+        guard autoCheck else { return .manual }
+        return autoInstall ? .autoInstall : .autoCheck
+    }
+
+    var automaticallyChecks: Bool {
+        self != .manual
+    }
+
+    var automaticallyInstalls: Bool {
+        self == .autoInstall
+    }
+
+    var localizedTitle: String {
+        switch self {
+        case .manual:
+            CCXL10n.text("Manual", zh: "手动")
+        case .autoCheck:
+            CCXL10n.text("Auto-Check", zh: "自动检查")
+        case .autoInstall:
+            CCXL10n.text("Auto-Install", zh: "自动安装")
+        }
+    }
+
+    var localizedIdleSubtitle: String {
+        switch self {
+        case .manual:
+            CCXL10n.text("Check on demand", zh: "仅手动检查")
+        case .autoCheck:
+            CCXL10n.text("Daily · Notify only", zh: "每日检查 · 仅提醒")
+        case .autoInstall:
+            CCXL10n.text("Install when idle", zh: "空闲时自动安装")
+        }
+    }
+
+    var localizedTooltip: String {
+        switch self {
+        case .manual:
+            CCXL10n.text(
+                "Only check for updates when you click Check",
+                zh: "仅在点击“检查”时手动检查更新"
+            )
+        case .autoCheck:
+            CCXL10n.text(
+                "Check for new versions daily without downloading automatically",
+                zh: "每日在后台检查新版本，发现更新后仅提示而不自动下载"
+            )
+        case .autoInstall:
+            CCXL10n.text(
+                "Check daily, download verified updates, and install when idle or quitting",
+                zh: "每日检查并下载校验更新，在空闲或退出时平滑安装"
+            )
+        }
+    }
+
+    @MainActor
+    func apply(to updateManager: AppUpdateManager) {
+        let targetChecks = automaticallyChecks
+        let targetInstalls = automaticallyInstalls
+        // Disable auto-install before mutating auto-check so disabling never transiently triggers auto-install.
+        if !targetInstalls && updateManager.automaticallyInstallsUpdates != targetInstalls {
+            updateManager.automaticallyInstallsUpdates = targetInstalls
+        }
+        if updateManager.automaticallyChecksForUpdates != targetChecks {
+            updateManager.automaticallyChecksForUpdates = targetChecks
+        }
+        if targetInstalls && updateManager.automaticallyInstallsUpdates != targetInstalls {
+            updateManager.automaticallyInstallsUpdates = targetInstalls
+        }
+    }
+}
+
 /// Live localized copy and layout constants rendered by the Settings window.
 /// Referenced directly by Settings SwiftUI views and verified by `CCXTests` layout width tests.
 enum SettingsCopy {
     static let windowWidth: CGFloat = 368
     static let cardInnerWidth: CGFloat = 316
     static let subRowWidth: CGFloat = 283
+    static let trailingControlSpacing: CGFloat = 6
 
+    /// Shared width for the wide trailing controls (`Language` segmented picker and
+    /// `Updates` action + mode picker) so both rows share crisp vertical alignment and
+    /// never shift horizontally when switching update modes.
+    static var wideTrailingControlWidth: CGFloat {
+        CCXL10n.currentLanguage == .zhHans ? 160 : 170
+    }
+
+    static var updateModePickerWidth: CGFloat {
+        CCXL10n.currentLanguage == .zhHans ? 90 : 104
+    }
+
+    static var updateActionButtonWidth: CGFloat {
+        wideTrailingControlWidth - updateModePickerWidth - trailingControlSpacing
+    }
+
+    static var windowTitle: String { CCXL10n.text("CCX Settings", zh: "CCX 设置") }
     static var updatesTitle: String { CCXL10n.text("Updates", zh: "更新") }
+    static var languageTitle: String { CCXL10n.text("Language", zh: "语言") }
     static var launchAtLoginTitle: String { CCXL10n.text("Launch at Login", zh: "开机自启") }
     static var launchAtLoginApprove: String { CCXL10n.text("Approve", zh: "批准") }
     static var launchAtLoginApprovalHint: String {
@@ -48,6 +145,13 @@ enum SettingsCopy {
         CCXL10n.text("Quick OCR, Pin, Record & more", zh: "快速识字、贴图、录屏等")
     }
     static var conflictBadge: String { CCXL10n.text("Conflict", zh: "有冲突") }
+    static var delayedSnipCountdownLabel: String { CCXL10n.text("Countdown", zh: "倒计时") }
+    static var delayedSnipCountdownTooltip: String {
+        CCXL10n.text(
+            "Default delay when triggered by shortcut",
+            zh: "使用快捷键触发时的默认倒计时"
+        )
+    }
 
     static var storageAndPrivacyTitle: String { CCXL10n.text("Storage & Privacy", zh: "存储与隐私") }
     static var recordingsTitle: String { CCXL10n.text("Recordings", zh: "录屏目录") }
@@ -73,39 +177,47 @@ enum SettingsCopy {
         CCXL10n.text("Local captures & OCR · Zero telemetry", zh: "本地截屏与 OCR · 零遥测")
     }
 
-    static var autoCheckUpdatesAccessibilityLabel: String {
-        CCXL10n.text("Check for Updates Automatically", zh: "自动检查更新")
+    static var updateModeAccessibilityLabel: String {
+        CCXL10n.text("Update Mode", zh: "更新方式")
     }
-    static var autoCheckUpdatesTooltip: String {
-        CCXL10n.text(
-            "Check for new versions daily in the background",
-            zh: "每日在后台自动检查新版本"
-        )
-    }
-    static var autoInstallUpdatesTitle: String {
-        CCXL10n.text("Auto-download & install when idle", zh: "空闲时自动下载并安装")
-    }
-    static var autoInstallUpdatesTooltip: String {
-        CCXL10n.text(
-            "Automatically download verified updates and install when idle or quitting",
-            zh: "自动在后台下载并校验更新，在空闲或退出时平滑安装"
-        )
-    }
+    static var checkUpdatesButton: String { CCXL10n.text("Check", zh: "检查") }
+    static var updateNowButton: String { CCXL10n.text("Update", zh: "更新") }
+    static var restartToUpdateButton: String { CCXL10n.text("Restart", zh: "立即更新") }
     static var updateReadyAutoHint: String {
         CCXL10n.text("Installs automatically when idle.", zh: "空闲或退出时自动平滑更新")
     }
     static var updateReadyManualHint: String {
         CCXL10n.text("Ready to install on restart.", zh: "点击即可快速重启完成更新")
     }
-    static var notesLink: String { CCXL10n.text("Notes ↗", zh: "日志 ↗") }
+    static var releaseNotesLabel: String { CCXL10n.text("Release Notes", zh: "更新记录") }
+    static var availableReleaseNotesLink: String { CCXL10n.text("Release Notes ↗", zh: "更新记录 ↗") }
+    static var notesLink: String { CCXL10n.text("Notes ↗", zh: "记录 ↗") }
+    static var copyVersionMenuTitle: String { CCXL10n.text("Copy Version", zh: "拷贝版本号") }
+    static var viewReleaseNotesMenuTitle: String { CCXL10n.text("View Release Notes", zh: "查看更新记录") }
+    static var versionReleaseNotesTooltip: String {
+        CCXL10n.text(
+            "View Release Notes · Right-click to copy version",
+            zh: "点击查看更新记录 · 右键拷贝版本号"
+        )
+    }
 
     static func updatesIdleSubtitle(autoCheck: Bool, autoInstall: Bool) -> String {
-        guard autoCheck else {
-            return CCXL10n.text("Manual", zh: "手动检查")
+        SettingsUpdateMode.from(autoCheck: autoCheck, autoInstall: autoInstall).localizedIdleSubtitle
+    }
+
+    static func languageTooltip(for preference: CCXLanguagePreference) -> String {
+        switch preference {
+        case .system:
+            let active = CCXL10n.systemLanguage.localizedDisplayName
+            return CCXL10n.text(
+                "Follow macOS language (\(active))",
+                zh: "跟随 macOS 系统语言（当前：\(active)）"
+            )
+        case .zhHans:
+            return CCXL10n.text("Always use Simplified Chinese", zh: "始终使用简体中文")
+        case .en:
+            return CCXL10n.text("Always use English", zh: "始终使用英文")
         }
-        return autoInstall
-            ? CCXL10n.text("Auto-install", zh: "自动安装")
-            : CCXL10n.text("Auto-check", zh: "自动检查")
     }
 
     static func updateReadyHint(autoCheck: Bool, autoInstall: Bool) -> String {
@@ -191,6 +303,9 @@ final class SettingsHotKeyState: ObservableObject {
     @Published var isCustomRecordingsFolder: Bool
     @Published var historyRetention: SnipHistoryRetention
     @Published var concealFromClipboardManagers: Bool
+    @Published var languagePreference: CCXLanguagePreference
+    @Published var delayedSnipDuration: DelayedSnipDuration
+    @Published var languageRevision: UInt64 = 0
     @Published var maxContentHeight: CGFloat? = nil
     @Published var measuredContentHeight: CGFloat = 0
 
@@ -203,7 +318,9 @@ final class SettingsHotKeyState: ObservableObject {
         recordingsFolderPath: String = "~/Movies/CCX",
         isCustomRecordingsFolder: Bool = false,
         historyRetention: SnipHistoryRetention = .keep20,
-        concealFromClipboardManagers: Bool = false
+        concealFromClipboardManagers: Bool = false,
+        languagePreference: CCXLanguagePreference = CCXL10n.preferredLanguage,
+        delayedSnipDuration: DelayedSnipDuration = .threeSeconds
     ) {
         self.snipCombo = snipCombo
         self.isSnipRegistered = isSnipRegistered
@@ -214,6 +331,8 @@ final class SettingsHotKeyState: ObservableObject {
         self.isCustomRecordingsFolder = isCustomRecordingsFolder
         self.historyRetention = historyRetention
         self.concealFromClipboardManagers = concealFromClipboardManagers
+        self.languagePreference = languagePreference
+        self.delayedSnipDuration = delayedSnipDuration
     }
 }
 
@@ -253,6 +372,12 @@ final class SettingsLaunchAtLoginState: ObservableObject {
             serviceStatus = SMAppService.mainApp.status
         } catch {
             serviceStatus = SMAppService.mainApp.status
+            errorMessage = SettingsCopy.launchAtLoginError
+        }
+    }
+
+    func refreshLocalization() {
+        if errorMessage != nil {
             errorMessage = SettingsCopy.launchAtLoginError
         }
     }

@@ -3,6 +3,7 @@ import AppKit
 import CCXCore
 import CCXRecord
 import Foundation
+import SwiftUI
 import XCTest
 
 /// Verifies live localized strings and formatting helpers directly from `App/` against single-line
@@ -19,6 +20,22 @@ final class AppLocalizationLayoutTests: XCTestCase {
         XCTAssertFalse(text.isEmpty, "UI string must not be empty")
         XCTAssertFalse(text.contains("\n"), "Single-line UI string '\(text)' must not contain newlines")
         return ceil(NSAttributedString(string: text, attributes: [.font: font]).size().width)
+    }
+
+    private func findFirstSubview<T: NSView>(
+        ofType type: T.Type,
+        in view: NSView,
+        where predicate: (T) -> Bool = { _ in true }
+    ) -> T? {
+        if let match = view as? T, predicate(match) {
+            return match
+        }
+        for subview in view.subviews {
+            if let match = findFirstSubview(ofType: type, in: subview, where: predicate) {
+                return match
+            }
+        }
+        return nil
     }
 
     // MARK: - Settings (368pt window / 316pt card inner / 283pt sub-row)
@@ -97,7 +114,7 @@ final class AppLocalizationLayoutTests: XCTestCase {
                 )
 
                 // 5. More Shortcuts disclosure header & optional shortcut rows.
-                for badge in [nil, "5", SettingsCopy.conflictBadge] {
+                for badge in [nil, "\(CCXHotKeyAction.optionalActions.count)", SettingsCopy.conflictBadge] {
                     let width = measureDisclosure(
                         title: SettingsCopy.moreShortcutsTitle,
                         subtitle: SettingsCopy.moreShortcutsSubtitle,
@@ -116,6 +133,7 @@ final class AppLocalizationLayoutTests: XCTestCase {
                     SettingsCopy.liveRecordingLabel(for: [.control, .option, .shift, .command]),
                     font: NSFont.systemFont(ofSize: 11.0, weight: .semibold)
                 ) + 18 + 4 + 20
+                XCTAssertTrue(CCXHotKeyAction.optionalActions.contains(.delayedSnip))
                 for action in CCXHotKeyAction.optionalActions {
                     let nameW = measureWidth(action.displayName, font: actionTitleFont)
                     let rowWidth = nameW + 8 + max(notSetW, maxLiveRecordingW)
@@ -125,6 +143,37 @@ final class AppLocalizationLayoutTests: XCTestCase {
                         "[\(language.rawValue)] OptionalShortcutRow '\(action.displayName)' measured \(rowWidth)pt > \(optionalRowAvailableWidth)pt"
                     )
                 }
+
+                // 5b. Delayed Snip countdown selector sub-row inside OptionalShortcutRow (283pt budget).
+                let delayLabelW = measureWidth(
+                    SettingsCopy.delayedSnipCountdownLabel,
+                    font: NSFont.systemFont(ofSize: 11.0)
+                )
+                for option in DelayedSnipDuration.allCases {
+                    XCTAssertGreaterThan(measureWidth(option.localizedShortLabel, font: miniButtonFont), 0)
+                    XCTAssertGreaterThan(measureWidth(option.localizedDurationTitle, font: smallButtonFont), 0)
+                    XCTAssertGreaterThan(measureWidth(option.localizedMenuTitle, font: smallButtonFont), 0)
+                }
+                let delayPickerHost = NSHostingView(
+                    rootView: Picker("", selection: .constant(DelayedSnipDuration.tenSeconds)) {
+                        ForEach(DelayedSnipDuration.allCases, id: \.self) { option in
+                            Text(option.localizedShortLabel).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.mini)
+                    .fixedSize()
+                )
+                delayPickerHost.layoutSubtreeIfNeeded()
+                let delayPickerW = ceil(delayPickerHost.fittingSize.width)
+                XCTAssertGreaterThan(delayPickerW, 0)
+                let delaySubRowW = delayLabelW + 8 + delayPickerW
+                XCTAssertLessThanOrEqual(
+                    delaySubRowW,
+                    optionalRowAvailableWidth,
+                    "[\(language.rawValue)] DelayedSnip countdown sub-row measured \(delaySubRowW)pt > \(optionalRowAvailableWidth)pt"
+                )
 
                 // 6. Snip & optional recording/conflict sub-row hints.
                 XCTAssertLessThanOrEqual(measureWidth(SettingsCopy.snipRecordingHint, font: subtitleFont), subRowWidth)
@@ -136,32 +185,96 @@ final class AppLocalizationLayoutTests: XCTestCase {
                 let retryW = measureWidth(SettingsCopy.retryButton, font: miniButtonFont) + 14 + 10
                 XCTAssertLessThanOrEqual(conflictHintW + retryW, subRowWidth)
 
-                // 7. Updates idle subtitles, opt-in auto-install sub-row, and ready-to-install sub-row.
-                let checkButtonW = measureWidth(CCXL10n.text("Check", zh: "检查"), font: smallButtonFont) + 18
-                let updatesTrailingW = checkButtonW + 6 + 38
-                for autoCheck in [false, true] {
-                    for autoInstall in [false, true] {
-                        let subtitle = SettingsCopy.updatesIdleSubtitle(autoCheck: autoCheck, autoInstall: autoInstall)
-                        let textW = max(
-                            measureWidth(SettingsCopy.updatesTitle, font: titleFont),
-                            measureWidth(subtitle, font: subtitleFont)
-                        )
-                        let rowW = 24 + 9 + textW + 9 + updatesTrailingW
-                        XCTAssertLessThanOrEqual(
-                            rowW,
-                            cardInnerWidth,
-                            "[\(language.rawValue)] Updates idle row '\(subtitle)' measured \(rowW)pt > \(cardInnerWidth)pt"
-                        )
-                    }
+                // 7. Updates single-row layout & Language segmented picker share an exact unified trailing width
+                // (ordered in Card 1 from shortest to longest: Switch < Keycaps < Language == Updates).
+                let unifiedTrailingW = SettingsCopy.wideTrailingControlWidth
+                let modePickerW = SettingsCopy.updateModePickerWidth
+                let actionButtonW = SettingsCopy.updateActionButtonWidth
+                XCTAssertEqual(
+                    actionButtonW + SettingsCopy.trailingControlSpacing + modePickerW,
+                    unifiedTrailingW
+                )
+
+                // Verify every update action button fits comfortably inside `updateActionButtonWidth` via real NSHostingView sizing.
+                let updateActionTitles = [
+                    SettingsCopy.checkUpdatesButton,
+                    SettingsCopy.updateNowButton,
+                    SettingsCopy.restartToUpdateButton,
+                    SettingsCopy.retryButton,
+                    CCXL10n.text("Cancel", zh: "取消"),
+                ]
+                for buttonTitle in updateActionTitles {
+                    let host = NSHostingView(
+                        rootView: Button(buttonTitle) {}
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize()
+                    )
+                    host.layoutSubtreeIfNeeded()
+                    let naturalW = ceil(host.fittingSize.width)
+                    XCTAssertLessThanOrEqual(
+                        naturalW,
+                        actionButtonW,
+                        "[\(language.rawValue)] Update action button '\(buttonTitle)' natural width \(naturalW)pt > \(actionButtonW)pt"
+                    )
                 }
 
-                // Opt-in auto-install sub-row: label + 6pt gap + mini switch (~32pt conservative).
-                let autoInstallSubRowW = measureWidth(SettingsCopy.autoInstallUpdatesTitle, font: subtitleFont) + 6 + 32
-                XCTAssertLessThanOrEqual(
-                    autoInstallSubRowW,
-                    subRowWidth,
-                    "[\(language.rawValue)] Auto-install sub-row '\(SettingsCopy.autoInstallUpdatesTitle)' measured \(autoInstallSubRowW)pt > \(subRowWidth)pt"
-                )
+                // Verify every update mode menu picker label fits inside `updateModePickerWidth` without truncation.
+                for mode in SettingsUpdateMode.allCases {
+                    let host = NSHostingView(
+                        rootView: Picker("", selection: .constant(mode)) {
+                            ForEach(SettingsUpdateMode.allCases, id: \.self) { item in
+                                Text(item.localizedTitle).tag(item)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.small)
+                        .fixedSize()
+                    )
+                    host.layoutSubtreeIfNeeded()
+                    let naturalPickerW = ceil(host.fittingSize.width)
+                    XCTAssertLessThanOrEqual(
+                        naturalPickerW,
+                        modePickerW,
+                        "[\(language.rawValue)] Update mode picker '\(mode.localizedTitle)' natural width \(naturalPickerW)pt > \(modePickerW)pt"
+                    )
+                }
+
+                for mode in SettingsUpdateMode.allCases {
+                    let subtitle = SettingsCopy.updatesIdleSubtitle(
+                        autoCheck: mode.automaticallyChecks,
+                        autoInstall: mode.automaticallyInstalls
+                    )
+                    let textW = max(
+                        measureWidth(SettingsCopy.updatesTitle, font: titleFont),
+                        measureWidth(subtitle, font: subtitleFont)
+                    )
+                    let rowW = 24 + 9 + textW + 9 + unifiedTrailingW
+                    XCTAssertLessThanOrEqual(
+                        rowW,
+                        cardInnerWidth,
+                        "[\(language.rawValue)] Updates idle row '\(subtitle)' measured \(rowW)pt > \(cardInnerWidth)pt"
+                    )
+                }
+
+                let activeUpdateRows = [
+                    CCXL10n.text("v0.99.9 available", zh: "有新版本 v0.99.9"),
+                    CCXL10n.text("v0.99.9 ready", zh: "v0.99.9 已就绪"),
+                    CCXL10n.text("Update failed", zh: "更新失败"),
+                ]
+                for subtitle in activeUpdateRows {
+                    let textW = max(
+                        measureWidth(SettingsCopy.updatesTitle, font: titleFont),
+                        measureWidth(subtitle, font: subtitleFont)
+                    )
+                    let rowW = 24 + 9 + textW + 9 + unifiedTrailingW
+                    XCTAssertLessThanOrEqual(
+                        rowW,
+                        cardInnerWidth,
+                        "[\(language.rawValue)] Updates active row '\(subtitle)' measured \(rowW)pt > \(cardInnerWidth)pt"
+                    )
+                }
 
                 // Verify ready-to-install hint selection follows (autoCheck && autoInstall) semantics.
                 XCTAssertEqual(
@@ -189,6 +302,74 @@ final class AppLocalizationLayoutTests: XCTestCase {
                         subRowWidth,
                         "[\(language.rawValue)] Update ready sub-row '\(readyHint)' measured \(total)pt > \(subRowWidth)pt"
                     )
+                }
+
+                // 7b. LanguageRow 3-segment Picker (System / 中文 / English) fills `wideTrailingControlWidth`
+                // edge-to-edge (matching Updates' exact trailing column width) without clipping.
+                let languageTitleW = measureWidth(SettingsCopy.languageTitle, font: titleFont)
+                let segmented = NSSegmentedControl()
+                segmented.controlSize = .small
+                segmented.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+                segmented.segmentStyle = .automatic
+                segmented.trackingMode = .selectOne
+                segmented.segmentDistribution = .fillProportionally
+                segmented.segmentCount = CCXLanguagePreference.allCases.count
+                for (index, option) in CCXLanguagePreference.allCases.enumerated() {
+                    segmented.setLabel(option.localizedTitle, forSegment: index)
+                    segmented.setWidth(0, forSegment: index)
+                }
+                let naturalSegmentedW = ceil(segmented.intrinsicContentSize.width)
+                XCTAssertGreaterThan(naturalSegmentedW, 0)
+                XCTAssertLessThanOrEqual(
+                    naturalSegmentedW,
+                    unifiedTrailingW,
+                    "[\(language.rawValue)] Language segmented control natural width \(naturalSegmentedW)pt > unified \(unifiedTrailingW)pt"
+                )
+                let cardWidth = SettingsCopy.windowWidth - 32
+                let languageRowHost = NSHostingView(
+                    rootView: LanguageRow(preference: .system, onChange: { _ in })
+                        .frame(width: cardWidth)
+                )
+                languageRowHost.frame = NSRect(x: 0, y: 0, width: cardWidth, height: 42)
+                languageRowHost.layoutSubtreeIfNeeded()
+                let hostedSegmented = findFirstSubview(ofType: NSSegmentedControl.self, in: languageRowHost)
+                XCTAssertNotNil(hostedSegmented, "[\(language.rawValue)] LanguageRow must host an NSSegmentedControl")
+                if let hostedSegmented {
+                    XCTAssertEqual(hostedSegmented.segmentDistribution, .fillProportionally)
+                    let segRect = languageRowHost.convert(
+                        hostedSegmented.alignmentRect(forFrame: hostedSegmented.bounds),
+                        from: hostedSegmented
+                    )
+                    let expectedMaxX = cardWidth - 10
+                    let expectedMinX = expectedMaxX - unifiedTrailingW
+                    XCTAssertEqual(
+                        segRect.width,
+                        unifiedTrailingW,
+                        accuracy: 1.5,
+                        "[\(language.rawValue)] Language segmented control width \(segRect.width)pt != unified \(unifiedTrailingW)pt"
+                    )
+                    XCTAssertEqual(
+                        segRect.minX,
+                        expectedMinX,
+                        accuracy: 1.5,
+                        "[\(language.rawValue)] Language left edge \(segRect.minX)pt != expected \(expectedMinX)pt"
+                    )
+                    XCTAssertEqual(
+                        segRect.maxX,
+                        expectedMaxX,
+                        accuracy: 1.5,
+                        "[\(language.rawValue)] Language right edge \(segRect.maxX)pt != expected \(expectedMaxX)pt"
+                    )
+                }
+                let languageRowTotalW = 24 + 9 + languageTitleW + 8 + unifiedTrailingW
+                XCTAssertLessThanOrEqual(
+                    languageRowTotalW,
+                    cardInnerWidth,
+                    "[\(language.rawValue)] LanguageRow total \(languageRowTotalW)pt > \(cardInnerWidth)pt"
+                )
+                for option in CCXLanguagePreference.allCases {
+                    XCTAssertFalse(SettingsCopy.languageTooltip(for: option).isEmpty)
+                    XCTAssertFalse(SettingsCopy.languageTooltip(for: option).contains("\n"))
                 }
 
                 // 8. Permissions disclosure header + Screen Recording recovery sub-row.
@@ -231,8 +412,24 @@ final class AppLocalizationLayoutTests: XCTestCase {
                     "[\(language.rawValue)] Settings stale permission hint measured \(staleTotalW)pt > \(subRowWidth)pt"
                 )
 
-                // 9. Bottom 2-column action buttons & footer tagline inside 336pt (368 - 32 padding).
+                // 9. Identity header version + Release Notes pill, bottom 2-column action buttons & footer tagline inside 336pt.
                 let settingsContentWidth = SettingsCopy.windowWidth - 32
+                let versionPillFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .regular)
+                let versionActionFont = NSFont.systemFont(ofSize: 11.0, weight: .medium)
+                let versionPillWidth = 16
+                    + measureWidth("v0.12.1 (999)", font: versionPillFont)
+                    + 4 + measureWidth("·", font: versionActionFont) + 4
+                    + measureWidth(SettingsCopy.releaseNotesLabel, font: versionActionFont) + 2 + 8
+                XCTAssertLessThanOrEqual(
+                    versionPillWidth,
+                    settingsContentWidth,
+                    "[\(language.rawValue)] Settings version/Release Notes pill measured \(versionPillWidth)pt > \(settingsContentWidth)pt"
+                )
+                XCTAssertLessThanOrEqual(
+                    measureWidth(SettingsCopy.availableReleaseNotesLink, font: NSFont.systemFont(ofSize: 10.5, weight: .medium)),
+                    subRowWidth
+                )
+
                 let halfButtonWidth = (settingsContentWidth - 8) / 2
                 let buttonFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
                 for title in [SettingsCopy.setupGuideButton, SettingsCopy.clearHistoryButton] {
@@ -244,6 +441,45 @@ final class AppLocalizationLayoutTests: XCTestCase {
                     )
                 }
                 XCTAssertLessThanOrEqual(measureWidth(SettingsCopy.footerTagline, font: subtitleFont), settingsContentWidth)
+
+                // 10. Release Notes window header, update banner, and footer chrome inside 464pt.
+                let releaseNotesInnerWidth = ReleaseNotesCopy.windowWidth - 32 // 432pt
+                let rnHeaderTitleW = max(
+                    measureWidth(ReleaseNotesCopy.headerTitle, font: NSFont.systemFont(ofSize: 14.0, weight: .semibold)),
+                    measureWidth(ReleaseNotesCopy.headerSubtitle, font: NSFont.systemFont(ofSize: 11.0))
+                )
+                let rnVersionBadgeW = measureWidth("v0.12.1 (999)", font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)) + 16
+                XCTAssertLessThanOrEqual(
+                    32 + 10 + rnHeaderTitleW + 10 + rnVersionBadgeW,
+                    releaseNotesInnerWidth,
+                    "[\(language.rawValue)] Release Notes header exceeds \(releaseNotesInnerWidth)pt"
+                )
+
+                let rnFooterLinkW = measureWidth(ReleaseNotesCopy.fullChangelogLink, font: NSFont.systemFont(ofSize: 11.0, weight: .medium))
+                let rnDoneW = measureWidth(ReleaseNotesCopy.doneButton, font: smallButtonFont) + 18
+                XCTAssertLessThanOrEqual(
+                    rnFooterLinkW + 8 + rnDoneW,
+                    releaseNotesInnerWidth,
+                    "[\(language.rawValue)] Release Notes footer exceeds \(releaseNotesInnerWidth)pt"
+                )
+
+                for isReady in [false, true] {
+                    let bannerTitle = ReleaseNotesCopy.updateBannerTitle(version: "0.99.9", isReady: isReady)
+                    let bannerButton = isReady ? ReleaseNotesCopy.restartToUpdateButton : ReleaseNotesCopy.updateNowButton
+                    let bannerTextW = max(
+                        measureWidth(bannerTitle, font: NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .semibold)),
+                        measureWidth(ReleaseNotesCopy.updateBannerSubtitle, font: subtitleFont)
+                    )
+                    let bannerTrailingW = measureWidth(
+                        ReleaseNotesCopy.updateBannerGitHubLink,
+                        font: NSFont.systemFont(ofSize: 10.5, weight: .medium)
+                    ) + 6 + measureWidth(bannerButton, font: smallButtonFont) + 18
+                    XCTAssertLessThanOrEqual(
+                        24 + 9 + bannerTextW + 9 + bannerTrailingW,
+                        ReleaseNotesCopy.cardInnerWidth,
+                        "[\(language.rawValue)] Release Notes update banner (ready=\(isReady)) exceeds \(ReleaseNotesCopy.cardInnerWidth)pt"
+                    )
+                }
             }
         }
     }
@@ -313,6 +549,43 @@ final class AppLocalizationLayoutTests: XCTestCase {
                         )
                     }
                 }
+
+                // 2b. DelayedSnipBanner header & dual action pills inside 268pt banner inner width (288pt popover).
+                let delayedCountdownFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .bold)
+                let delayedHeaderW = 8 + 8
+                    + measureWidth(MenuBarPopoverCopy.delayedSnipTitle, font: bannerTitleFont) + 8
+                    + measureWidth(DelayedSnipDuration.tenSeconds.shortBadge, font: delayedCountdownFont)
+                XCTAssertLessThanOrEqual(
+                    delayedHeaderW,
+                    bannerInnerWidth,
+                    "[\(language.rawValue)] DelayedSnipBanner header measured \(delayedHeaderW)pt > \(bannerInnerWidth)pt"
+                )
+                let delayedBannerHalfPillWidth = (bannerInnerWidth - 6) / 2
+                for buttonTitle in [MenuBarPopoverCopy.snipNowButton, MenuBarPopoverCopy.cancelDelayedSnip] {
+                    let total = 14 + 5 + measureWidth(buttonTitle, font: pillFont) + 16
+                    XCTAssertLessThanOrEqual(
+                        total,
+                        delayedBannerHalfPillWidth,
+                        "[\(language.rawValue)] DelayedSnipBanner pill '\(buttonTitle)' measured \(total)pt > \(delayedBannerHalfPillWidth)pt"
+                    )
+                }
+                XCTAssertFalse(MenuBarPopoverCopy.delayedSnipAccessoryTooltip.isEmpty)
+                XCTAssertFalse(MenuBarPopoverCopy.delayedSnipAccessoryTooltip.contains("\n"))
+
+                // 2c. Always-visible DelayedSnipQuickBar fits single line inside 268pt inner width (288pt popover - 20pt padding).
+                let quickBarTitleFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+                let quickBarPillFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+                let quickBarPillsWidth = DelayedSnipDuration.allCases.reduce(CGFloat(0)) { partial, duration in
+                    partial + measureWidth(duration.localizedShortLabel, font: quickBarPillFont) + 15
+                } + CGFloat(DelayedSnipDuration.allCases.count - 1) * 4
+                let quickBarTotalW = 14 + 5
+                    + measureWidth(MenuBarPopoverCopy.delayedSnipTitle, font: quickBarTitleFont) + 6
+                    + quickBarPillsWidth
+                XCTAssertLessThanOrEqual(
+                    quickBarTotalW,
+                    bannerInnerWidth,
+                    "[\(language.rawValue)] DelayedSnipQuickBar measured \(quickBarTotalW)pt > \(bannerInnerWidth)pt"
+                )
 
                 // 3. FloatingPinsSection header & status badges + control pills.
                 let pinsHeaderW = measureWidth(MenuBarPopoverCopy.floatingPinsHeader, font: sectionFont)

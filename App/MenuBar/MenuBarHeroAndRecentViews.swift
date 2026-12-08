@@ -78,6 +78,60 @@ struct ActiveRecordingBanner: View {
     }
 }
 
+struct DelayedSnipBanner: View {
+    let remainingSeconds: Int
+    let onSnipNow: () -> Void
+    let onCancel: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette: CCXBadgePalette = .orange
+        let tint = palette.accentColor
+        let labelTint = palette.labelColor(for: colorScheme)
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(labelTint)
+                    .frame(width: 8, height: 8)
+                Text(MenuBarPopoverCopy.delayedSnipTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .lineLimit(1)
+                Spacer()
+                Text("\(remainingSeconds)s")
+                    .font(.system(size: 12.5, weight: .bold).monospacedDigit())
+                    .foregroundStyle(labelTint)
+            }
+
+            HStack(spacing: 6) {
+                PinControlPill(
+                    title: MenuBarPopoverCopy.snipNowButton,
+                    symbol: "viewfinder",
+                    tint: CCXBadgePalette.blue.labelColor(for: colorScheme),
+                    isActive: true,
+                    action: onSnipNow
+                )
+                PinControlPill(
+                    title: MenuBarPopoverCopy.cancelDelayedSnip,
+                    symbol: "xmark",
+                    tint: CCXBadgePalette.red.labelColor(for: colorScheme),
+                    isDestructive: true,
+                    action: onCancel
+                )
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(tint.opacity(0.08))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tint.opacity(0.30), lineWidth: 1)
+        )
+    }
+}
+
 // MARK: - Hero Quick Actions
 
 struct QuickActionTile: View {
@@ -90,6 +144,8 @@ struct QuickActionTile: View {
     var accessorySymbol: String? = nil
     var accessoryTooltip: String = ""
     var accessoryPalette: CCXBadgePalette = .orange
+    var accessoryMenuTitle: String? = nil
+    var accessoryMenuItems: [(title: String, action: () -> Void)] = []
     var onAccessory: (() -> Void)? = nil
     let action: () -> Void
 
@@ -142,44 +198,18 @@ struct QuickActionTile: View {
         .help(tooltip ?? title)
         .accessibilityLabel("\(title), \(badge)")
         .accessibilityHint(tooltip ?? title)
-        .modifier(OptionalAccessibilityActionModifier(name: accessoryTooltip, action: onAccessory))
+        .modifier(
+            OptionalAccessibilityActionsModifier(
+                name: accessoryTooltip,
+                action: onAccessory,
+                menuTitle: accessoryMenuTitle,
+                menuItems: accessoryMenuItems
+            )
+        )
         .overlay(alignment: .topTrailing) {
             if let onAccessory, let accessorySymbol, isHovering {
                 Button(action: onAccessory) {
-                    Image(systemName: accessorySymbol)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(isAccessoryHovering ? Color.white : accessoryPalette.labelColor(for: colorScheme))
-                        .frame(width: 20, height: 20)
-                        .background {
-                            if isAccessoryHovering {
-                                Circle()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [accessoryPalette.topColor, accessoryPalette.bottomColor],
-                                            startPoint: .topLeading,
-                                            endPoint: .bottomTrailing
-                                        )
-                                    )
-                                    .shadow(
-                                        color: accessoryPalette.accentColor.opacity(0.35),
-                                        radius: 2.5,
-                                        y: 1
-                                    )
-                            } else {
-                                Circle()
-                                    .fill(accessoryPalette.accentColor.opacity(0.16))
-                            }
-                        }
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    isAccessoryHovering
-                                        ? Color.white.opacity(0.28)
-                                        : accessoryPalette.accentColor.opacity(0.36),
-                                    lineWidth: 0.75
-                                )
-                        )
-                        .contentShape(Circle())
+                    accessoryCircleView(symbol: accessorySymbol)
                 }
                 .buttonStyle(.plain)
                 .help(accessoryTooltip)
@@ -189,7 +219,9 @@ struct QuickActionTile: View {
             }
         }
         .contextMenu {
-            if let onAccessory {
+            if !accessoryMenuItems.isEmpty {
+                accessoryMenuContent
+            } else if let onAccessory {
                 Button(accessoryTooltip, action: onAccessory)
             }
         }
@@ -200,19 +232,84 @@ struct QuickActionTile: View {
             }
         }
     }
+
+    @ViewBuilder
+    private var accessoryMenuContent: some View {
+        if let accessoryMenuTitle, !accessoryMenuTitle.isEmpty {
+            Section(accessoryMenuTitle) {
+                ForEach(Array(accessoryMenuItems.enumerated()), id: \.offset) { _, item in
+                    Button(item.title, action: item.action)
+                }
+            }
+        } else {
+            ForEach(Array(accessoryMenuItems.enumerated()), id: \.offset) { _, item in
+                Button(item.title, action: item.action)
+            }
+        }
+    }
+
+    private func accessoryCircleView(symbol: String) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(isAccessoryHovering ? Color.white : accessoryPalette.labelColor(for: colorScheme))
+            .frame(width: 20, height: 20)
+            .background {
+                if isAccessoryHovering {
+                    Circle()
+                        .fill(
+                            LinearGradient(
+                                colors: [accessoryPalette.topColor, accessoryPalette.bottomColor],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .shadow(
+                            color: accessoryPalette.accentColor.opacity(0.35),
+                            radius: 2.5,
+                            y: 1
+                        )
+                } else {
+                    Circle()
+                        .fill(accessoryPalette.accentColor.opacity(0.16))
+                }
+            }
+            .overlay(
+                Circle()
+                    .strokeBorder(
+                        isAccessoryHovering
+                            ? Color.white.opacity(0.28)
+                            : accessoryPalette.accentColor.opacity(0.36),
+                        lineWidth: 0.75
+                    )
+            )
+            .contentShape(Circle())
+    }
 }
 
-private struct OptionalAccessibilityActionModifier: ViewModifier {
+private struct OptionalAccessibilityActionsModifier: ViewModifier {
     let name: String
     let action: (() -> Void)?
+    let menuTitle: String?
+    let menuItems: [(title: String, action: () -> Void)]
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if let action, !name.isEmpty {
+        if !menuItems.isEmpty {
+            content.accessibilityActions {
+                ForEach(Array(menuItems.enumerated()), id: \.offset) { _, item in
+                    Button(actionLabel(for: item.title), action: item.action)
+                }
+            }
+        } else if let action, !name.isEmpty {
             content.accessibilityAction(named: Text(name), action)
         } else {
             content
         }
+    }
+
+    private func actionLabel(for title: String) -> String {
+        guard let menuTitle, !menuTitle.isEmpty else { return title }
+        return "\(menuTitle): \(title)"
     }
 }
 

@@ -33,12 +33,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let onResetRecordingsFolder: () -> Void
     private let onCopyRecordingsFolderPath: () -> Void
     private let onCopyVersion: (String) -> Void
+    private let onOpenReleaseNotes: (NSRect?) -> Void
     private let onOpenGuide: (NSRect?) -> Void
     private let onClearHistory: () -> Void
+    private let onChangeLanguage: @MainActor (CCXLanguagePreference) -> Void
     private let onChangeHistoryRetention: @MainActor (SnipHistoryRetention) -> Void
     private let onToggleConcealClipboard: @MainActor (Bool) -> Void
     private let onRelaunch: () -> Void
     private let onPermissionReset: @MainActor (Bool) -> Void
+    private let onChangeDelayedSnipDuration: @MainActor (DelayedSnipDuration) -> Void
 
     var window: NSWindow?
     let lifecycleState = OSAllocatedUnfairLock(initialState: LifecycleState())
@@ -64,6 +67,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         isCustomRecordingsFolder: Bool = false,
         historyRetention: SnipHistoryRetention = .keep20,
         concealClipboard: Bool = false,
+        languagePreference: CCXLanguagePreference = CCXL10n.preferredLanguage,
+        delayedSnipDuration: DelayedSnipDuration = .threeSeconds,
         resourceMetricsProvider: @escaping () -> SettingsResourceMetricsInput = { .empty },
         onBeginShortcutRecording: @escaping @MainActor () -> Void = {},
         onEndShortcutRecording: @escaping @MainActor () -> Void = {},
@@ -75,12 +80,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         onResetRecordingsFolder: @escaping () -> Void = {},
         onCopyRecordingsFolderPath: @escaping () -> Void = {},
         onCopyVersion: @escaping (String) -> Void = { _ in },
+        onOpenReleaseNotes: @escaping (NSRect?) -> Void = { _ in },
         onOpenGuide: @escaping (NSRect?) -> Void = { _ in },
         onClearHistory: @escaping () -> Void = {},
+        onChangeLanguage: @escaping @MainActor (CCXLanguagePreference) -> Void = { _ in },
         onChangeHistoryRetention: @escaping @MainActor (SnipHistoryRetention) -> Void = { _ in },
         onToggleConcealClipboard: @escaping @MainActor (Bool) -> Void = { _ in },
         onRelaunch: @escaping () -> Void = {},
-        onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in }
+        onPermissionReset: @escaping @MainActor (Bool) -> Void = { _ in },
+        onChangeDelayedSnipDuration: @escaping @MainActor (DelayedSnipDuration) -> Void = { _ in }
     ) {
         self.permissions = permissions
         self.updateManager = updateManager
@@ -93,7 +101,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             recordingsFolderPath: recordingsFolderPath,
             isCustomRecordingsFolder: isCustomRecordingsFolder,
             historyRetention: historyRetention,
-            concealFromClipboardManagers: concealClipboard
+            concealFromClipboardManagers: concealClipboard,
+            languagePreference: languagePreference,
+            delayedSnipDuration: delayedSnipDuration
         )
         self.resourceState = SettingsResourceState(
             snapshot: ResourceUsageSnapshot(retentionPolicy: historyRetention)
@@ -109,12 +119,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.onResetRecordingsFolder = onResetRecordingsFolder
         self.onCopyRecordingsFolderPath = onCopyRecordingsFolderPath
         self.onCopyVersion = onCopyVersion
+        self.onOpenReleaseNotes = onOpenReleaseNotes
         self.onOpenGuide = onOpenGuide
         self.onClearHistory = onClearHistory
+        self.onChangeLanguage = onChangeLanguage
         self.onChangeHistoryRetention = onChangeHistoryRetention
         self.onToggleConcealClipboard = onToggleConcealClipboard
         self.onRelaunch = onRelaunch
         self.onPermissionReset = onPermissionReset
+        self.onChangeDelayedSnipDuration = onChangeDelayedSnipDuration
         super.init()
 
         let consumerID = ObjectIdentifier(self)
@@ -240,6 +253,28 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
         if hotKeyState.concealFromClipboardManagers != concealClipboard {
             hotKeyState.concealFromClipboardManagers = concealClipboard
+        }
+    }
+
+    func updateLanguagePreference(_ preference: CCXLanguagePreference) {
+        stopRecordingShortcut()
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            if hotKeyState.languagePreference != preference {
+                hotKeyState.languagePreference = preference
+            }
+            hotKeyState.languageRevision &+= 1
+            launchAtLoginState.refreshLocalization()
+        }
+        window?.title = SettingsCopy.windowTitle
+        refreshResourceUsage()
+        scheduleWindowHeightSync()
+    }
+
+    func updateDelayedSnipDuration(_ duration: DelayedSnipDuration) {
+        if hotKeyState.delayedSnipDuration != duration {
+            hotKeyState.delayedSnipDuration = duration
         }
     }
 
@@ -442,6 +477,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             onCopyVersion: { [weak self] version in
                 self?.onCopyVersion(version)
             },
+            onOpenReleaseNotes: { [weak self] in
+                self?.stopRecordingShortcut()
+                self?.onOpenReleaseNotes(self?.window?.frame)
+            },
             onToggleSection: { [weak self] section in
                 self?.toggleDisclosureSection(section)
             },
@@ -451,6 +490,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             },
             onClearHistory: { [weak self] in
                 self?.confirmClearHistory()
+            },
+            onChangeLanguage: { [weak self] preference in
+                self?.stopRecordingShortcut()
+                self?.onChangeLanguage(preference)
             },
             onChangeHistoryRetention: { [weak self] policy in
                 self?.handleHistoryRetentionSelection(policy)
@@ -464,6 +507,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             },
             onPermissionReset: { [weak self] succeeded in
                 self?.onPermissionReset(succeeded)
+            },
+            onChangeDelayedSnipDuration: { [weak self] duration in
+                self?.stopRecordingShortcut()
+                self?.hotKeyState.delayedSnipDuration = duration
+                self?.onChangeDelayedSnipDuration(duration)
             },
             onContentHeightChange: { [weak self] in
                 DispatchQueue.main.async { [weak self] in
@@ -484,7 +532,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = CCXL10n.text("CCX Settings", zh: "CCX 设置")
+        window.title = SettingsCopy.windowTitle
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true

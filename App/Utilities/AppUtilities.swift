@@ -2,13 +2,21 @@ import AppKit
 import Foundation
 
 enum AppVersion {
+    static var marketingVersion: String {
+        marketingVersion(from: Bundle.main.infoDictionary)
+    }
+
+    static func marketingVersion(from info: [String: Any]?) -> String {
+        (info?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.1.0"
+    }
+
     static var shortDisplay: String {
         shortDisplay(from: Bundle.main.infoDictionary)
     }
 
     static func shortDisplay(from info: [String: Any]?) -> String {
-        let version = (info?["CFBundleShortVersionString"] as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.1.0"
+        let version = marketingVersion(from: info)
         let build = (info?["CFBundleVersion"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? "1"
         return "\(version) (\(build))"

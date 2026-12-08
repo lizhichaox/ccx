@@ -29,6 +29,7 @@ final class AppTerminationAndArbiterTests: XCTestCase {
         arbiter.setCondition(.menuBarPopover, active: true)
         arbiter.setCondition(.settingsWindow, active: true)
         arbiter.setCondition(.onboardingWindow, active: true)
+        arbiter.setCondition(.releaseNotesWindow, active: true)
 
         XCTAssertFalse(arbiter.canInstallSilentlyNow)
         XCTAssertTrue(arbiter.canTerminateNow)
@@ -53,6 +54,38 @@ final class AppTerminationAndArbiterTests: XCTestCase {
 
         snip.end()
         ocr.end()
+    }
+
+    func testDelayedSnipCountdownBlocksSilentInstallWithoutBlockingTermination() {
+        let arbiter = ActivityArbiter()
+        XCTAssertTrue(arbiter.canInstallSilentlyNow)
+        XCTAssertTrue(arbiter.canTerminateNow)
+
+        arbiter.setCondition(.delayedSnipCountdown, active: true)
+        XCTAssertTrue(arbiter.isActive(.delayedSnipCountdown))
+        XCTAssertFalse(arbiter.canInstallSilentlyNow)
+        XCTAssertTrue(arbiter.canTerminateNow)
+        XCTAssertFalse(
+            AppDelegate.hasNonRecordingTerminationBlocker(
+                activityArbiter: arbiter,
+                isPresentingSavePanel: false,
+                hasPendingRecordingSaves: false
+            )
+        )
+        XCTAssertEqual(
+            AppDelegate.evaluateTerminationDecision(
+                activityArbiter: arbiter,
+                isPresentingSavePanel: false,
+                hasPendingRecordingSaves: false,
+                recordingPhase: nil
+            ),
+            .allowNow
+        )
+
+        arbiter.setCondition(.delayedSnipCountdown, active: false)
+        XCTAssertFalse(arbiter.isActive(.delayedSnipCountdown))
+        XCTAssertTrue(arbiter.canInstallSilentlyNow)
+        XCTAssertTrue(arbiter.canTerminateNow)
     }
 
     func testTerminationDecisionBlocksForSaveExportScrollAndFinalizing() {
@@ -425,6 +458,12 @@ final class AppTerminationAndArbiterTests: XCTestCase {
 
     func testAppVersionShortDisplayFormattingAndFallbacks() {
         XCTAssertEqual(
+            AppVersion.marketingVersion(from: ["CFBundleShortVersionString": "0.12.1"]),
+            "0.12.1"
+        )
+        XCTAssertEqual(AppVersion.marketingVersion(from: nil), "0.1.0")
+        XCTAssertEqual(AppVersion.marketingVersion(from: ["CFBundleShortVersionString": ""]), "0.1.0")
+        XCTAssertEqual(
             AppVersion.shortDisplay(from: [
                 "CFBundleShortVersionString": "0.11.0",
                 "CFBundleVersion": "26",
@@ -663,5 +702,91 @@ final class AppTerminationAndArbiterTests: XCTestCase {
             manager.automaticallyInstallsUpdates,
             "Fresh installs must default to check-only updates until the user opts into auto-install"
         )
+    }
+
+    func testSettingsUpdateModeMappingAndStateTransitions() {
+        XCTAssertEqual(SettingsUpdateMode.from(autoCheck: false, autoInstall: false), .manual)
+        XCTAssertEqual(SettingsUpdateMode.from(autoCheck: false, autoInstall: true), .manual)
+        XCTAssertEqual(SettingsUpdateMode.from(autoCheck: true, autoInstall: false), .autoCheck)
+        XCTAssertEqual(SettingsUpdateMode.from(autoCheck: true, autoInstall: true), .autoInstall)
+
+        let suiteName = "com.lizhichaox.ccx.tests.update-mode.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = AppUpdateManager(userDefaults: defaults)
+        XCTAssertEqual(
+            SettingsUpdateMode.from(
+                autoCheck: manager.automaticallyChecksForUpdates,
+                autoInstall: manager.automaticallyInstallsUpdates
+            ),
+            .autoCheck
+        )
+
+        SettingsUpdateMode.autoInstall.apply(to: manager)
+        XCTAssertTrue(manager.automaticallyChecksForUpdates)
+        XCTAssertTrue(manager.automaticallyInstallsUpdates)
+
+        SettingsUpdateMode.manual.apply(to: manager)
+        XCTAssertFalse(manager.automaticallyChecksForUpdates)
+        XCTAssertFalse(manager.automaticallyInstallsUpdates)
+
+        // Simulate a legacy inconsistent state (autoCheck=false, autoInstall=true) switching to .autoCheck.
+        manager.automaticallyInstallsUpdates = true
+        SettingsUpdateMode.autoCheck.apply(to: manager)
+        XCTAssertTrue(manager.automaticallyChecksForUpdates)
+        XCTAssertFalse(manager.automaticallyInstallsUpdates)
+    }
+
+    func testLanguagePreferenceLiveSwitchRefreshesCopyAndControllers() {
+        let suiteName = "com.lizhichaox.ccx.tests.app-language.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let previousPreference = CCXL10n.preferredLanguage
+        defer {
+            CCXL10n.setLanguageOverrideForTesting(nil)
+            CCXL10n.setPreferredLanguage(previousPreference, userDefaults: defaults)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        CCXL10n.setLanguageOverrideForTesting(nil)
+        let updateManager = AppUpdateManager(userDefaults: defaults)
+        let settingsController = SettingsWindowController(
+            updateManager: updateManager,
+            languagePreference: .system
+        )
+        let releaseNotesController = ReleaseNotesWindowController(updateManager: updateManager)
+
+        let initialRevision = settingsController.hotKeyState.languageRevision
+
+        CCXL10n.setPreferredLanguage(.zhHans, userDefaults: defaults)
+        settingsController.updateLanguagePreference(.zhHans)
+        releaseNotesController.handleLanguageChanged()
+        XCTAssertEqual(CCXL10n.currentLanguage, .zhHans)
+        XCTAssertEqual(SettingsCopy.windowTitle, "CCX 设置")
+        XCTAssertEqual(SettingsCopy.languageTitle, "语言")
+        XCTAssertEqual(MenuBarPopoverCopy.settingsDockTitle, "设置")
+        XCTAssertEqual(OnboardingCopy.readyHeader, "准备就绪")
+        XCTAssertEqual(ReleaseNotesCopy.windowTitle, "CCX 更新记录")
+        XCTAssertEqual(settingsController.hotKeyState.languagePreference, .zhHans)
+        XCTAssertEqual(settingsController.hotKeyState.languageRevision, initialRevision + 1)
+
+        CCXL10n.setPreferredLanguage(.en, userDefaults: defaults)
+        settingsController.updateLanguagePreference(.en)
+        releaseNotesController.handleLanguageChanged()
+        XCTAssertEqual(CCXL10n.currentLanguage, .en)
+        XCTAssertEqual(SettingsCopy.windowTitle, "CCX Settings")
+        XCTAssertEqual(SettingsCopy.languageTitle, "Language")
+        XCTAssertEqual(MenuBarPopoverCopy.settingsDockTitle, "Settings")
+        XCTAssertEqual(OnboardingCopy.readyHeader, "All Set")
+        XCTAssertEqual(ReleaseNotesCopy.windowTitle, "CCX Release Notes")
+        XCTAssertEqual(settingsController.hotKeyState.languagePreference, .en)
+        XCTAssertEqual(settingsController.hotKeyState.languageRevision, initialRevision + 2)
+
+        CCXL10n.setPreferredLanguage(.system, userDefaults: defaults)
+        settingsController.updateLanguagePreference(.system)
+        releaseNotesController.handleLanguageChanged()
+        XCTAssertEqual(CCXL10n.currentLanguage, CCXL10n.systemLanguage)
+        XCTAssertEqual(settingsController.hotKeyState.languagePreference, .system)
+        XCTAssertEqual(settingsController.hotKeyState.languageRevision, initialRevision + 3)
     }
 }

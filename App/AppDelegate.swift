@@ -28,6 +28,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let pinManager: PinManager
     let snipCoordinator: SnipCoordinator
     let recordingCoordinator: RecordingCoordinator
+    let delayedSnipController = DelayedSnipController()
     let hotKeyCoordinator: AppHotKeyCoordinator
     let fileSaveCoordinator: AppFileSaveCoordinator
     let toast: ToastHUD
@@ -38,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var menuBarController: MenuBarController?
     var onboardingController: OnboardingWindowController?
     var settingsController: SettingsWindowController?
+    var releaseNotesController: ReleaseNotesWindowController?
     private var hadClickThroughPins = false
     private var pendingLaunchTask: Task<Void, Never>?
     private var scheduledUpdateCheckTask: Task<Void, Never>?
@@ -255,7 +257,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             combo: hotKeyCoordinator.currentSnipCombo,
             isRegistered: snipHotKeyRegistered
         )
+        menuBarController.updateDelayedSnipState(
+            remainingSeconds: nil,
+            defaultDuration: delayedSnipController.defaultDuration
+        )
         self.menuBarController = menuBarController
+        delayedSnipController.onStateChanged = { [weak self] remaining in
+            guard let self else { return }
+            self.activityArbiter.setCondition(.delayedSnipCountdown, active: remaining != nil)
+            self.menuBarController?.updateDelayedSnipState(
+                remainingSeconds: remaining,
+                defaultDuration: self.delayedSnipController.defaultDuration
+            )
+        }
+        delayedSnipController.onReadyToSnip = { [weak self] in
+            guard let self else { return }
+            self.startSnip(initialSelection: self.delayedSnipController.consumePendingInitialSelection())
+        }
         clipboardStore.onHistoryChanged = { [weak self] in
             guard let self else { return }
             self.menuBarController?.handleHistoryChanged()
@@ -410,6 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ocrTask = nil
         teardownBag.drain()
         fileSaveCoordinator.cleanupPendingRecordingSavesOnTerminate()
+        delayedSnipController.cancel(notify: false)
         snipCoordinator.cancelActiveSnip()
         recordingCoordinator.cancelActiveSession()
         hotKeyCoordinator.unregisterAll()
@@ -457,7 +476,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func perform(_ action: CCXHotKeyAction) {
         switch action {
         case .snip:
-            if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
+            if delayedSnipController.isCountingDown {
+                delayedSnipController.triggerNow()
+            } else if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
                 recordingCoordinator.switchToSnip()
             } else {
                 startSnip()
@@ -478,6 +499,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             toggleAllPins()
         case .unlockClickThrough:
             unlockClickThroughPins()
+        case .delayedSnip:
+            if delayedSnipController.isCountingDown {
+                delayedSnipController.cancel(notify: true)
+            } else {
+                startDelayedSnip(duration: nil)
+            }
         }
     }
 
@@ -553,7 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func prepareForCaptureSession() -> Bool {
+    func prepareForCaptureSession() -> Bool {
         pendingLaunchTask?.cancel()
         pendingLaunchTask = nil
 
@@ -577,6 +604,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return false
         }
 
+        if delayedSnipController.isCountingDown {
+            delayedSnipController.cancel(notify: false)
+        }
         toast.hide()
         pinManager.closeAllToolbars(commit: true)
         return true
@@ -640,6 +670,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 scale: req.scale
             )
             startRecordingSession(region: region)
+        case .delayedSnip(let req):
+            startDelayedSnip(
+                duration: req.duration,
+                initialSelection: (displayID: req.displayID, localRect: req.localRect)
+            )
         case .copiedColor(let sample, let format):
             let text = sample.formatted(as: format)
             clipboardStore.copyText(text)

@@ -23,6 +23,11 @@ final class OnboardingFlowState: ObservableObject {
     @Published var requestedScreenRecording = false
     @Published var swipeOffset: CGFloat = 0
     @Published var snipCombo: HotKeyCombo = .defaultSnip
+    @Published private(set) var languageRevision: UInt64 = 0
+
+    func bumpLanguageRevision() {
+        languageRevision &+= 1
+    }
 
     func goNext() {
         guard let next = OnboardingStep(rawValue: step.rawValue + 1) else { return }
@@ -99,6 +104,10 @@ final class OnboardingWindowController: NSObject, NSWindowDelegate {
         if flow.snipCombo != combo {
             flow.snipCombo = combo
         }
+    }
+
+    func handleLanguageChanged() {
+        flow.bumpLanguageRevision()
     }
 
     func show(

@@ -171,6 +171,23 @@ extension AppDelegate {
         )
     }
 
+    func showReleaseNotes(anchoredToWindowFrame parentFrame: NSRect? = nil) {
+        recordingCoordinator.cancelIfInReadyPhase()
+        if releaseNotesController == nil {
+            let controller = ReleaseNotesWindowController(
+                updateManager: updateManager,
+                onCopyVersion: { [weak self] version in
+                    self?.copyVersionInfo(version)
+                }
+            )
+            controller.onWindowVisibilityChanged = { [weak self] visible in
+                self?.activityArbiter.setCondition(.releaseNotesWindow, active: visible)
+            }
+            releaseNotesController = controller
+        }
+        releaseNotesController?.show(anchoredToWindowFrame: parentFrame)
+    }
+
     static func makeResourceMetricsInput(
         historyCount: Int,
         maxHistoryCount: Int,
@@ -219,6 +236,34 @@ extension AppDelegate {
         settingsController?.refreshResourceUsage(scheduleFollowUp: true)
     }
 
+    func startDelayedSnip(
+        duration: DelayedSnipDuration?,
+        initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil
+    ) {
+        guard prepareForCaptureSession() else { return }
+        delayedSnipController.start(duration: duration, initialSelection: initialSelection)
+        settingsController?.updateDelayedSnipDuration(delayedSnipController.defaultDuration)
+    }
+
+    func applyDelayedSnipDuration(_ duration: DelayedSnipDuration) {
+        delayedSnipController.setDefaultDuration(duration)
+        settingsController?.updateDelayedSnipDuration(duration)
+        menuBarController?.updateDelayedSnipState(
+            remainingSeconds: delayedSnipController.remainingSeconds,
+            defaultDuration: duration
+        )
+    }
+
+    func applyLanguagePreference(_ preference: CCXLanguagePreference) {
+        CCXL10n.preferredLanguage = preference
+        settingsController?.updateLanguagePreference(preference)
+        menuBarController?.handleLanguageChanged()
+        onboardingController?.handleLanguageChanged()
+        releaseNotesController?.handleLanguageChanged()
+        delayedSnipController.refreshLocalization()
+        pinManager.refreshLocalization()
+    }
+
     func showSettings(anchoredTo anchorRect: NSRect? = nil) {
         recordingCoordinator.cancelIfInReadyPhase()
         let hasClearable = hasClearableCCXHistory
@@ -237,6 +282,8 @@ extension AppDelegate {
                 isCustomRecordingsFolder: isCustomRecordingsFolder,
                 historyRetention: clipboardStore.retentionPolicy,
                 concealClipboard: clipboardStore.concealFromClipboardManagers,
+                languagePreference: CCXL10n.preferredLanguage,
+                delayedSnipDuration: delayedSnipController.defaultDuration,
                 resourceMetricsProvider: { [weak self] in
                     guard let self else { return .empty }
                     return Self.makeResourceMetricsInput(
@@ -277,6 +324,9 @@ extension AppDelegate {
                 onCopyVersion: { [weak self] version in
                     self?.copyVersionInfo(version)
                 },
+                onOpenReleaseNotes: { [weak self] settingsFrame in
+                    self?.showReleaseNotes(anchoredToWindowFrame: settingsFrame)
+                },
                 onOpenGuide: { [weak self] settingsFrame in
                     guard let self else { return }
                     let status = PermissionManager.currentStatus()
@@ -299,6 +349,9 @@ extension AppDelegate {
                         symbolName: "trash"
                     )
                 },
+                onChangeLanguage: { [weak self] preference in
+                    self?.applyLanguagePreference(preference)
+                },
                 onChangeHistoryRetention: { [weak self] policy in
                     self?.applyHistoryRetentionPolicy(policy)
                 },
@@ -310,6 +363,9 @@ extension AppDelegate {
                 },
                 onPermissionReset: { [weak self] succeeded in
                     self?.handlePermissionResetResult(succeeded)
+                },
+                onChangeDelayedSnipDuration: { [weak self] duration in
+                    self?.applyDelayedSnipDuration(duration)
                 }
             )
             controller.onWindowVisibilityChanged = { [weak self] visible in
@@ -329,6 +385,10 @@ extension AppDelegate {
                 retention: clipboardStore.retentionPolicy,
                 concealClipboard: clipboardStore.concealFromClipboardManagers
             )
+            if settingsController?.hotKeyState.languagePreference != CCXL10n.preferredLanguage {
+                settingsController?.updateLanguagePreference(CCXL10n.preferredLanguage)
+            }
+            settingsController?.updateDelayedSnipDuration(delayedSnipController.defaultDuration)
         }
         settingsController?.show(anchoredTo: anchorRect)
     }
@@ -341,6 +401,20 @@ extension AppDelegate: MenuBarControllerDelegate {
         scheduleDelayedLaunch(milliseconds: 120) { [weak self] in
             self?.startSnip()
         }
+    }
+
+    func menuBarRequestedDelayedSnip(duration: DelayedSnipDuration) {
+        scheduleDelayedLaunch(milliseconds: 120) { [weak self] in
+            self?.startDelayedSnip(duration: duration)
+        }
+    }
+
+    func menuBarRequestedSnipNowFromCountdown() {
+        delayedSnipController.triggerNow()
+    }
+
+    func menuBarRequestedCancelDelayedSnip() {
+        delayedSnipController.cancel(notify: true)
     }
 
     func menuBarRequestedRecord() {
