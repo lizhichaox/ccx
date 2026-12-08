@@ -1,6 +1,86 @@
 {
   "entries": [
     {
+      "version": "0.13.1",
+      "date": "2026-12-08",
+      "summary": {
+        "en": "Cleaner scroll captures, unified toolbars, and smoother interactions",
+        "zhHans": "长截屏滚动条去重影、工具栏统一与全流程交互精修"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "Clean Right-Edge Scrollbar Removal in Scroll Capture",
+                "zhHans": "长截屏自动去除右侧滚动条重影"
+              },
+              "detail": {
+                "en": "Automatically detects dynamic right-edge scrollbar thumbs during long screenshots and cleanly restores the underlying gutter without blurring or touching adjacent text.",
+                "zhHans": "在长截屏拼接阶段自动识别并剥离右侧动态滚动条滑块重影，精准还原底层轨道背景且不损伤正文内容。"
+              }
+            },
+            {
+              "title": {
+                "en": "Unified Snip, Scroll & Pin Toolbar Consistency",
+                "zhHans": "截屏、长截屏与贴图工具栏交互统一"
+              },
+              "detail": {
+                "en": "Orders Snip and Scroll finish buttons consistently as OCR · Save · Pin · Copy · ×, and separates Pin's ✓ Done Editing from × Close Pin (⌘W) with a divider so trailing × always means close.",
+                "zhHans": "将截屏与长截屏收尾操作统一为 OCR · 保存 · 贴图 · 复制 · ×；贴图工具栏用分割线区隔「✓ 完成编辑」与「× 关闭贴图 (⌘W)」，统一尾端 × 关闭语义。"
+              }
+            },
+            {
+              "title": {
+                "en": "Refined Recording HUD, Contextual Cheat Sheets & Toasts",
+                "zhHans": "录屏 HUD、上下文快捷键表与轻提示细节打磨"
+              },
+              "detail": {
+                "en": "Adds a Start Now button during recording countdown, resting red × tint, cursor-off slash icon, live Shift 1:1 badge, double-click HUD reset, mode-aware Pin context menus and ? cheat sheets, CJK-balanced toast durations, and full update download/retry progress in Release Notes.",
+                "zhHans": "录屏倒计时新增「立即开始」按钮，优化 × 红底色、隐藏光标斜线图标、实时 Shift 1:1 标记与双击重置位置；完善按模式区分的贴图右键菜单与 ? 快捷键表、中文加权 Toast 停留时长及更新记录下载进度横幅。"
+              }
+            }
+          ]
+        },
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Capture, Scroll & Finalizing Safeguards",
+                "zhHans": "截屏、长截屏与录屏收尾防误触修复"
+              },
+              "detail": {
+                "en": "Prevents right-clicking the Snip toolbar from cancelling your selection, blocks clicks through the ? cheat sheet, confirms discarding during recording finalization, enables global Esc during manual scroll capture, and focuses the Scroll HUD when reaching the bottom.",
+                "zhHans": "修复右键误触截屏工具栏导致选区丢失及 ? 快捷键面板点透问题；为录屏收尾阶段增加放弃确认；支持手动长截屏时按 Esc 取消，并在触底后自动聚焦收尾按钮。"
+              }
+            },
+            {
+              "title": {
+                "en": "Snip & Pin Annotation Parity and Focus Recovery",
+                "zhHans": "截屏与贴图标注同步及非焦点恢复"
+              },
+              "detail": {
+                "en": "Fixes re-editing text annotation style and scroll sizing, supports scroll-wheel thickness over the Pin toolbar, restores key focus when clicking Pin controls from another app, fixes ⌘A from hover state, and syncs Delayed Snip duration across toolbar, popover, and Settings.",
+                "zhHans": "修复重新编辑已有文字标注时的样式同步与滚轮调字号问题，支持在贴图工具栏上滚轮调粗细及跨应用点击自动恢复焦点，修复悬停态 ⌘A 全屏框选并打通延迟截屏秒数同步。"
+              }
+            },
+            {
+              "title": {
+                "en": "Popover History Scope, Hotkey Transitions & Window Shortcuts",
+                "zhHans": "菜单栏清空范围、快捷键流转与辅助窗口 ⌘Q"
+              },
+              "detail": {
+                "en": "Scopes popover Recent Snips → Clear strictly to recent captures (never wiping clipboard or pins), makes Recording hotkey/popover transitions seamless in Ready and Completed phases, adds ⌘Q to Settings, Setup Guide, and Release Notes, and streamlines Onboarding Step 2 buttons.",
+                "zhHans": "菜单栏「最近截屏 → 清空」仅清理最近截屏列表（不误删剪贴板与贴图）；补齐录屏准备/完成态的快捷键与菜单栏流转，为设置、引导与更新记录窗口支持 ⌘Q，并精简权限引导按钮层级。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.13.0",
       "date": "2026-12-08",
       "summary": {
@@ -52,8 +132,8 @@
                 "zhHans": "设置页精简排版与三档更新策略"
               },
               "detail": {
-                "en": "Replaces the update toggles with a single Automatic / Check Only / Manual selector aligned edge-to-edge with the Language picker.",
-                "zhHans": "将更新选项整合为「自动安装 / 仅检查 / 手动检查」三档选择器，并与语言分段控件严格对齐。"
+                "en": "Replaces the update toggles with a single Manual / Auto-Check / Auto-Install selector aligned edge-to-edge with the Language picker.",
+                "zhHans": "将更新选项整合为「手动 / 自动检查 / 自动安装」三档选择器，并与语言分段控件严格对齐。"
               }
             },
             {

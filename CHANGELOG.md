@@ -2,6 +2,36 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.13.1] - 2026-12-08
+
+### Improved
+- **Automatic Right-Edge Scrollbar Removal in Scroll Capture (`CCXCapture`)**:
+  - Added `ScrollScrollbarCleaner` integrated into `ScrollImageStitcher` to detect dynamic right-edge macOS scrollbar thumbs (both overlay and classic styles) via motion-inconsistency against verified upward scroll deltas (`dy`), vertical smoothness, bounded thumb width, and clean left edge separation.
+  - Repairs spliced strips and the bottom cap per row using left/right gutter interpolation (with uniform left-track fallback and sticky header/footer boundary respect) while preserving adjacent text and solid-color content.
+- **Unified Toolbar Layout & Semantic Consistency (`CCXAnnotate`, `CCXCapture`, `CCXPin`)**:
+  - Swapped `Save` and `Pin` across Smart Snip and Scroll Capture toolbars to `[OCR] [Save] [Pin] [Copy] [×]` so `Pin` and `Copy` sit adjacent and `Save` aligns with Scroll Capture.
+  - Separated Pin annotation toolbar's `✓ Done Editing (Return)` from a trailing `× Close Pin (⌘W)` action with a hairline divider so the trailing red `×` consistently closes the window (committing annotations like `⌘W`, recoverable via `⇧⌘T`, while preserving progressive `Esc`).
+  - Unified hover `×` tooltip to `Close Pin (⌘W)`, added contextual `?` shortcut cheat sheet presets for image-viewing, image-annotating, text, and color pins, made Pin right-click menus mode-aware (`PinPanel+ContextMenu`), and tailored `accessibilityHelp` per pin kind.
+- **Recording HUD Ergonomics & Visual Clarity (`CCXRecord`)**:
+  - Added a clickable "Start Now" (`play.fill`) button during countdown, tinted `CloseIconButton` `.systemRed` at rest, switched the inactive cursor toggle to `cursorarrow.slash` (with `.systemBlue` active highlight), prevented `.ready` `sizeLabel` collisions with the HUD pill, added live `Shift` 1:1 and `· Move` border badges (`RecordingBorderPanel+Interaction`), supported double-clicking the Recording HUD to reset its custom position, and kept shadow/hover states synced after resize and FPS menu dismissal.
+- **Toast Timing, Release Notes Banner & Onboarding Polish (`App`, `CCXCore`)**:
+  - Added CJK-weighted reading duration (`effectiveReadingLength`) in `ToastHUD` along with warning tints for `mic.slash` / `display.trianglebadge.exclamationmark` and blue tint for `qrcode.viewfinder`.
+  - Extended `ReleaseNotesUpdateBanner` to show `.downloading` progress + Cancel, `.verifying`, `.installing`, and `.failed` retry/GitHub actions, and made the version pill left-clickable to copy the version string.
+  - Normalized Settings and Onboarding Step 2 CTA hierarchy to a single primary action per row, and renamed `Unlock Click-Through` consistently in Settings hotkey conflict notices.
+
+### Fixed
+- **Smart Snip & Scroll Capture Interaction Safeguards (`CCXAnnotate`, `CCXCapture`)**:
+  - Consumed `rightMouseDown` on `AnnotationActionToolbar` and its controls so accidental right-clicks on the toolbar no longer cancel the selection and discard annotations.
+  - Overrode `SnipOverlayView.hitTest(_:)` so clicks on the modal `?` shortcut cheat sheet never bleed through onto underlying toolbar buttons.
+  - Prioritized `isEditingText` over `selectedItem` when re-editing existing text annotations so toolbar controls, scroll-wheel thickness, and `[` / `]` font sizing stay in sync; enabled `⌘A` full-display selection directly from `.hovering`; generalized discard-annotations confirmation across Scroll, Record, and Delayed Snip transitions; and persisted/synced magnifier color format across displays and sessions.
+  - Added a lock-backed global unmodified `Esc` monitor in `ScrollCaptureController` so cancelling works even while manually scrolling the target window, and focused the Scroll HUD (`makeKey()`) automatically when reaching the bottom or height limit.
+- **Pin Annotation & Gesture Parity (`CCXPin`)**:
+  - Restored key focus (`makeKey()`) on Pin toolbar clicks when CCX is non-key, wired scroll-wheel thickness adjustment over the Pin toolbar (while suppressing scroll-thickness during/after pinch gestures and active drags), forwarded `⌥`/`⌃ + Scroll` opacity adjustments through `PinTextScrollView`, matched inline text field `.aqua`/`.darkAqua` appearance to the sampled background luminance, switched `.mosaic` to `.crosshair`, synced live `Shift` snap via `flagsChanged`, allowed `Space` to close the toolbar, and passed `hasSelectedItem` into progressive `Esc`.
+- **Recording Finalizing & App Coordination (`CCXRecord`, `App`)**:
+  - Added discard confirmation during `.finalizing` with accurate `"Finalizing …"` / `"Discard Recording"` copy, removed unreachable keyboard hints from non-key `.recording`/`.paused` tooltips, and added `[.canJoinAllSpaces, .fullScreenAuxiliary]` to save-failure alerts.
+  - Scoped menu bar popover `Recent Snips → Clear` strictly to recent snips (showing `"Recent Snips Cleared"` without wiping clipboard/pins) while reserving full wipe for Settings' confirmed Clear All History; added `"Clipboard Cleared"` toast, `"Reveal Pin"` in pinned thumbnail context menus, and suppressed redundant `"Already Pinned"` bottom toasts.
+  - Synced Delayed Snip duration presets across toolbar, popover, and Settings (`reloadDefaultDurationFromDefaults()`); wired Start/Stop Recording hotkey during `.ready` to start immediately and Menu Bar Snip to switch from `.ready` preserving the selection; focused active `.completed` Recording HUD on conflicting capture triggers; and enabled `⌘Q` in `DismissibleWindow` (Settings, Setup Guide, Release Notes) while respecting shortcut-recording suppression.
+
 ## [0.13.0] - 2026-12-08
 
 ### Added
