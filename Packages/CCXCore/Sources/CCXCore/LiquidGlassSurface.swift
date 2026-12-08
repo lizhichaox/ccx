@@ -23,7 +23,13 @@ public enum CCXLiquidGlassSurface {
     ) -> NSView {
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: frame)
-            glass.style = .regular
+            let scrimColor = darkSmokedScrimColor(for: tintColor)
+            // On macOS 26+, `.regular` glass applies a bright adaptive diffuse veil over light
+            // backdrops and non-key floating panels, washing dark smoked HUDs out to pale gray.
+            // Use `.clear` glass paired with a smoked dark scrim inside `contentView` so real
+            // Liquid Glass refraction and specular edges stay crisp across white, colorful, and
+            // dark backdrops alike.
+            glass.style = scrimColor != nil ? .clear : .regular
             glass.cornerRadius = cornerRadius
             if let tintColor {
                 glass.tintColor = tintColor
@@ -36,6 +42,13 @@ public enum CCXLiquidGlassSurface {
             glass.layer?.cornerCurve = .continuous
             glass.layer?.masksToBounds = true
             if let contentView {
+                if let scrimColor {
+                    contentView.wantsLayer = true
+                    contentView.layer?.backgroundColor = scrimColor.cgColor
+                    contentView.layer?.cornerRadius = cornerRadius
+                    contentView.layer?.cornerCurve = .continuous
+                    contentView.layer?.masksToBounds = true
+                }
                 glass.contentView = contentView
             }
             return glass
@@ -71,11 +84,26 @@ public enum CCXLiquidGlassSurface {
     public static func updateCornerRadius(_ cornerRadius: CGFloat, on surfaceView: NSView) {
         if #available(macOS 26.0, *), let glass = surfaceView as? NSGlassEffectView {
             glass.cornerRadius = cornerRadius
+            if let contentLayer = glass.contentView?.layer, contentLayer.backgroundColor != nil {
+                contentLayer.cornerRadius = cornerRadius
+                contentLayer.cornerCurve = .continuous
+                contentLayer.masksToBounds = true
+            }
         }
         surfaceView.wantsLayer = true
         surfaceView.layer?.cornerRadius = cornerRadius
         surfaceView.layer?.cornerCurve = .continuous
         surfaceView.layer?.masksToBounds = true
+    }
+
+    private static func darkSmokedScrimColor(for tintColor: NSColor?) -> NSColor? {
+        guard let tintColor, let srgb = tintColor.usingColorSpace(.sRGB) else { return nil }
+        let luminance = 0.2126 * srgb.redComponent
+            + 0.7152 * srgb.greenComponent
+            + 0.0722 * srgb.blueComponent
+        guard luminance <= 0.35, srgb.alphaComponent >= 0.3 else { return nil }
+        let scrimAlpha = min(max(srgb.alphaComponent * 0.86, 0.56), 0.76)
+        return srgb.withAlphaComponent(scrimAlpha)
     }
 
     /// Creates a centered 1pt vertical hairline divider suitable for horizontal toolbars and HUDs.

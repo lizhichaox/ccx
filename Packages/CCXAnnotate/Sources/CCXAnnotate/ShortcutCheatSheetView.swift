@@ -35,7 +35,7 @@ public final class ShortcutCheatSheetView: NSView {
             ShortcutCheatSheetEntry(keys: "⌥ + Arrows", description: CCXL10n.text("Resize selection", zh: "微调选区尺寸")),
             ShortcutCheatSheetEntry(keys: "Shift + Drag", description: CCXL10n.text("Lock 1:1 / snap", zh: "锁定比例 / 对齐")),
             ShortcutCheatSheetEntry(keys: "C", description: CCXL10n.text("Copy pixel color", zh: "拷贝吸管色值")),
-            ShortcutCheatSheetEntry(keys: "T / L / R", description: CCXL10n.text("OCR / Scroll / Record", zh: "识字 / 长截屏 / 录屏")),
+            ShortcutCheatSheetEntry(keys: "T / L / R / D", description: CCXL10n.text("OCR / Scroll / Record / Delay", zh: "识字 / 长截屏 / 录屏 / 延迟")),
             ShortcutCheatSheetEntry(keys: "⌘C", description: CCXL10n.text("Copy selection", zh: "拷贝选区图片")),
             ShortcutCheatSheetEntry(keys: "⌘S / ⇧⌘S", description: CCXL10n.text("Save / Quick Save", zh: "保存 / 快速保存")),
             ShortcutCheatSheetEntry(keys: "↩ / Esc", description: CCXL10n.text("Pin / cancel", zh: "贴图 / 取消")),

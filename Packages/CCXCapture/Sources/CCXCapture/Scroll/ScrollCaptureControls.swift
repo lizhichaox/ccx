@@ -15,6 +15,7 @@ final class ScrollAutoPillButton: NSButton {
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -22,7 +23,9 @@ final class ScrollAutoPillButton: NSButton {
         isBordered = false
         focusRingType = .none
         refusesFirstResponder = true
+        alignment = .center
         imagePosition = .imageLeading
+        imageHugsTitle = true
         imageScaling = .scaleNone
         wantsLayer = true
         layer?.cornerRadius = Self.pillHeight * 0.5
@@ -160,7 +163,7 @@ final class ScrollAutoPillButton: NSButton {
         let rawImage = NSImage(systemSymbolName: symbol, accessibilityDescription: a11yLabel)
         image = rawImage?.withSymbolConfiguration(config) ?? rawImage
         attributedTitle = NSAttributedString(
-            string: " \(title)",
+            string: title,
             attributes: [
                 .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
                 .foregroundColor: titleColor,
@@ -200,6 +203,7 @@ final class ScrollHUDIconButton: NSButton {
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsetsZero }
 
     override var isEnabled: Bool {
         didSet {

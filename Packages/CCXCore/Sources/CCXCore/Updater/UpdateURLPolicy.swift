@@ -4,6 +4,7 @@ import Foundation
 public enum AppUpdateURLPolicy {
     public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/lizhichaox/ccx/releases/latest")!
     public static let releasesPageURL = URL(string: "https://github.com/lizhichaox/ccx/releases/latest")!
+    public static let releasesIndexURL = URL(string: "https://github.com/lizhichaox/ccx/releases")!
 
     private static let allowedExactHosts: Set<String> = [
         "github.com",

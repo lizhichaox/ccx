@@ -673,8 +673,9 @@ struct CCXAnnotateTests {
     }
 
     @Test func toolbarSavePrecedesCopyInSnipAndPinPresets() throws {
+        let currentDelay = DelayedSnipDuration.load()
         let expectations: [(preset: AnnotationToolbarPreset, saveTooltip: String, actions: [AnnotationToolbarAction])] = [
-            (.snip, "Save (⌘S)", [.undo, .redo, .scroll, .record, .ocr, .pin, .save, .copy, .cancel]),
+            (.snip, "Save (⌘S)", [.undo, .redo, .delayedSnip(currentDelay), .scroll, .record, .ocr, .pin, .save, .copy, .cancel]),
             (.pin, "Save PNG (⌘S)", [.undo, .redo, .ocr, .save, .copy, .done, .cancel]),
         ]
 
@@ -2067,8 +2068,8 @@ struct CCXAnnotateTests {
         #expect(topLeft.minY >= midSelection.maxY)
         #expect(topLeft.minX == midSelection.minX)
 
-        // 4. Drag ending at bottom-left corner -> below selection aligned to selection.minX (never stranding 542pt left).
-        let rightSelection = CGRect(x: 700, y: 300, width: 600, height: 300)
+        // 4. Drag ending at bottom-left corner -> below selection aligned to selection.minX (never stranding left).
+        let rightSelection = CGRect(x: 700, y: 300, width: AnnotationActionToolbar.snipToolbarWidth, height: 300)
         let bottomLeft = AnnotationActionToolbar.frame(
             for: rightSelection,
             in: bounds,

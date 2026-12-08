@@ -11,6 +11,7 @@ public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
     case record
     case togglePins
     case unlockClickThrough
+    case delayedSnip
 
     /// Optional secondary actions that ship unbound by default.
     public static let optionalActions: [CCXHotKeyAction] = [
@@ -19,6 +20,7 @@ public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
         .record,
         .togglePins,
         .unlockClickThrough,
+        .delayedSnip,
     ]
 
     /// Human-readable title for settings and menus.
@@ -36,6 +38,8 @@ public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
             CCXL10n.text("Toggle Pins", zh: "显隐贴图")
         case .unlockClickThrough:
             CCXL10n.text("Unlock Pins", zh: "解除穿透")
+        case .delayedSnip:
+            CCXL10n.text("Delayed Snip", zh: "延迟截屏")
         }
     }
 
@@ -43,7 +47,7 @@ public enum CCXHotKeyAction: String, CaseIterable, Sendable, Codable {
     public var defaultCombo: HotKeyCombo? {
         switch self {
         case .snip: .defaultSnip
-        case .quickOCR, .pinClipboard, .record, .togglePins, .unlockClickThrough: nil
+        case .quickOCR, .pinClipboard, .record, .togglePins, .unlockClickThrough, .delayedSnip: nil
         }
     }
 
@@ -352,7 +356,7 @@ public enum HotKeyPreferences {
     public static func storageKey(for action: CCXHotKeyAction) -> String {
         switch action {
         case .snip: snipComboKey
-        case .quickOCR, .pinClipboard, .record, .togglePins, .unlockClickThrough:
+        case .quickOCR, .pinClipboard, .record, .togglePins, .unlockClickThrough, .delayedSnip:
             "CCXHotKeyCombo.\(action.rawValue)"
         }
     }

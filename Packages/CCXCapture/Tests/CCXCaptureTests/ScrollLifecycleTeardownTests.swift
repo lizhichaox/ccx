@@ -386,6 +386,9 @@ struct ScrollLifecycleTeardownTests {
 
                 // Auto pill updates VoiceOver label and value across idle, running, needs-AX, and limit states.
                 let pill = hud.autoButtonForTesting
+                #expect(pill.imagePosition == .imageLeading)
+                #expect(pill.imageHugsTitle)
+                #expect(!pill.attributedTitle.string.hasPrefix(" "))
                 #expect(pill.accessibilityRole() == .button)
                 #expect(pill.accessibilityLabel() == (language == .zhHans ? "向下自动滚动" : "Auto-Scroll Down"))
                 #expect(pill.accessibilityValue() as? String == (language == .zhHans ? "未开启" : "Off"))

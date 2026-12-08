@@ -2,8 +2,8 @@ import AppKit
 import CCXCore
 
 /// Action commands triggered from the floating annotation toolbar.
-public enum AnnotationToolbarAction: Sendable {
-    case undo, redo, scroll, record, ocr, pin, done, copy, save, cancel
+public enum AnnotationToolbarAction: Equatable, Sendable {
+    case undo, redo, delayedSnip(DelayedSnipDuration), scroll, record, ocr, pin, done, copy, save, cancel
 }
 
 /// Visual/action layout preset for `AnnotationActionToolbar`.
@@ -19,7 +19,7 @@ public final class AnnotationActionToolbar: NSView {
     public static let primaryHeight: CGFloat = 40
     public static let styleBarHeight: CGFloat = 34
     public static let barGap: CGFloat = 6
-    public static let snipToolbarWidth: CGFloat = 600
+    public static let snipToolbarWidth: CGFloat = 650
     public static let pinToolbarWidth: CGFloat = 536
     public static let toolbarWidth: CGFloat = snipToolbarWidth
     public static let preferredSize = CGSize(width: snipToolbarWidth, height: primaryHeight)
@@ -75,6 +75,13 @@ public final class AnnotationActionToolbar: NSView {
     private var toolButtons: [AnnotationTool: ToolToggleButton] = [:]
     private let undoButton: ToolbarIconButton
     private let redoButton: ToolbarIconButton
+    private var delayedSnipButton: DelayedSnipToolbarButton?
+
+    /// Active countdown duration displayed on the Snip toolbar's Delayed Snip button.
+    public var delayedSnipDuration: DelayedSnipDuration {
+        get { delayedSnipButton?.duration ?? DelayedSnipDuration.load() }
+        set { delayedSnipButton?.duration = newValue }
+    }
 
     private let colorsStack = NSStackView()
     private let mosaicModeStack = NSStackView()
@@ -380,6 +387,15 @@ public final class AnnotationActionToolbar: NSView {
 
         switch preset {
         case .snip:
+            let delayButton = DelayedSnipToolbarButton(duration: DelayedSnipDuration.load())
+            delayButton.onTap = { [weak self] duration in
+                self?.onAction?(.delayedSnip(duration))
+            }
+            delayButton.onCycleDuration = { next in
+                next.save()
+            }
+            self.delayedSnipButton = delayButton
+            views.append(delayButton)
             views.append(ToolbarIconButton(
                 symbol: "arrow.up.and.down.square",
                 fallbackSymbol: "arrow.up.arrow.down",

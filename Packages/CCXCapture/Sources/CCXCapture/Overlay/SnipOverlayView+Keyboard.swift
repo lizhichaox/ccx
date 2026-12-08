@@ -293,6 +293,10 @@ extension SnipOverlayView {
         }
 
         if flags.isEmpty, let rect = selectedRect {
+            if characters == "d" {
+                finish(.delayedSnip(rect, toolbar.delayedSnipDuration))
+                return
+            }
             if characters == "l" {
                 finish(.scroll(rect))
                 return
@@ -476,6 +480,8 @@ extension SnipOverlayView {
                 invalidateAnnotationCanvas()
                 refresh()
             }
+        case let .delayedSnip(duration):
+            if let rect = selectedRect { finish(.delayedSnip(rect, duration)) }
         case .scroll:
             if let rect = selectedRect { finish(.scroll(rect)) }
         case .record:

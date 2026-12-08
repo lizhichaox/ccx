@@ -184,6 +184,92 @@ internal final class ToolbarIconButton: HoverButton {
     }
 }
 
+/// Compact orange `⏱ 3s` action button for the Snip toolbar. Left-click triggers delayed recapture;
+/// right-click (or scroll) cycles the delay preset (`3s` -> `5s` -> `10s`) in place.
+internal final class DelayedSnipToolbarButton: HoverButton {
+    var duration: DelayedSnipDuration {
+        didSet {
+            guard oldValue != duration else { return }
+            updateContent()
+        }
+    }
+    var onTap: ((DelayedSnipDuration) -> Void)?
+    var onCycleDuration: ((DelayedSnipDuration) -> Void)?
+
+    init(duration: DelayedSnipDuration) {
+        self.duration = duration
+        super.init(frame: .zero)
+        self.target = self
+        self.action = #selector(tapped)
+        isBordered = false
+        bezelStyle = .regularSquare
+        imagePosition = .imageLeading
+        imageHugsTitle = true
+        wantsLayer = true
+        layer?.cornerRadius = 7
+        layer?.cornerCurve = .continuous
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 48),
+            heightAnchor.constraint(equalToConstant: 30),
+        ])
+        updateContent()
+        updateVisuals()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    @objc private func tapped() {
+        onTap?(duration)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        cycleDuration()
+    }
+
+    private func cycleDuration() {
+        let all = DelayedSnipDuration.allCases
+        let currentIndex = all.firstIndex(of: duration) ?? 0
+        let next = all[(currentIndex + 1) % all.count]
+        duration = next
+        onCycleDuration?(next)
+    }
+
+    func updateContent() {
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+        let rawImage = NSImage(systemSymbolName: "timer", accessibilityDescription: nil)
+        let configured = rawImage?.withSymbolConfiguration(symbolConfig) ?? rawImage
+        configured?.isTemplate = true
+        image = configured
+        contentTintColor = .systemOrange
+
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        attributedTitle = NSAttributedString(
+            string: duration.shortBadge,
+            attributes: [
+                .font: font,
+                .foregroundColor: NSColor.systemOrange,
+            ]
+        )
+
+        let tip = CCXL10n.text(
+            "Delayed Snip · \(duration.localizedShortLabel) (D) · Right-click to cycle 3s/5s/10s",
+            zh: "延迟截屏 · \(duration.localizedShortLabel) (D) · 右键切换 3/5/10 秒"
+        )
+        toolTip = tip
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(CCXL10n.text("Delayed Snip (\(duration.localizedShortLabel))", zh: "延迟截屏 (\(duration.localizedShortLabel))"))
+        setAccessibilityHelp(tip)
+    }
+
+    override func updateVisuals() {
+        layer?.backgroundColor = isHovering
+            ? NSColor.systemOrange.withAlphaComponent(0.22).cgColor
+            : NSColor.systemOrange.withAlphaComponent(0.10).cgColor
+    }
+}
+
 internal final class ColorSwatchButton: HoverButton {
     let annotationColor: AnnotationColor
     var isChosen = false {

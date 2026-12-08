@@ -13,13 +13,15 @@ public enum ActivityKind: Hashable, Sendable, CaseIterable {
     case menuBarPopover
     case settingsWindow
     case onboardingWindow
+    case releaseNotesWindow
+    case delayedSnipCountdown
 
     /// Whether an active item of this kind blocks process termination for silent updates.
     public var blocksTermination: Bool {
         switch self {
         case .recordingSession, .scrollCapture, .savePanel, .backgroundExport:
             true
-        case .snipSession, .ocrTask, .pin, .menuBarPopover, .settingsWindow, .onboardingWindow:
+        case .snipSession, .delayedSnipCountdown, .ocrTask, .pin, .menuBarPopover, .settingsWindow, .onboardingWindow, .releaseNotesWindow:
             false
         }
     }

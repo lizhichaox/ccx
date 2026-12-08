@@ -11,6 +11,7 @@ enum OverlayAction: Equatable {
     case quickSave(CGRect)
     case scroll(CGRect)
     case record(CGRect)
+    case delayedSnip(CGRect, DelayedSnipDuration)
     case ocr(CGRect)
     case copyColor(CCXColorSample, ColorFormat)
     case cancel

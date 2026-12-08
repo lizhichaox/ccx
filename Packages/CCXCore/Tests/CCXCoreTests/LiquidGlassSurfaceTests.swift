@@ -50,8 +50,34 @@ final class LiquidGlassSurfaceTests: XCTestCase {
         if #available(macOS 26.0, *) {
             let glass = surface as? NSGlassEffectView
             XCTAssertTrue(glass?.contentView === child)
+            XCTAssertEqual(glass?.style, .regular)
         } else {
             XCTAssertTrue(child.superview === surface)
+        }
+    }
+
+    func testDarkSmokedTintSelectsClearGlassWithRoundedScrimToPreventGrayWashout() throws {
+        let child = NSView(frame: CGRect(x: 0, y: 0, width: 200, height: 40))
+        let surface = CCXLiquidGlassSurface.makeBackgroundView(
+            cornerRadius: 12,
+            frame: CGRect(x: 0, y: 0, width: 200, height: 40),
+            fallbackMaterial: .hudWindow,
+            tintColor: NSColor(white: 0.09, alpha: 0.76),
+            contentView: child
+        )
+
+        if #available(macOS 26.0, *) {
+            let glass = try XCTUnwrap(surface as? NSGlassEffectView)
+            XCTAssertEqual(glass.style, .clear)
+            XCTAssertNotNil(glass.tintColor)
+            let contentLayer = try XCTUnwrap(child.layer)
+            XCTAssertNotNil(contentLayer.backgroundColor)
+            XCTAssertEqual(contentLayer.cornerRadius, 12)
+            XCTAssertEqual(contentLayer.cornerCurve, .continuous)
+            XCTAssertTrue(contentLayer.masksToBounds)
+
+            CCXLiquidGlassSurface.updateCornerRadius(16, on: surface)
+            XCTAssertEqual(contentLayer.cornerRadius, 16)
         }
     }
 

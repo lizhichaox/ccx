@@ -66,6 +66,23 @@ public struct RecordRegionRequest: Equatable, Sendable {
     }
 }
 
+/// Region selected via the snip overlay to recapture after a delayed countdown.
+public struct DelayedSnipRegionRequest: Equatable, Sendable {
+    public let displayID: CGDirectDisplayID
+    public let localRect: CGRect
+    public let duration: DelayedSnipDuration
+
+    public init(
+        displayID: CGDirectDisplayID,
+        localRect: CGRect,
+        duration: DelayedSnipDuration
+    ) {
+        self.displayID = displayID
+        self.localRect = localRect
+        self.duration = duration
+    }
+}
+
 /// The final outcome of a snip session.
 public enum SnipOutcome: Sendable {
     case pin(SnipResult)
@@ -74,6 +91,7 @@ public enum SnipOutcome: Sendable {
     case quickSave(SnipResult)
     case ocr(SnipResult)
     case record(RecordRegionRequest)
+    case delayedSnip(DelayedSnipRegionRequest)
     case copiedColor(CCXColorSample, ColorFormat)
     case permissionDenied
     case failed(String)

@@ -498,6 +498,18 @@ final class SnipOverlayController {
                 screenRect: screenRect,
                 scale: scale
             )))
+        case let .delayedSnip(rect, duration):
+            let standardized = rect.standardized
+            let localBounds = CGRect(origin: .zero, size: view.snapshot.screenFrame.size)
+            let clipped = standardized.intersection(localBounds)
+            let effectiveLocal = (!clipped.isNull && clipped.width >= 1 && clipped.height >= 1) ? clipped : standardized
+            onSelectionCommitted?(view.snapshot.displayID, effectiveLocal)
+            close()
+            onFinish(.delayedSnip(DelayedSnipRegionRequest(
+                displayID: view.snapshot.displayID,
+                localRect: effectiveLocal,
+                duration: duration
+            )))
         case let .copyColor(sample, format):
             close()
             onFinish(.copiedColor(sample, format))

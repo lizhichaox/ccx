@@ -23,6 +23,17 @@ final class ActivityArbiterTests: XCTestCase {
         XCTAssertFalse(ActivityKind.menuBarPopover.blocksTermination)
         XCTAssertFalse(ActivityKind.settingsWindow.blocksTermination)
         XCTAssertFalse(ActivityKind.onboardingWindow.blocksTermination)
+        XCTAssertFalse(ActivityKind.releaseNotesWindow.blocksTermination)
+        XCTAssertFalse(ActivityKind.delayedSnipCountdown.blocksTermination)
+
+        let delayedSnipToken = arbiter.begin(.delayedSnipCountdown)
+        XCTAssertTrue(arbiter.isActive(.delayedSnipCountdown))
+        XCTAssertTrue(arbiter.canTerminateNow)
+        XCTAssertFalse(arbiter.canInstallSilentlyNow)
+        delayedSnipToken.end()
+        XCTAssertFalse(arbiter.isActive(.delayedSnipCountdown))
+        XCTAssertTrue(arbiter.canTerminateNow)
+        XCTAssertTrue(arbiter.canInstallSilentlyNow)
 
         let snipToken = arbiter.begin(.snipSession)
         XCTAssertTrue(arbiter.canTerminateNow)

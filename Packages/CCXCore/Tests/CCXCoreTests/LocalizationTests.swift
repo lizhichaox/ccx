@@ -432,4 +432,71 @@ final class LocalizationTests: XCTestCase {
             }
         }
     }
+
+    func testLanguagePreferenceOrderingTitlesResolutionAndPersistence() {
+        XCTAssertEqual(CCXLanguagePreference.allCases, [.system, .zhHans, .en])
+
+        CCXL10n.withLanguageForTesting(.en) {
+            XCTAssertEqual(CCXLanguagePreference.system.localizedTitle, "System")
+            XCTAssertEqual(CCXLanguagePreference.zhHans.localizedTitle, "中文")
+            XCTAssertEqual(CCXLanguagePreference.en.localizedTitle, "English")
+            XCTAssertEqual(CCXLanguage.en.localizedDisplayName, "English")
+            XCTAssertEqual(CCXLanguage.zhHans.localizedDisplayName, "Simplified Chinese")
+        }
+
+        CCXL10n.withLanguageForTesting(.zhHans) {
+            XCTAssertEqual(CCXLanguagePreference.system.localizedTitle, "系统")
+            XCTAssertEqual(CCXLanguagePreference.zhHans.localizedTitle, "中文")
+            XCTAssertEqual(CCXLanguagePreference.en.localizedTitle, "英文")
+            XCTAssertEqual(CCXLanguage.en.localizedDisplayName, "英文")
+            XCTAssertEqual(CCXLanguage.zhHans.localizedDisplayName, "简体中文")
+        }
+
+        XCTAssertEqual(CCXLanguagePreference.system.resolvedLanguage(preferredLanguages: ["zh-Hans-CN"]), .zhHans)
+        XCTAssertEqual(CCXLanguagePreference.system.resolvedLanguage(preferredLanguages: ["en-US"]), .en)
+        XCTAssertEqual(CCXLanguagePreference.zhHans.resolvedLanguage(preferredLanguages: ["en-US"]), .zhHans)
+        XCTAssertEqual(CCXLanguagePreference.en.resolvedLanguage(preferredLanguages: ["zh-Hans-CN"]), .en)
+
+        let suiteName = "com.lizhichaox.ccx.tests.language-pref.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let previousPreference = CCXL10n.preferredLanguage
+        defer {
+            CCXL10n.setLanguageOverrideForTesting(nil)
+            CCXL10n.setPreferredLanguage(previousPreference, userDefaults: defaults)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        // Default and unrecognized values fall back cleanly to `.system`.
+        XCTAssertEqual(CCXL10n.loadPreferredLanguage(from: defaults), .system)
+        defaults.set("fr-FR", forKey: CCXL10n.languagePreferenceKey)
+        XCTAssertEqual(CCXL10n.loadPreferredLanguage(from: defaults), .system)
+
+        // Live switching updates `currentLanguage` and persists to `userDefaults`.
+        CCXL10n.setLanguageOverrideForTesting(nil)
+        CCXL10n.setPreferredLanguage(.zhHans, userDefaults: defaults)
+        XCTAssertEqual(CCXL10n.preferredLanguage, .zhHans)
+        XCTAssertEqual(CCXL10n.loadPreferredLanguage(from: defaults), .zhHans)
+        XCTAssertEqual(CCXL10n.currentLanguage, .zhHans)
+        XCTAssertEqual(CCXL10n.text("Language", zh: "语言"), "语言")
+
+        // Test override still takes precedence over explicit user preference.
+        CCXL10n.withLanguageForTesting(.en) {
+            XCTAssertEqual(CCXL10n.currentLanguage, .en)
+            XCTAssertEqual(CCXL10n.text("Language", zh: "语言"), "Language")
+        }
+        XCTAssertEqual(CCXL10n.currentLanguage, .zhHans)
+
+        CCXL10n.setPreferredLanguage(.en, userDefaults: defaults)
+        XCTAssertEqual(CCXL10n.preferredLanguage, .en)
+        XCTAssertEqual(CCXL10n.loadPreferredLanguage(from: defaults), .en)
+        XCTAssertEqual(CCXL10n.currentLanguage, .en)
+        XCTAssertEqual(CCXL10n.text("Language", zh: "语言"), "Language")
+
+        // Resetting to `.system` clears the stored override key and follows system language.
+        CCXL10n.setPreferredLanguage(.system, userDefaults: defaults)
+        XCTAssertEqual(CCXL10n.preferredLanguage, .system)
+        XCTAssertNil(defaults.object(forKey: CCXL10n.languagePreferenceKey))
+        XCTAssertEqual(CCXL10n.loadPreferredLanguage(from: defaults), .system)
+        XCTAssertEqual(CCXL10n.currentLanguage, CCXL10n.systemLanguage)
+    }
 }

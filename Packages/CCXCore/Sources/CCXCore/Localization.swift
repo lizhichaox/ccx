@@ -3,22 +3,122 @@ import os
 
 /// Supported UI languages for CCX.
 ///
-/// CCX automatically follows the user's macOS System Settings → Language & Region
-/// preference order, resolving to Simplified Chinese (`.zhHans`) or English (`.en`,
-/// default and fallback).
+/// CCX follows the user's selected in-app `CCXLanguagePreference` (defaulting to `.system`,
+/// which automatically follows macOS System Settings → Language & Region), resolving to
+/// Simplified Chinese (`.zhHans`) or English (`.en`, default and fallback).
 public enum CCXLanguage: String, CaseIterable, Equatable, Hashable, Sendable {
     case en = "en"
     case zhHans = "zh-Hans"
+
+    /// Localized display name for this resolved language.
+    public var localizedDisplayName: String {
+        switch self {
+        case .en:
+            CCXL10n.text("English", zh: "英文")
+        case .zhHans:
+            CCXL10n.text("Simplified Chinese", zh: "简体中文")
+        }
+    }
+}
+
+/// User-selectable UI language preference persisted in `UserDefaults`.
+public enum CCXLanguagePreference: String, CaseIterable, Equatable, Hashable, Sendable, Codable {
+    case system = "system"
+    case zhHans = "zh-Hans"
+    case en = "en"
+
+    /// Display label rendered in Settings pickers (ordered: System / 中文 / English).
+    /// Keeps the native endonym `"中文"` so Chinese users can always locate it even
+    /// when the UI is currently displayed in English.
+    public var localizedTitle: String {
+        switch self {
+        case .system:
+            CCXL10n.text("System", zh: "系统")
+        case .zhHans:
+            "中文"
+        case .en:
+            CCXL10n.text("English", zh: "英文")
+        }
+    }
+
+    /// Resolves this preference into an effective `CCXLanguage`.
+    public func resolvedLanguage(
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> CCXLanguage {
+        switch self {
+        case .system:
+            CCXL10n.resolveLanguage(preferredLanguages: preferredLanguages)
+        case .zhHans:
+            .zhHans
+        case .en:
+            .en
+        }
+    }
 }
 
 /// Lightweight, thread-safe localization helper shared across CCX packages and the app target.
 ///
-/// Resolves language automatically from `Locale.preferredLanguages` with Simplified Chinese
+/// Resolves language from the user's `CCXLanguagePreference` (`.system`, `.zhHans`, or `.en`),
+/// defaulting to automatic resolution from `Locale.preferredLanguages` with Simplified Chinese
 /// (`zh-Hans`) and English (`en`) support, falling back to English for any unmatched language
 /// (including Traditional Chinese).
 public enum CCXL10n {
-    private static let languageOverrideLock = OSAllocatedUnfairLock<CCXLanguage?>(initialState: nil)
+    public static let languagePreferenceKey = "CCXLanguagePreference"
+
+    private struct LanguageState: Sendable {
+        var testOverride: CCXLanguage?
+        var userPreference: CCXLanguagePreference
+    }
+
     private static let resolvedSystemLanguage: CCXLanguage = resolveLanguage()
+    private static let stateLock = OSAllocatedUnfairLock<LanguageState>(
+        initialState: LanguageState(
+            testOverride: nil,
+            userPreference: loadPreferredLanguage(from: .standard)
+        )
+    )
+
+    /// Reads the persisted language preference from `userDefaults`, falling back to `.system`
+    /// when unset or containing an unrecognized value.
+    public static func loadPreferredLanguage(
+        from userDefaults: UserDefaults = .standard
+    ) -> CCXLanguagePreference {
+        guard let raw = userDefaults.string(forKey: languagePreferenceKey),
+              let preference = CCXLanguagePreference(rawValue: raw)
+        else {
+            return .system
+        }
+        return preference
+    }
+
+    /// The system language resolved from macOS Language & Region (`Locale.preferredLanguages`).
+    public static var systemLanguage: CCXLanguage {
+        resolvedSystemLanguage
+    }
+
+    /// The active user language preference (`.system`, `.zhHans`, or `.en`), persisted in `UserDefaults.standard`.
+    public static var preferredLanguage: CCXLanguagePreference {
+        get {
+            stateLock.withLock { $0.userPreference }
+        }
+        set {
+            setPreferredLanguage(newValue, userDefaults: .standard)
+        }
+    }
+
+    /// Updates the active language preference and persists it to `userDefaults`.
+    /// Passing `.system` removes the stored override key so fresh defaults remain clean.
+    public static func setPreferredLanguage(
+        _ preference: CCXLanguagePreference,
+        userDefaults: UserDefaults = .standard
+    ) {
+        if preference == .system {
+            userDefaults.removeObject(forKey: languagePreferenceKey)
+        } else {
+            userDefaults.set(preference.rawValue, forKey: languagePreferenceKey)
+        }
+        stateLock.withLock { $0.userPreference = preference }
+    }
 
     /// Resolves the best supported `CCXLanguage` from an ordered list of BCP-47 / macOS
     /// language identifiers (such as `Locale.preferredLanguages`).
@@ -60,18 +160,27 @@ public enum CCXL10n {
         return .en
     }
 
-    /// The active language, honoring any thread-safe test override before falling back to
-    /// the cached system resolution from `resolveLanguage()`.
+    /// The active language, honoring any thread-safe test override first, then the user's
+    /// explicit language preference (`.zhHans` / `.en`), and finally the cached system
+    /// resolution from `resolveLanguage()`.
     public static var currentLanguage: CCXLanguage {
-        if let override = languageOverrideLock.withLock({ $0 }) {
+        let state = stateLock.withLock { $0 }
+        if let override = state.testOverride {
             return override
         }
-        return resolvedSystemLanguage
+        switch state.userPreference {
+        case .system:
+            return resolvedSystemLanguage
+        case .zhHans:
+            return .zhHans
+        case .en:
+            return .en
+        }
     }
 
     /// Sets or clears a process-wide language override for deterministic unit tests.
     public static func setLanguageOverrideForTesting(_ language: CCXLanguage?) {
-        languageOverrideLock.withLock { $0 = language }
+        stateLock.withLock { $0.testOverride = language }
     }
 
     /// Runs `body` with `currentLanguage` overridden to `language`, restoring the previous
@@ -80,13 +189,13 @@ public enum CCXL10n {
         _ language: CCXLanguage,
         _ body: () throws -> T
     ) rethrows -> T {
-        let previous = languageOverrideLock.withLock { current -> CCXLanguage? in
-            let prior = current
-            current = language
+        let previous = stateLock.withLock { state -> CCXLanguage? in
+            let prior = state.testOverride
+            state.testOverride = language
             return prior
         }
         defer {
-            languageOverrideLock.withLock { $0 = previous }
+            stateLock.withLock { $0.testOverride = previous }
         }
         return try body()
     }
