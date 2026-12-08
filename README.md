@@ -5,14 +5,15 @@
 - **100% Native macOS**: Built with Swift 6, AppKit, SwiftUI, ScreenCaptureKit, Metal/CoreImage, AVFoundation/VideoToolbox, Apple Vision, Compression, CryptoKit, and Security — zero Electron, zero third-party runtime dependencies.
 - **Local Captures & OCR · Zero Telemetry**: All screenshots, OCR text recognition, and recordings stay on your Mac. No accounts, no cloud uploads, no analytics or telemetry; optional in-app update checks connect only to GitHub Releases and can be disabled anytime in Settings.
 - **Universal Binary**: Supports macOS 15.0 Sequoia and later on both Apple Silicon (`arm64`) and Intel (`x86_64`) Macs.
-- **Automatic English & Simplified Chinese**: Follows macOS **System Settings → Language & Region** automatically (`en` and `zh-Hans`), falling back to English for other languages.
+- **English & Simplified Chinese (Auto + Live Switch)**: Follows macOS **System Settings → Language & Region** automatically (`en` and `zh-Hans`, falling back to English), or switch live in **Settings → Language** without restarting.
 
 ---
 
 ## Core Features
 
 ### 1. Capture (Smart Snip, Scroll Capture & Annotations)
-- **Instant Smart Auto-Detection (`⌃⌘X` & Optional Hotkeys)**: Freezes all displays via ScreenCaptureKit and automatically highlights windows and UI elements with non-blocking, per-PID adaptive Accessibility queries. Customize your global Snip shortcut and optional global shortcuts (**Quick OCR**, **Pin from Clipboard**, **Start/Stop Recording**, **Toggle All Pins**, **Unlock Click-Through**) anytime in **Settings** with real-time macOS system, reserved-shortcut, and internal conflict detection.
+- **Instant Smart Auto-Detection (`⌃⌘X` & Optional Hotkeys)**: Freezes all displays via ScreenCaptureKit and automatically highlights windows and UI elements with non-blocking, per-PID adaptive Accessibility queries. Customize your global Snip shortcut and optional global shortcuts (**Delayed Snip**, **Quick OCR**, **Pin from Clipboard**, **Start/Stop Recording**, **Toggle All Pins**, **Unlock Click-Through**) anytime in **Settings** with real-time macOS system, reserved-shortcut, and internal conflict detection.
+- **Delayed Snip (`3s` / `5s` / `10s`)**: Capture hover menus, tooltips, and transient popovers using a non-activating floating Liquid Glass countdown HUD via the Smart Snip toolbar (`⏱ 3s` / `D`, right-click cycles presets, preserving your selected region on recapture), the menu bar popover's quick bar, or the optional global **Delayed Snip** hotkey.
 - **GPU Pixel Magnifier & Color Picker**: 120Hz GPU-composited pixel loupe with Retina HiDPI / Display P3 support and one-key color copy (`HEX`, `RGB`, `HSL`).
 - **Non-Destructive Annotations**: Rectangle, ellipse, arrow, freehand pen, highlighter, inline text, auto-incrementing step counters, and active-ROI live GPU mosaic/blur with a cursor-anchored dark smoked Liquid Glass floating toolbar (zero stray focus rings), cached zoom-scaled brush cursors (`[` / `]`), undo/redo, progressive `Esc`, and a `?` Liquid Glass shortcut cheat sheet.
 - **Scrolling Capture (`L`)**: Captures tall pages and documents with live preview, non-key HUD presentation (preserving document keyboard scrolling), pre-copy unchanged-frame rejection, pooled BGRA buffers, sticky header/sidebar detection, manual or auto-scroll, and memory-bounded stitching inside a dark smoked Liquid Glass HUD.
@@ -20,7 +21,7 @@
 
 ### 2. Pin (Always-on-Top Floating Windows)
 - **Float Across Spaces & Full-Screen Apps**: Pin snips, clipboard images, HEX color swatches, or text snippets as crisp floating `NSPanel`s with automatic screen rescue if a monitor disconnects.
-- **Interactive Controls & Selectable Text**: Smooth GPU-accelerated zoom, 90° rotation, horizontal/vertical flip, opacity adjustment (`⌥+Scroll`), thumbnail collapse, click-through mode (with legible outline and badge even at low opacity), inline re-editable annotations on image pins (with progressive `Esc` discard confirmation and automatic commit on `⌘W`), read-only text selection mode on text pins (`E` / `T` / context menu), a `?` shortcut cheat sheet, and quick LIFO reopening of recently closed pins (`⇧⌘T` on pins or in the menu bar popover, backed by a memory-bounded 5-item FIFO eviction buffer).
+- **Interactive Controls, Hover Close & Selectable Text**: Smooth GPU-accelerated zoom (including background trackpad pinch-to-zoom without zooming the underlying app when Accessibility is granted, plus diagonal-tolerant two-finger scroll), lazy top-left Liquid Glass hover `×` close button across image/text/color/thumbnail pins (one click closes even from background), 90° rotation, horizontal/vertical flip, opacity adjustment (`⌥+Scroll`), thumbnail collapse, click-through mode (with legible outline and badge even at low opacity), inline re-editable annotations on image pins (with dark smoked Liquid Glass toolbar, progressive `Esc` discard confirmation, and automatic commit on `⌘W`), read-only text selection mode on text pins (`E` / `T` / context menu), a `?` shortcut cheat sheet, and quick LIFO reopening of recently closed pins (`⇧⌘T` on pins or in the menu bar popover, backed by a memory-bounded 5-item FIFO eviction buffer).
 - **Recent Snips & Privacy**: Instant menu bar access to recent captures via lazy thumbnail startup loading in a private user-only cache (`0700`/`0600`), configurable retention (`Keep Last 20`, `Clear After 24h` with background expiration of both snip history and temporary pasteboard recordings, pure in-memory zero-disk `Clear on Quit`, or `Don't Save`), an optional **Private Clipboard** toggle marking copies with both `org.nspasteboard.TransientType` and `org.nspasteboard.ConcealedType`, automatic skipping of third-party `ConcealedType`/`TransientType` clipboard items (such as password managers), and safe history clearing that purges cached resources without erasing third-party system clipboard contents.
 
 ### 3. Record (Screen Recording — MP4, MOV & GIF)
@@ -41,7 +42,7 @@
 
 ### Verified In-App Updates
 
-- **Lightweight Check-Only Default Updates (Opt-In Auto-Install)**: CCX includes a built-in, zero-dependency updater that checks GitHub Releases metadata once per day by default (toggleable anytime in **Settings → Updates**, with an on-demand **Check** button) without downloading archives or restarting automatically. Users can click **Update** to download and install on demand, or explicitly opt into **Auto-download & install when idle** so verified releases install seamlessly once CCX is completely idle (zero active Pins, captures, recordings, OCR tasks, save dialogs, or windows) or cleanly on quit. Any uninstalled staging directories in `$TMPDIR/CCXUpdates` are cleaned on quit and counted in **Settings → Resource Usage**.
+- **Lightweight Check-Only Default Updates & In-App Release Notes**: CCX includes a built-in, zero-dependency updater configured via a 3-mode **Settings → Updates** picker (**Check Only** by default, **Automatic**, or **Manual**, plus an on-demand **Check** button) and an offline bilingual **Release Notes** viewer accessible from Settings. Under Check Only, CCX checks GitHub Releases metadata once per day without downloading archives or restarting automatically; users can click **Update** on demand or choose **Automatic** so verified releases install seamlessly once CCX is completely idle (zero active Pins, captures, recordings, delayed countdowns, OCR tasks, save dialogs, or windows) or cleanly on quit. Any uninstalled staging directories in `$TMPDIR/CCXUpdates` are cleaned on quit and counted in **Settings → Resource Usage**.
 - **End-to-End Cryptographic Trust Chain**:
   - Connects only over HTTPS to an allowlisted set of GitHub Releases hosts and CCX repository release paths (restricting `api.github.com` redirects to `/repos/lizhichaox/ccx/`, blocking `api.github.com` redirects on asset/manifest fetches, and failing closed on unparseable host version metadata).
   - Verifies `SHA256SUMS.txt` using optional fail-closed offline Ed25519 manifest signatures (`SHA256SUMS.txt.sig` via `CryptoKit` `Curve25519`, pinned at build time via `Info.plist` `CCXManifestSigningPublicKey` / `$(CCX_MANIFEST_SIGNING_PUBLIC_KEY)`) prior to downloading the `.zip` archive, followed by streaming SHA-256 verification.
@@ -58,7 +59,7 @@ CCX requests only the macOS permissions required for its three core features:
 | Permission | Required? | Purpose |
 | --- | --- | --- |
 | **Screen & System Audio Recording** | Required | Capturing screenshots, scrolling captures, screen recordings, and optional system audio. Relaunch CCX after granting for the first time. |
-| **Accessibility** | Optional | Fine-grained UI element auto-detection during Smart Snip and automatic scrolling during Scroll Capture. |
+| **Accessibility** | Optional | Fine-grained UI element auto-detection during Smart Snip, automatic scrolling during Scroll Capture, and swallowing background trackpad pinch-to-zoom over floating pins so underlying apps are not zoomed. |
 | **Microphone** | Optional | Voice narration when microphone recording is enabled. |
 
 - CCX collects **no analytics, crash reports, or telemetry** and never uploads your captures, OCR text, or recordings.
@@ -98,6 +99,7 @@ CCX requests only the macOS permissions required for its three core features:
 | `⌘C` | Copy to clipboard |
 | `⌘S` / `⇧⌘S` | Save PNG dialog / Quick Save PNG |
 | `T` | Extract and copy text / QR code (OCR) |
+| `D` | Start Delayed Snip (`3s`/`5s`/`10s`, right-click toolbar `⏱` button to cycle) preserving the selected region |
 | `L` | Start Scrolling Capture for selected region |
 | `R` (with selection) | Start Screen Recording for selected region |
 | `Esc` / `⌘W` | Progressive `Esc`: dismiss cheat sheet → exit inline text → cancel drag/tool → cancel overlay (`⌘W` cancels overlay) |
@@ -123,7 +125,8 @@ CCX requests only the macOS permissions required for its three core features:
 | `1`–`8` | Open inline annotation toolbar directly with that drawing tool (`[` / `]` adjusts stroke or font size while annotating) |
 | `T` (image pin) | Extract and copy text / QR code (OCR) |
 | `⇧⌘T` | Reopen most recently closed pin (LIFO reopen, 5-item FIFO eviction buffer) |
-| Scroll wheel / trackpad | Zoom in / out (`⌥` or `⌃` + Scroll adjusts opacity) |
+| Hover top-left `×` | One-click close pin (works even when CCX is in the background; `⇧⌘T` reopens) |
+| Scroll wheel / trackpad | Zoom in / out (including background trackpad pinch; `⌥` or `⌃` + Scroll adjusts opacity) |
 | `+` / `-` (`⌘+` / `⌘-`) | Zoom in / out |
 | `0` / `⌘0` | Reset zoom to 100% |
 | `⇧0` / `⇧⌘0` | Reset all transforms (zoom, rotation, flip, opacity) |

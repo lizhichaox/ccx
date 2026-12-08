@@ -2,6 +2,33 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.13.0] - 2026-12-08
+
+### Added
+- **Delayed Snip (`3s` / `5s` / `10s`) (`CCXCore`, `CCXAnnotate`, `CCXCapture`, `App`)**:
+  - Added `DelayedSnipDuration` (`3s`, `5s`, `10s`), `CCXHotKeyAction.delayedSnip`, `ActivityKind.delayedSnipCountdown`, and `DelayedSnipController` with a non-activating dark smoked Liquid Glass countdown HUD (`canBecomeKey = false`, `sharingType = .none`, synchronous hide + 50ms settle delay before capture).
+  - Exposed Delayed Snip across three direct entry points: the Smart Snip toolbar's orange `⏱ 3s` button (`D` shortcut, right-click cycles `3s → 5s → 10s`, preserving the exact selected region on recapture), an always-visible quick bar in the menu bar popover (plus live countdown banner and `⏱ Ns` status bar indicator), and an optional global shortcut + duration picker in **Settings → More Shortcuts**.
+- **In-App Bilingual Release Notes Viewer (`CCXCore`, `App`)**:
+  - Added `ReleaseNotesCatalog` (`App/Resources/ReleaseNotes.json`), `ReleaseNotesWindowController`, and `ReleaseNotesView` accessible directly from the Settings version pill, with lazy load/unload, schema + single-line width validation tests, and zero idle memory retention when closed.
+- **In-App Live Chinese/English Language Switcher (`CCXCore`, `App`, `CCXPin`)**:
+  - Added `CCXLanguagePreference` (`.system`, `.zhHans`, `.en`) in Settings with zero-restart live refresh across Settings, Menu Bar popover, Setup Guide, Release Notes, Delayed Snip HUD, and open Pins.
+- **Hover Close Button (`×`) on Floating Pins (`CCXPin`)**:
+  - Generalized `PinHoverCircleButton` (`.annotate` and `.close` styles) and added a lazy top-left Liquid Glass `×` close affordance across image, text, color, and thumbnail pins (`acceptsFirstMouse = true` for one-click background close, compact `20×20` sizing on `72×72` thumbnails and small pins, automatic hide while dragging, annotating, or in click-through mode, and LIFO reopen recovery via `⇧⌘T`).
+
+### Improved
+- **Settings Updates 3-Mode Picker & Card Alignment (`App`)**:
+  - Consolidated Update preferences into a single 3-mode menu (`Automatic` / `Check Only` / `Manual`) and aligned Card 1 rows cleanly with `FullWidthSegmentedPicker` (`NSSegmentedControl` `.fillProportionally`) so `Language` and `Updates` share an exact trailing width in both `en` and `zh-Hans`.
+- **High-Contrast Dark Smoked Liquid Glass on macOS 26+ (`CCXCore`, `CCXPin`)**:
+  - Switched dark-tinted surfaces in `CCXLiquidGlassSurface.makeBackgroundView(...)` from `.regular` glass (which washed out to pale gray over light-mode windows and non-key panels) to `.clear` glass paired with a continuous rounded dark smoked scrim inside `contentView`.
+  - Added `.darkAqua` appearance, `hasShadow = true`, and resize shadow invalidation to `PinToolbarPanel`, and boosted contrast on `PinHUDView` and `PinHoverCircleButton`.
+
+### Fixed
+- **Reliable Trackpad Pinch & Scroll Zoom on Floating Pins (`CCXPin`)**:
+  - Added zero-idle-cost `PinMagnifyGestureRouter` (active only while visible interactive pins exist) using two-tier routing: an optional Accessibility-gated session `CGEventTap` that targets the topmost unobstructed pin and swallows the gesture so underlying apps are never zoomed, plus zero-permission AppKit global/local `.magnify` monitors with automatic upgrade and fast in-memory bounding-box rejection.
+  - Locked pinch gesture phase sessions (`.began` → `.changed` → `.ended`/`.cancelled`) and zoom anchors on `PinPanel` so shrinking near screen edges never drops out mid-gesture, deduplicated event signatures, suppressed stray `scrollWheel` frames during and 80ms after pinches, relaxed natural diagonal two-finger scroll tolerance (`|Δy| >= 0.5 × |Δx|`), and added `PinTextScrollView` + view-level `magnify(with:)` forwarding for selectable text pins.
+- **Scroll Capture `Auto` Pill Icon Alignment (`CCXCapture`)**:
+  - Set `imageHugsTitle = true`, centered alignment, zero alignment insets, and removed stray leading whitespace in `ScrollAutoPillButton` so the play/pause icon sits tightly centered beside `Auto`.
+
 ## [0.12.1] - 2026-12-07
 
 ### Improved
