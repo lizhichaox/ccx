@@ -459,5 +459,171 @@ struct ScrollLifecycleTeardownTests {
         for button in hud.actionButtonsForTesting {
             #expect(button.acceptsFirstMouse(for: nil))
         }
+        CCXL10n.withLanguageForTesting(.en) {
+            let orderedHUD = ScrollCaptureHUDPanel(
+                captureRect: CGRect(x: 100, y: 100, width: 420, height: 320),
+                visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900)
+            )
+            defer { orderedHUD.close() }
+            let tooltips = orderedHUD.actionButtonsForTesting.map { $0.toolTip ?? "" }
+            #expect(tooltips == [
+                "Copy Text (OCR) (T)",
+                "Save PNG (⌘S)",
+                "Pin (Return)",
+                "Copy (⌘C)",
+                "Cancel (Esc)",
+            ])
+        }
+    }
+
+    @Test func scrollControllerGlobalEscapeCancelsActiveIgnoresModifiersAndFinalizingAndRemovesMonitors() async throws {
+        let initial = try makeSolidImage(width: 240, height: 180)
+        let stitched = try makeSolidImage(width: 240, height: 420)
+        let request = ScrollCaptureRequest(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            screenRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            scale: 1,
+            initialImage: initial
+        )
+
+        // 1. Active session accepts bare/ignored-flag Escape and rejects modified Escape.
+        var outcomes: [SnipOutcome] = []
+        let activeController = ScrollCaptureController(
+            request: request,
+            engineStarterForTesting: { _ in },
+            onFinish: { outcomes.append($0) }
+        )
+        activeController.start(presentPanels: false)
+        #expect(activeController.hasLocalKeyMonitorForTesting)
+
+        #expect(activeController.shouldHandleGlobalEscape(modifiers: []))
+        #expect(activeController.shouldHandleGlobalEscape(modifiers: [.capsLock, .numericPad, .function]))
+        #expect(!activeController.shouldHandleGlobalEscape(modifiers: [.command]))
+        #expect(!activeController.shouldHandleGlobalEscape(modifiers: [.shift]))
+        #expect(!activeController.shouldHandleGlobalEscape(modifiers: [.option]))
+        #expect(!activeController.shouldHandleGlobalEscape(modifiers: [.control]))
+
+        #expect(!activeController.handleGlobalEscapeKeyDown(modifiers: [.command]))
+        #expect(outcomes.isEmpty)
+
+        #expect(activeController.handleGlobalEscapeKeyDown(modifiers: []))
+        #expect(outcomes.count == 1)
+        if case .cancelled? = outcomes.first {
+            // Expected.
+        } else {
+            Issue.record("Expected .cancelled outcome from global Escape, got \(outcomes)")
+        }
+        #expect(!activeController.hasGlobalKeyMonitorForTesting)
+        #expect(!activeController.hasLocalKeyMonitorForTesting)
+        #expect(!activeController.shouldHandleGlobalEscape(modifiers: []))
+        #expect(!activeController.handleGlobalEscapeKeyDown(modifiers: []))
+
+        // 2. Finalizing session removes monitors and ignores global Escape until completion.
+        var finishingOutcomes: [SnipOutcome] = []
+        var finishEntered = false
+        var releaseFinish: CheckedContinuation<CGImage?, Never>?
+        let finishingController = ScrollCaptureController(
+            request: request,
+            engineStarterForTesting: { _ in },
+            engineFinisherForTesting: {
+                await withCheckedContinuation { continuation in
+                    finishEntered = true
+                    releaseFinish = continuation
+                }
+            },
+            onFinish: { finishingOutcomes.append($0) }
+        )
+        finishingController.start(presentPanels: false)
+        let hud = try #require(finishingController.hudPanelForTesting)
+        hud.onPin?()
+
+        for _ in 0..<40 where !finishEntered {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(finishEntered)
+        #expect(!finishingController.hasGlobalKeyMonitorForTesting)
+        #expect(!finishingController.hasLocalKeyMonitorForTesting)
+        #expect(!finishingController.shouldHandleGlobalEscape(modifiers: []))
+        #expect(!finishingController.handleGlobalEscapeKeyDown(modifiers: []))
+        #expect(finishingOutcomes.isEmpty)
+
+        releaseFinish?.resume(returning: stitched)
+        for _ in 0..<40 where finishingOutcomes.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard case let .pin(result)? = finishingOutcomes.first else {
+            Issue.record("Expected .pin outcome after finalizing, got \(finishingOutcomes)")
+            return
+        }
+        #expect(result.image.height == 420)
+    }
+
+    @Test func scrollControllerMakesHUDKeyWhenReachingBottomOrHeightLimitOnce() throws {
+        let initial = try makeSolidImage(width: 240, height: 180)
+        let request = ScrollCaptureRequest(
+            displayID: 1,
+            displayFrame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            localRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            screenRect: CGRect(x: 120, y: 160, width: 240, height: 180),
+            scale: 1,
+            initialImage: initial
+        )
+
+        let autoScroll = AutoScrollDriver(
+            trustChecker: { true },
+            pointerLocationProvider: { CGPoint(x: 240, y: 250) },
+            pointerWarper: { _ in },
+            scrollPoster: { _, _ in },
+            startDelay: 0,
+            tickInterval: 60
+        )
+        let controller = ScrollCaptureController(
+            request: request,
+            autoScroll: autoScroll,
+            engineStarterForTesting: { _ in },
+            onFinish: { _ in }
+        )
+        defer { controller.cancel() }
+
+        controller.start(presentPanels: false)
+        let hud = try #require(controller.hudPanelForTesting)
+        #expect(hud.makeKeyCallCountForTesting == 0)
+
+        // Reaching bottom via Auto-Scroll focuses the HUD so completion shortcuts work immediately.
+        autoScroll.onReachedBottom?()
+        #expect(hud.statusLabelTextForTesting == CCXL10n.text("Reached bottom", zh: "已到底部"))
+        #expect(hud.makeKeyCallCountForTesting == 1)
+
+        // Normal progress does not call makeKey().
+        controller.engineForTesting.onProgress?(ScrollCaptureProgress(
+            pixelWidth: 240,
+            pixelHeight: 360,
+            frameCount: 2,
+            previewImage: nil,
+            reachedLimit: false
+        ))
+        #expect(hud.makeKeyCallCountForTesting == 1)
+
+        // Hitting height limit focuses the HUD once on transition (and does not spam on subsequent frames).
+        controller.engineForTesting.onProgress?(ScrollCaptureProgress(
+            pixelWidth: 240,
+            pixelHeight: 16_000,
+            frameCount: 10,
+            previewImage: nil,
+            reachedLimit: true
+        ))
+        #expect(hud.statusLabelTextForTesting == CCXL10n.text("Max height", zh: "已达最大高度"))
+        #expect(hud.makeKeyCallCountForTesting == 2)
+
+        controller.engineForTesting.onProgress?(ScrollCaptureProgress(
+            pixelWidth: 240,
+            pixelHeight: 16_000,
+            frameCount: 11,
+            previewImage: nil,
+            reachedLimit: true
+        ))
+        #expect(hud.makeKeyCallCountForTesting == 2)
     }
 }

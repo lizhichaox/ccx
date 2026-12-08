@@ -33,6 +33,7 @@ public final class ScrollImageStitcher {
     private var leftSidebarFillStrip: CGImage?
     private var rightSidebarFillStrip: CGImage?
     private var hasLockedSidebars: Bool = false
+    internal private(set) var detectedRightScrollbarSpan: ScrollRightScrollbarSpan?
     private var cumulativeScrolledHeight: Int = 0
     private var framesSinceLastDynamicProbe: Int = 0
     private static let dynamicProbeInterval = 16
@@ -84,6 +85,7 @@ public final class ScrollImageStitcher {
         leftSidebarFillStrip = nil
         rightSidebarFillStrip = nil
         hasLockedSidebars = false
+        detectedRightScrollbarSpan = nil
         cumulativeScrolledHeight = 0
         framesSinceLastDynamicProbe = 0
         dynamicColumnRangeProbeCountForTesting = 0
@@ -109,6 +111,7 @@ public final class ScrollImageStitcher {
         leftSidebarFillStrip = nil
         rightSidebarFillStrip = nil
         hasLockedSidebars = false
+        detectedRightScrollbarSpan = nil
         cumulativeScrolledHeight = 0
         framesSinceLastDynamicProbe = 0
         dynamicColumnRangeProbeCountForTesting = 0
@@ -217,9 +220,24 @@ public final class ScrollImageStitcher {
             return .atHeightLimit
         }
 
+        updateDetectedRightScrollbar(
+            previous: frontier,
+            current: frame,
+            stickyTop: detectedStickyTop,
+            commitBottom: commitBottom,
+            dy: match.dy
+        )
+        let scrollbarSpan = detectedStickyRight == 0 ? detectedRightScrollbarSpan : nil
+
         let sliceStart = max(0, commitBottom - allowedDy)
         let sliceHeight = commitBottom - sliceStart
-        guard sliceHeight > 0, let slice = frame.cropCGImage(yStart: sliceStart, height: sliceHeight) else {
+        guard sliceHeight > 0,
+              let slice = frame.cropCGImage(
+                  yStart: sliceStart,
+                  height: sliceHeight,
+                  cleaningRightScrollbar: scrollbarSpan
+              )
+        else {
             return .misaligned
         }
         committedSlices.append(slice)
@@ -235,7 +253,13 @@ public final class ScrollImageStitcher {
         }
 
         if lockedBottomCapHeight > 0,
-           let cap = frame.cropCGImage(yStart: commitBottom, height: lockedBottomCapHeight) {
+           let cap = frame.cropCGImage(
+               yStart: commitBottom,
+               height: lockedBottomCapHeight,
+               cleaningRightScrollbar: detectedStickyRight == 0 ? detectedRightScrollbarSpan : nil,
+               cleanFrameYStart: commitBottom,
+               cleanFrameYEnd: frameHeight - max(0, detectedStickyBottom - 2)
+           ) {
             latestBottomCap = cap
         }
 
@@ -332,9 +356,26 @@ public final class ScrollImageStitcher {
             hasLockedSidebars = false
         }
 
+        updateDetectedRightScrollbar(
+            previous: frontier,
+            current: frame,
+            stickyTop: detectedStickyTop,
+            commitBottom: commitBottom,
+            dy: match.dy
+        )
+        let scrollbarSpan = detectedStickyRight == 0 ? detectedRightScrollbarSpan : nil
+
         let heightCap = effectiveMaxTotalHeight
         let baseHeight = min(commitBottom, heightCap - lockedBottomCapHeight)
-        guard baseHeight > 0, let baseSlice = frontier.cropCGImage(yStart: 0, height: baseHeight) else {
+        guard baseHeight > 0,
+              let baseSlice = frontier.cropCGImage(
+                  yStart: 0,
+                  height: baseHeight,
+                  cleaningRightScrollbar: scrollbarSpan,
+                  cleanFrameYStart: max(0, detectedStickyTop - 2),
+                  cleanFrameYEnd: baseHeight
+              )
+        else {
             return .misaligned
         }
         committedSlices.append(baseSlice)
@@ -348,13 +389,23 @@ public final class ScrollImageStitcher {
         let allowedDy = min(match.dy, remaining)
         if allowedDy > 0,
            commitBottom - allowedDy >= detectedStickyTop,
-           let nextSlice = frame.cropCGImage(yStart: commitBottom - allowedDy, height: allowedDy) {
+           let nextSlice = frame.cropCGImage(
+               yStart: commitBottom - allowedDy,
+               height: allowedDy,
+               cleaningRightScrollbar: scrollbarSpan
+           ) {
             committedSlices.append(nextSlice)
             currentSlicesHeight += nextSlice.height
         }
 
         if lockedBottomCapHeight > 0 {
-            latestBottomCap = frame.cropCGImage(yStart: commitBottom, height: lockedBottomCapHeight)
+            latestBottomCap = frame.cropCGImage(
+                yStart: commitBottom,
+                height: lockedBottomCapHeight,
+                cleaningRightScrollbar: scrollbarSpan,
+                cleanFrameYStart: commitBottom,
+                cleanFrameYEnd: frameHeight - max(0, detectedStickyBottom - 2)
+            )
         }
         frontierFrame = frame
         cachedFrontierProfile = currentProfile
@@ -384,6 +435,7 @@ public final class ScrollImageStitcher {
             )
         }
         if detectedStickyRight > 0 {
+            detectedRightScrollbarSpan = nil
             rightSidebarFillStrip = Self.makeSidebarFillStrip(
                 from: sourceFrame,
                 xStart: frameWidth - detectedStickyRight,
@@ -391,6 +443,33 @@ public final class ScrollImageStitcher {
                 yStart: detectedStickyTop,
                 yEnd: commitBottom
             )
+        }
+    }
+
+    private func updateDetectedRightScrollbar(
+        previous: ScrollFrameBuffer,
+        current: ScrollFrameBuffer,
+        stickyTop: Int,
+        commitBottom: Int,
+        dy: Int
+    ) {
+        guard detectedStickyRight == 0 else { return }
+        guard let candidate = Self.detectRightScrollbarSpan(
+            previous: previous,
+            current: current,
+            stickyTop: stickyTop,
+            commitBottom: commitBottom,
+            dy: dy,
+            scale: scale
+        ) else { return }
+
+        if let existing = detectedRightScrollbarSpan {
+            detectedRightScrollbarSpan = existing.merged(
+                with: candidate,
+                maxCleanWidth: Self.maxScrollbarCleanWidth(for: scale)
+            )
+        } else {
+            detectedRightScrollbarSpan = candidate
         }
     }
 

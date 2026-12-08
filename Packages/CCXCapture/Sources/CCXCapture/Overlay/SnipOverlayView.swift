@@ -54,6 +54,10 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     var onSelectionChanged: ((CGRect?) -> Void)?
     /// Called whenever the active annotation style changes so the next session restores it.
     var onStyleUpdated: ((AnnotationStyle) -> Void)?
+    /// Called whenever the user cycles the Delayed Snip countdown preset from the floating toolbar.
+    var onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)?
+    /// Called whenever the user cycles the magnifier color format so sibling displays and future sessions stay in sync.
+    var onColorFormatChanged: ((ColorFormat) -> Void)?
 
     static let axGapBridgeMargin: CGFloat = 24
     static let axRequeryDistance: CGFloat = 2
@@ -169,6 +173,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         topInset: CGFloat,
         selectionMode: SnipSelectionMode = .snip,
         initialStyle: AnnotationStyle = AnnotationStyle(),
+        initialColorFormat: ColorFormat = .hex,
         previousSelectionRect: CGRect? = nil,
         initialShiftDown: Bool = NSEvent.modifierFlags.contains(.shift)
     ) {
@@ -176,6 +181,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         self.topInset = topInset
         self.selectionMode = selectionMode
         self.currentStyle = initialStyle
+        self.colorFormat = initialColorFormat
         self.previousSelectionRect = previousSelectionRect
         self.isShiftDown = initialShiftDown
         let localBounds = CGRect(origin: .zero, size: snapshot.screenFrame.size)
@@ -206,6 +212,15 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var isFlipped: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        if cheatSheetView != nil {
+            let local = convert(point, from: superview)
+            return bounds.contains(local) ? self : nil
+        }
+        return super.hitTest(point)
+    }
 
     // MARK: - Setup
 
@@ -304,6 +319,9 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         toolbar.onStyleChanged = { [weak self] style in self?.applyStyle(style) }
         toolbar.onSizeChanged = { [weak self] size in self?.handleToolbarSizeChanged(size) }
         toolbar.onSizeEditingStateChanged = { [weak self] editing in self?.handleSliderSizeEditingStateChanged(editing) }
+        toolbar.onDelayedSnipDurationChanged = { [weak self] duration in
+            self?.onDelayedSnipDurationChanged?(duration)
+        }
         toolbar.onDragMoved = { [weak self] topLeft in self?.moveToolbar(toProposedTopLeft: topLeft) }
         toolbar.onDragStateChanged = { [weak self] dragging, point in
             self?.handleToolbarDragStateChanged(isDragging: dragging, at: point)
@@ -359,6 +377,7 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         toolbar.onStyleChanged = nil
         toolbar.onSizeChanged = nil
         toolbar.onSizeEditingStateChanged = nil
+        toolbar.onDelayedSnipDurationChanged = nil
         toolbar.onDragMoved = nil
         toolbar.onDragStateChanged = nil
         toolbar.onResetPosition = nil
@@ -366,6 +385,8 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         toolbarAnchorPoint = nil
         selectionBeforeMachineDrag = nil
         onSelectionChanged = nil
+        onDelayedSnipDurationChanged = nil
+        onColorFormatChanged = nil
         adaptiveCornerRadii = .zero
         lastNotifiedSelectedRect = nil
         pendingShiftColorCycle = false
@@ -439,6 +460,20 @@ final class SnipOverlayView: NSView, NSTextFieldDelegate {
         lastRefinedIsOverlayElement = false
         lastAXQueryPoint = nil
         refresh()
+    }
+
+    /// Syncs the Delayed Snip countdown badge from a sibling display without re-emitting change events.
+    func setDelayedSnipDuration(_ duration: DelayedSnipDuration) {
+        toolbar.delayedSnipDuration = duration
+    }
+
+    /// Syncs the magnifier color format from a sibling display without re-emitting change events.
+    func setColorFormat(_ format: ColorFormat) {
+        guard colorFormat != format else { return }
+        colorFormat = format
+        if !magnifier.isHidden {
+            refresh()
+        }
     }
 
     /// Updates live adaptive corner preview radii for the current `.selected` rect,

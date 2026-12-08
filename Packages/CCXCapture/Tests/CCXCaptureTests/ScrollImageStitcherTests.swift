@@ -1268,4 +1268,260 @@ struct ScrollImageStitcherTests {
         retainedSmallFrame = nil
         #expect(resizePool.pooledCountForTesting == 0)
     }
+
+    /// Renders a realistic scrolling document with a clean right gutter (like Terminal/Antigravity/Safari),
+    /// optional full-width horizontal divider lines, and dark/light theme support.
+    private func renderGutteredDocument(
+        width: Int,
+        height: Int,
+        gutterWidth: Int,
+        bgColor: (r: UInt8, g: UInt8, b: UInt8),
+        dividerRows: Set<Int> = [],
+        dividerColor: (r: UInt8, g: UInt8, b: UInt8) = (170, 170, 175),
+        rightBorderColor: (r: UInt8, g: UInt8, b: UInt8)? = nil
+    ) throws -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: width * height * 4)
+        let contentRight = max(0, width - gutterWidth)
+        for y in 0..<height {
+            let isDivider = dividerRows.contains(y)
+            for x in 0..<width {
+                let idx = (y * width + x) * 4
+                let color: (r: UInt8, g: UInt8, b: UInt8)
+                if let border = rightBorderColor, x == width - 1 {
+                    color = border
+                } else if isDivider && x >= 12 {
+                    color = dividerColor
+                } else if x >= contentRight {
+                    color = bgColor
+                } else {
+                    let block = y / 16
+                    let stripe = (x / 9 + y / 6 + block * 5) % 4
+                    if stripe == 0 && x % 17 < 10 {
+                        color = (
+                            UInt8((y * 41 + x * 11) & 0xFF),
+                            UInt8((y * 29 + block * 37) & 0xFF),
+                            UInt8((y * 67 + x * 7) & 0xFF)
+                        )
+                    } else {
+                        color = bgColor
+                    }
+                }
+                bytes[idx] = color.b
+                bytes[idx + 1] = color.g
+                bytes[idx + 2] = color.r
+                bytes[idx + 3] = 255
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+        return try #require(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+    }
+
+    private func renderViewportWithCustomScrollbar(
+        from document: CGImage,
+        scrollY: Int,
+        viewportHeight: Int,
+        stickyHeader: [UInt8]? = nil,
+        stickyTop: Int = 0,
+        stickyFooter: [UInt8]? = nil,
+        stickyBottom: Int = 0,
+        scrollbarXRange: Range<Int>?,
+        scrollbarYRange: Range<Int>?,
+        scrollbarColor: (r: UInt8, g: UInt8, b: UInt8) = (110, 110, 115)
+    ) throws -> CGImage {
+        let width = document.width
+        let cropped = try #require(document.cropping(to: CGRect(x: 0, y: scrollY, width: width, height: viewportHeight)))
+        let buf = try #require(ScrollFrameBuffer(cgImage: cropped))
+        var data = [UInt8](buf.bgraData)
+        let bpr = buf.bytesPerRow
+
+        if let xRange = scrollbarXRange, let yRange = scrollbarYRange {
+            for y in max(0, yRange.lowerBound)..<min(viewportHeight, yRange.upperBound) {
+                for x in max(0, xRange.lowerBound)..<min(width, xRange.upperBound) {
+                    let i = y * bpr + x * 4
+                    data[i] = scrollbarColor.b
+                    data[i + 1] = scrollbarColor.g
+                    data[i + 2] = scrollbarColor.r
+                    data[i + 3] = 255
+                }
+            }
+        }
+        if let stickyHeader, stickyTop > 0 {
+            let count = stickyTop * bpr
+            data.replaceSubrange(0..<count, with: stickyHeader.prefix(count))
+        }
+        if let stickyFooter, stickyBottom > 0 {
+            let start = (viewportHeight - stickyBottom) * bpr
+            let count = stickyBottom * bpr
+            data.replaceSubrange(start..<(start + count), with: stickyFooter.prefix(count))
+        }
+
+        let provider = try #require(CGDataProvider(data: Data(data) as CFData))
+        return try #require(CGImage(
+            width: width,
+            height: viewportHeight,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bpr,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+    }
+
+    @Test func erasesOverlayScrollbarThumbGhostsInLightAndDarkModesWhilePreservingStickyChromeAndDividers() throws {
+        // 1. Light-mode terminal/editor with sticky top header, sticky bottom footer, full-width dividers,
+        //    and an overlay scrollbar thumb descending into the bottom slices (reproduces real-world artifact).
+        let width = 480
+        let viewportH = 380
+        let stickyTop = 32
+        let stickyBottom = 26
+        let shifts = [0, 90, 180, 270, 360, 450, 540]
+        let docHeight = shifts.last! + viewportH
+        let dividerRows: Set<Int> = [140, 420, 680, 810]
+        let doc = try renderGutteredDocument(
+            width: width,
+            height: docHeight,
+            gutterWidth: 36,
+            bgColor: (239, 239, 239),
+            dividerRows: dividerRows,
+            dividerColor: (165, 165, 170)
+        )
+        let header = makeTexturedBarBytes(width: width, height: stickyTop, seed: 3)
+        let footer = makeTexturedBarBytes(width: width, height: stickyBottom, seed: 11)
+        let barX = (width - 14)..<(width - 4) // 10px Retina overlay thumb, 4px right margin
+
+        // Frame 0 has no overlay scrollbar (hidden before scroll); frames 1..6 show thumb descending to bottom.
+        let thumbTops: [Int?] = [nil, 50, 105, 160, 210, 250, 274]
+        let thumbHeight = 80
+
+        let stitcher = ScrollImageStitcher(scale: 2)
+        for (offset, thumbTop) in zip(shifts, thumbTops) {
+            let yRange = thumbTop.map { $0..<min(viewportH - stickyBottom, $0 + thumbHeight) }
+            let img = try renderViewportWithCustomScrollbar(
+                from: doc,
+                scrollY: offset,
+                viewportHeight: viewportH,
+                stickyHeader: header,
+                stickyTop: stickyTop,
+                stickyFooter: footer,
+                stickyBottom: stickyBottom,
+                scrollbarXRange: yRange != nil ? barX : nil,
+                scrollbarYRange: yRange,
+                scrollbarColor: (92, 92, 98)
+            )
+            let buf = try #require(ScrollFrameBuffer(cgImage: img))
+            #expect(stitcher.append(buf))
+        }
+
+        let detected = try #require(stitcher.detectedRightScrollbarSpan)
+        #expect(detected.thumbRange.lowerBound <= barX.lowerBound)
+        #expect(detected.thumbRange.upperBound >= barX.upperBound)
+
+        let expectedDoc = try renderViewportWithCustomScrollbar(
+            from: doc,
+            scrollY: 0,
+            viewportHeight: docHeight,
+            stickyHeader: header,
+            stickyTop: stickyTop,
+            stickyFooter: footer,
+            stickyBottom: stickyBottom,
+            scrollbarXRange: nil,
+            scrollbarYRange: nil
+        )
+        let finalLight = try #require(stitcher.buildFinalImage())
+        // Entire stitched image — INCLUDING right margin, dividers, sticky header & footer — is pixel-exact!
+        let lightDiff = try maxPixelChannelDiff(finalLight, expectedDoc, ignoringRightMargin: 0)
+        #expect(lightDiff == 0)
+
+        let consumedLight = try #require(stitcher.consumeAndBuildFinalImage())
+        let consumedDiff = try maxPixelChannelDiff(consumedLight, expectedDoc, ignoringRightMargin: 0)
+        #expect(consumedDiff == 0)
+
+        // 2. Dark-mode window with light translucent overlay scrollbar thumb.
+        let darkDoc = try renderGutteredDocument(
+            width: width,
+            height: docHeight,
+            gutterWidth: 36,
+            bgColor: (28, 30, 34),
+            dividerRows: dividerRows,
+            dividerColor: (68, 72, 80)
+        )
+        let darkStitcher = ScrollImageStitcher(scale: 2)
+        for (offset, thumbTop) in zip(shifts, [40, 88, 136, 184, 232, 266, 290]) {
+            let img = try renderViewportWithCustomScrollbar(
+                from: darkDoc,
+                scrollY: offset,
+                viewportHeight: viewportH,
+                scrollbarXRange: barX,
+                scrollbarYRange: thumbTop..<min(viewportH - 6, thumbTop + 76),
+                scrollbarColor: (148, 152, 160)
+            )
+            let buf = try #require(ScrollFrameBuffer(cgImage: img))
+            #expect(darkStitcher.append(buf))
+        }
+        #expect(darkStitcher.detectedRightScrollbarSpan != nil)
+        let finalDark = try #require(darkStitcher.buildFinalImage())
+        #expect(try maxPixelChannelDiff(finalDark, darkDoc, ignoringRightMargin: 0) == 0)
+    }
+
+    @Test func erasesFlushRightClassicScrollbarWhilePreservingWindowBorderAndAvoidsFalsePositives() throws {
+        let width = 440
+        let viewportH = 340
+        let shifts = [0, 80, 160, 240, 320]
+        let docHeight = shifts.last! + viewportH
+
+        // 1. Classic scrollbar thumb flush against a 1px dark right window border (`width - 1`).
+        let borderedDoc = try renderGutteredDocument(
+            width: width,
+            height: docHeight,
+            gutterWidth: 34,
+            bgColor: (246, 246, 248),
+            rightBorderColor: (180, 180, 185)
+        )
+        let classicStitcher = ScrollImageStitcher(scale: 2)
+        let classicBarX = (width - 13)..<(width - 1) // flush against 1px right border at `width - 1`
+        for (offset, thumbTop) in zip(shifts, [20, 75, 130, 185, 240]) {
+            let img = try renderViewportWithCustomScrollbar(
+                from: borderedDoc,
+                scrollY: offset,
+                viewportHeight: viewportH,
+                scrollbarXRange: classicBarX,
+                scrollbarYRange: thumbTop..<min(viewportH - 4, thumbTop + 80),
+                scrollbarColor: (128, 128, 132)
+            )
+            let buf = try #require(ScrollFrameBuffer(cgImage: img))
+            #expect(classicStitcher.append(buf))
+        }
+        #expect(classicStitcher.detectedRightScrollbarSpan != nil)
+        let finalClassic = try #require(classicStitcher.buildFinalImage())
+        // Both the thumb erasure AND the 1px right window border preservation match ground truth!
+        #expect(try maxPixelChannelDiff(finalClassic, borderedDoc, ignoringRightMargin: 0) == 0)
+
+        // 2. Full-bleed richly textured scrolling content with NO scrollbar -> zero false positives.
+        let fullBleedDoc = try renderSyntheticDocument(width: width, height: docHeight)
+        let noBarStitcher = ScrollImageStitcher(scale: 2)
+        for offset in shifts {
+            let img = try renderViewport(from: fullBleedDoc, scrollY: offset, viewportHeight: viewportH)
+            let buf = try #require(ScrollFrameBuffer(cgImage: img))
+            #expect(noBarStitcher.append(buf))
+        }
+        #expect(noBarStitcher.detectedRightScrollbarSpan == nil)
+        let finalNoBar = try #require(noBarStitcher.buildFinalImage())
+        #expect(try maxPixelChannelDiff(finalNoBar, fullBleedDoc, ignoringRightMargin: 0) == 0)
+    }
 }

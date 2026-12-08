@@ -135,22 +135,24 @@ extension SnipOverlayView {
 
         switch char {
         case "a":
+            guard case .none = activeDrag, !toolbar.isDragging, machine.isHovering || machine.isSelected else {
+                return false
+            }
             if machine.isHovering {
                 bumpAXEpoch(cancelPending: hasInFlightAXQuery)
                 onBeginInteraction?()
-                machine.select(bounds)
-                toolbarAnchorPoint = lastMousePoint
-                lastRefinedLocalRect = nil
-                lastRefinedIsOverlayElement = false
-                lastAXQueryPoint = nil
-                if selectionMode != .snip {
-                    finish(selectionMode == .record ? .record(bounds) : .ocr(bounds))
-                    return true
-                }
-                refresh()
+            }
+            machine.select(bounds)
+            toolbarAnchorPoint = lastMousePoint
+            lastRefinedLocalRect = nil
+            lastRefinedIsOverlayElement = false
+            lastAXQueryPoint = nil
+            if selectionMode != .snip {
+                finish(selectionMode == .record ? .record(bounds) : .ocr(bounds))
                 return true
             }
-            return false
+            refresh()
+            return true
         case "c":
             if let rect = selectedRect {
                 finish(.copy(rect))
@@ -316,7 +318,7 @@ extension SnipOverlayView {
             if (characters == "[" || characters == "]"),
                (activeTool.showsStyleBar || annotations.selectedItem != nil || isEditingText) {
                 let delta: CGFloat = (characters == "]") ? 0.08 : -0.08
-                let baseSize = annotations.selectedItem?.style.size ?? currentStyle.size
+                let baseSize = isEditingText ? currentStyle.size : (annotations.selectedItem?.style.size ?? currentStyle.size)
                 let nextSize = baseSize.adjusted(byProgressDelta: delta)
                 undoCoalescer.resetScroll()
                 _ = applyStrokeSize(nextSize, recordUndo: true, showHUD: true)
@@ -374,6 +376,7 @@ extension SnipOverlayView {
             isShiftDown = false
             if shouldCycle {
                 colorFormat = colorFormat.next
+                onColorFormatChanged?(colorFormat)
                 refresh()
                 return
             }
@@ -490,7 +493,7 @@ extension SnipOverlayView {
             if let rect = selectedRect { finish(.ocr(rect)) }
         case .pin:
             if let rect = selectedRect { finish(.pin(rect)) }
-        case .done:
+        case .done, .closePin:
             break
         case .copy:
             if let rect = selectedRect { finish(.copy(rect)) }

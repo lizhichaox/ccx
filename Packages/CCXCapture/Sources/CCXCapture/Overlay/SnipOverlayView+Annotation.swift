@@ -118,8 +118,8 @@ extension SnipOverlayView {
 
         if showHUD {
             let selectedItem = annotations.selectedItem
-            let effectiveTool = selectedItem?.kind.tool ?? (isEditingText ? .text : activeTool)
-            let effectiveStyle = selectedItem?.style ?? currentStyle
+            let effectiveTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
+            let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
             sizeHUD.show(
                 size: size,
                 tool: effectiveTool,
@@ -514,7 +514,7 @@ extension SnipOverlayView {
             return isGestureEnd
         }
 
-        let baseSize = annotations.selectedItem?.style.size ?? currentStyle.size
+        let baseSize = isEditingText ? currentStyle.size : (annotations.selectedItem?.style.size ?? currentStyle.size)
         let nextSize = baseSize.adjusted(byProgressDelta: progressDelta)
 
         let targetID = annotations.selectedID

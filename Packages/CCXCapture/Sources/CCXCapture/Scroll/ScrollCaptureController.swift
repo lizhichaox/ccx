@@ -45,12 +45,14 @@ final class ScrollCaptureController {
         var autoScroll: UncheckedSendableBox<AutoScrollDriver>?
         var startTask: Task<Void, Never>?
         var finishTask: Task<Void, Never>?
+        var globalKeyMonitor: UncheckedSendableBox<Any>?
         var localKeyMonitor: UncheckedSendableBox<Any>?
         var screenParametersObserver: UncheckedSendableBox<NSObjectProtocol>?
         var notificationCenter: UncheckedSendableBox<NotificationCenter>?
 
         var hasMainThreadResources: Bool {
-            localKeyMonitor != nil
+            globalKeyMonitor != nil
+                || localKeyMonitor != nil
                 || screenParametersObserver != nil
                 || engine != nil
                 || autoScroll != nil
@@ -150,6 +152,14 @@ final class ScrollCaptureController {
         set { teardownState.withLock { $0.finishTask = newValue } }
     }
 
+    private var globalKeyMonitor: Any? {
+        get { teardownState.withLock { $0.globalKeyMonitor }?.value }
+        set {
+            let boxed = newValue.map(UncheckedSendableBox.init)
+            teardownState.withLock { $0.globalKeyMonitor = boxed }
+        }
+    }
+
     private var localKeyMonitor: Any? {
         get { teardownState.withLock { $0.localKeyMonitor }?.value }
         set {
@@ -174,6 +184,8 @@ final class ScrollCaptureController {
     internal var startTaskForTesting: Task<Void, Never>? { startTask }
     internal var engineForTesting: ScrollCaptureEngine { engine }
     internal var autoScrollForTesting: AutoScrollDriver { autoScroll }
+    internal var hasGlobalKeyMonitorForTesting: Bool { teardownState.withLock { $0.globalKeyMonitor != nil } }
+    internal var hasLocalKeyMonitorForTesting: Bool { teardownState.withLock { $0.localKeyMonitor != nil } }
 
     init(
         request: ScrollCaptureRequest,
@@ -211,6 +223,9 @@ final class ScrollCaptureController {
         guard state.hasMainThreadResources else { return }
         let cleanupMain: @Sendable () -> Void = {
             MainActor.assumeIsolated {
+                if let monitor = state.globalKeyMonitor {
+                    NSEvent.removeMonitor(monitor.value)
+                }
                 if let monitor = state.localKeyMonitor {
                     NSEvent.removeMonitor(monitor.value)
                 }
@@ -334,19 +349,24 @@ final class ScrollCaptureController {
             self.autoScroll.notifyHeightAdvanced(progress.pixelHeight)
 
             let accent: ScrollCaptureVisualAccent
+            let didJustReachHeightLimit: Bool
             if progress.reachedLimit || self.reachedHeightLimit {
+                didJustReachHeightLimit = !self.reachedHeightLimit
                 self.reachedHeightLimit = true
                 self.pendingAutoScrollStart = false
                 self.status = .maxHeight
                 self.autoScroll.stop()
                 accent = .warning
             } else if progress.guidance == .scrollSlower {
+                didJustReachHeightLimit = false
                 self.status = .scrollSlower
                 accent = .warning
             } else if self.autoScroll.isRunning {
+                didJustReachHeightLimit = false
                 self.status = .autoScrolling
                 accent = .autoScroll
             } else {
+                didJustReachHeightLimit = false
                 // Confirm active stitching and recover cleanly from prior warnings once manual scroll advances.
                 if progress.frameCount > 1 {
                     self.status = .stitching
@@ -363,6 +383,9 @@ final class ScrollCaptureController {
                 isAutoScrolling: self.autoScroll.isRunning,
                 isAtHeightLimit: self.reachedHeightLimit
             )
+            if didJustReachHeightLimit {
+                self.hudPanel?.makeKey()
+            }
             if let previewImage = progress.previewImage {
                 let ratio = CGFloat(progress.pixelHeight) / CGFloat(self.initialPixelHeight)
                 self.previewPanel?.update(image: previewImage, heightRatio: ratio)
@@ -400,6 +423,7 @@ final class ScrollCaptureController {
                 accent: .warning,
                 isAtHeightLimit: self.reachedHeightLimit
             )
+            self.hudPanel?.makeKey()
         }
 
         autoScroll.onAccessibilityRequired = { [weak self] in
@@ -501,6 +525,9 @@ final class ScrollCaptureController {
         let state = teardownState.withLock { $0.takeAll() }
         state.startTask?.cancel()
         state.finishTask?.cancel()
+        if let monitor = state.globalKeyMonitor {
+            NSEvent.removeMonitor(monitor.value)
+        }
         if let monitor = state.localKeyMonitor {
             NSEvent.removeMonitor(monitor.value)
         }
@@ -566,8 +593,36 @@ final class ScrollCaptureController {
         return ownedWindowNumbers.contains(windowNumber)
     }
 
+    /// Returns `true` only when a global unmodified `Esc` key press should cancel the active
+    /// scroll capture session (ignored once closed or finalizing).
+    internal func shouldHandleGlobalEscape(modifiers: NSEvent.ModifierFlags) -> Bool {
+        let normalizedMods = modifiers
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        guard normalizedMods.isEmpty else { return false }
+        return !isClosed && !isFinishing
+    }
+
+    @discardableResult
+    internal func handleGlobalEscapeKeyDown(modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard shouldHandleGlobalEscape(modifiers: modifiers) else { return false }
+        cancel()
+        return true
+    }
+
     private func installMonitors() {
         removeMonitors()
+
+        // Allow unmodified Escape to cancel Scroll Capture while keyboard focus remains in
+        // the foreground document being scrolled.
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            let mods = event.modifierFlags
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.handleGlobalEscapeKeyDown(modifiers: mods)
+            }
+        }
 
         // Shortcuts are strictly scoped to scroll-capture panels so keys in other foreground apps
         // or other CCX windows (Settings, Onboarding, Pins, inline text editors) are never hijacked.
@@ -631,10 +686,14 @@ final class ScrollCaptureController {
     }
 
     private func removeMonitors() {
-        if let localKeyMonitor {
-            NSEvent.removeMonitor(localKeyMonitor)
-            self.localKeyMonitor = nil
+        let monitors = teardownState.withLock { state -> (UncheckedSendableBox<Any>?, UncheckedSendableBox<Any>?) in
+            let existing = (state.globalKeyMonitor, state.localKeyMonitor)
+            state.globalKeyMonitor = nil
+            state.localKeyMonitor = nil
+            return existing
         }
+        if let global = monitors.0 { NSEvent.removeMonitor(global.value) }
+        if let local = monitors.1 { NSEvent.removeMonitor(local.value) }
     }
 
     private func installScreenParametersObserver() {

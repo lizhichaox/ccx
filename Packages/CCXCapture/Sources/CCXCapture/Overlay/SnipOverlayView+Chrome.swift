@@ -393,8 +393,8 @@ extension SnipOverlayView {
         }
         let selectedItem = annotations.selectedItem
         let showStyleBar = activeTool.showsStyleBar || selectedItem != nil || isEditingText
-        let effectiveStyleTool = selectedItem?.kind.tool ?? (isEditingText ? .text : activeTool)
-        let effectiveStyle = selectedItem?.style ?? currentStyle
+        let effectiveStyleTool = isEditingText ? .text : (selectedItem?.kind.tool ?? activeTool)
+        let effectiveStyle = isEditingText ? currentStyle : (selectedItem?.style ?? currentStyle)
 
         toolbar.update(
             activeTool: activeTool,

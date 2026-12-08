@@ -42,16 +42,25 @@ final class SnipOverlayController {
         }
     }
 
+    internal enum DiscardAnnotationsDestination: Equatable, Sendable {
+        case scroll
+        case record
+        case delayedSnip
+    }
+
     var snapshots: [DisplaySnapshot]
     let detector: SmartElementDetector
     var shareableWindows: [CGWindowID: UncheckedSendableBox<SCWindow>]
     let silhouetteProvider: (@Sendable (CGWindowID, CGFloat) async -> CapturedWindowSilhouette?)?
     let selectionMode: SnipSelectionMode
     private let initialStyle: AnnotationStyle
+    private let initialColorFormat: ColorFormat
     private let previousSelections: [CGDirectDisplayID: CGRect]
     private let initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)?
     private let notificationCenter: NotificationCenter
     private let onStyleUpdated: ((AnnotationStyle) -> Void)?
+    private let onColorFormatChanged: ((ColorFormat) -> Void)?
+    private let onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)?
     let onSelectionCommitted: ((CGDirectDisplayID, CGRect) -> Void)?
     private let onRequestScrollCapture: ((ScrollCaptureRequest) -> Void)?
     let onFinish: (SnipOutcome) -> Void
@@ -62,10 +71,12 @@ final class SnipOverlayController {
     var totalCachedSilhouetteBytes = 0
     var resolvedSilhouetteOrder: [CGWindowID] = []
     var isFinishing = false
-    private var isScrollConfirmationInFlight = false
+    private var isDiscardConfirmationInFlight = false
     var isClosed = false
     internal var confirmScrollDiscardAnnotationsHandler: ((Int) -> Bool)?
+    internal var confirmDiscardAnnotationsHandler: ((DiscardAnnotationsDestination, Int) -> Bool)?
     internal var cursorResetHandlerForTesting: (@MainActor @Sendable () -> Void)?
+    internal var viewsForTesting: [SnipOverlayView] { views }
 
     var panels: [SnipOverlayPanel] {
         get { teardownState.withLock { $0.panels.map(\.value) } }
@@ -105,10 +116,13 @@ final class SnipOverlayController {
         silhouetteProvider: (@Sendable (CGWindowID, CGFloat) async -> CapturedWindowSilhouette?)? = nil,
         selectionMode: SnipSelectionMode = .snip,
         initialStyle: AnnotationStyle = AnnotationStyle(),
+        initialColorFormat: ColorFormat = .hex,
         previousSelections: [CGDirectDisplayID: CGRect] = [:],
         initialSelection: (displayID: CGDirectDisplayID, localRect: CGRect)? = nil,
         notificationCenter: NotificationCenter = .default,
         onStyleUpdated: ((AnnotationStyle) -> Void)? = nil,
+        onColorFormatChanged: ((ColorFormat) -> Void)? = nil,
+        onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)? = nil,
         onSelectionCommitted: ((CGDirectDisplayID, CGRect) -> Void)? = nil,
         onRequestScrollCapture: ((ScrollCaptureRequest) -> Void)? = nil,
         onFinish: @escaping (SnipOutcome) -> Void
@@ -119,10 +133,13 @@ final class SnipOverlayController {
         self.silhouetteProvider = silhouetteProvider
         self.selectionMode = selectionMode
         self.initialStyle = initialStyle
+        self.initialColorFormat = initialColorFormat
         self.previousSelections = previousSelections
         self.initialSelection = initialSelection
         self.notificationCenter = notificationCenter
         self.onStyleUpdated = onStyleUpdated
+        self.onColorFormatChanged = onColorFormatChanged
+        self.onDelayedSnipDurationChanged = onDelayedSnipDurationChanged
         self.onSelectionCommitted = onSelectionCommitted
         self.onRequestScrollCapture = onRequestScrollCapture
         self.onFinish = onFinish
@@ -138,7 +155,7 @@ final class SnipOverlayController {
         teardownBag.drain()
     }
 
-    func show() {
+    func show(presentPanels: Bool = true) {
         let screensByID = Dictionary(
             NSScreen.screens.compactMap { screen -> (CGDirectDisplayID, NSScreen)? in
                 guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -174,6 +191,7 @@ final class SnipOverlayController {
                 topInset: topInset,
                 selectionMode: selectionMode,
                 initialStyle: initialStyle,
+                initialColorFormat: initialColorFormat,
                 previousSelectionRect: previousSelections[snapshot.displayID]
             )
             wireViewCallbacks(view)
@@ -195,12 +213,14 @@ final class SnipOverlayController {
                 view.primeWithMouseLocation(mouse, allowClosedEdge: index == activeIndex)
             }
         }
-        for panel in panels { panel.orderFrontRegardless() }
-        let key = keyPanel ?? panels.first
-        key?.makeKeyAndOrderFront(nil)
-        if let key, let view = key.contentView {
-            key.makeFirstResponder(view)
-            (view as? SnipOverlayView)?.invalidateCursor()
+        if presentPanels {
+            for panel in panels { panel.orderFrontRegardless() }
+            let key = keyPanel ?? panels.first
+            key?.makeKeyAndOrderFront(nil)
+            if let key, let view = key.contentView {
+                key.makeFirstResponder(view)
+                (view as? SnipOverlayView)?.invalidateCursor()
+            }
         }
 
         installScreenParametersObserver()
@@ -262,6 +282,20 @@ final class SnipOverlayController {
         }
         view.onStyleUpdated = { [weak self] style in
             self?.onStyleUpdated?(style)
+        }
+        view.onColorFormatChanged = { [weak self, weak view] format in
+            guard let self, let view else { return }
+            for other in self.views where other !== view {
+                other.setColorFormat(format)
+            }
+            self.onColorFormatChanged?(format)
+        }
+        view.onDelayedSnipDurationChanged = { [weak self, weak view] duration in
+            guard let self, let view else { return }
+            for other in self.views where other !== view {
+                other.setDelayedSnipDuration(duration)
+            }
+            self.onDelayedSnipDurationChanged?(duration)
         }
         view.onHoverActive = { [weak self, weak view] in
             guard let self, let view else { return }
@@ -344,6 +378,7 @@ final class SnipOverlayController {
         shareableWindows.removeAll()
         snapshots.removeAll()
         confirmScrollDiscardAnnotationsHandler = nil
+        confirmDiscardAnnotationsHandler = nil
 
         let resetCursor: @MainActor @Sendable () -> Void = cursorResetHandlerForTesting ?? { NSCursor.arrow.set() }
         Self.drainTeardownState(teardownState, cursorReset: resetCursor, clearGPUCaches: false)
@@ -389,6 +424,8 @@ final class SnipOverlayController {
                     view.elementRectRequester = nil
                     view.cancelElementRectRequests = nil
                     view.onStyleUpdated = nil
+                    view.onColorFormatChanged = nil
+                    view.onDelayedSnipDurationChanged = nil
                 }
                 if shouldRestoreCursor {
                     if let cursorReset {
@@ -419,7 +456,7 @@ final class SnipOverlayController {
     // MARK: - Action Dispatch
 
     private func finish(_ action: OverlayAction, from view: SnipOverlayView) {
-        guard !isClosed, !isFinishing, !isScrollConfirmationInFlight else { return }
+        guard !isClosed, !isFinishing, !isDiscardConfirmationInFlight else { return }
 
         let renderError = CCXL10n.text("Could not render selected region", zh: "无法渲染选区图像")
 
@@ -433,22 +470,7 @@ final class SnipOverlayController {
         case let .quickSave(rect):
             finishImageExport(rect: rect, from: view, renderError: renderError, buildOutcome: SnipOutcome.quickSave)
         case let .scroll(rect):
-            let annotationCount = view.annotations.items.count
-            if annotationCount > 0 {
-                isScrollConfirmationInFlight = true
-                let confirmed = confirmScrollDiscardAnnotationsHandler?(annotationCount)
-                    ?? Self.presentScrollDiscardAnnotationsAlert()
-                isScrollConfirmationInFlight = false
-                guard !isClosed, !isFinishing else { return }
-                guard confirmed else {
-                    if let panel = view.window {
-                        panel.makeKeyAndOrderFront(nil)
-                        panel.makeFirstResponder(view)
-                        view.invalidateCursor()
-                    }
-                    return
-                }
-            }
+            guard confirmDiscardAnnotationsIfNeeded(for: .scroll, from: view) else { return }
             let initialResult = Self.makeResult(localRect: rect, snapshot: view.snapshot, detachFromSnapshot: true)
             if initialResult != nil {
                 onSelectionCommitted?(view.snapshot.displayID, rect)
@@ -481,6 +503,7 @@ final class SnipOverlayController {
             close()
             onFinish(outcome)
         case let .record(rect):
+            guard confirmDiscardAnnotationsIfNeeded(for: .record, from: view) else { return }
             let standardized = rect.standardized
             let localBounds = CGRect(origin: .zero, size: view.snapshot.screenFrame.size)
             let clipped = standardized.intersection(localBounds)
@@ -499,6 +522,7 @@ final class SnipOverlayController {
                 scale: scale
             )))
         case let .delayedSnip(rect, duration):
+            guard confirmDiscardAnnotationsIfNeeded(for: .delayedSnip, from: view) else { return }
             let standardized = rect.standardized
             let localBounds = CGRect(origin: .zero, size: view.snapshot.screenFrame.size)
             let clipped = standardized.intersection(localBounds)
@@ -519,23 +543,92 @@ final class SnipOverlayController {
         }
     }
 
-    internal static func makeScrollDiscardAnnotationsAlert() -> NSAlert {
+    private func confirmDiscardAnnotationsIfNeeded(
+        for destination: DiscardAnnotationsDestination,
+        from view: SnipOverlayView
+    ) -> Bool {
+        let annotationCount = view.annotations.items.count
+        guard annotationCount > 0 else { return true }
+        isDiscardConfirmationInFlight = true
+        let confirmed: Bool
+        if let handler = confirmDiscardAnnotationsHandler {
+            confirmed = handler(destination, annotationCount)
+        } else if destination == .scroll, let scrollHandler = confirmScrollDiscardAnnotationsHandler {
+            confirmed = scrollHandler(annotationCount)
+        } else {
+            confirmed = Self.presentDiscardAnnotationsAlert(for: destination)
+        }
+        isDiscardConfirmationInFlight = false
+        guard !isClosed, !isFinishing else { return false }
+        if !confirmed, let panel = view.window {
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(view)
+            view.invalidateCursor()
+        }
+        return confirmed
+    }
+
+    internal static func makeDiscardAnnotationsAlert(for destination: DiscardAnnotationsDestination) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = CCXL10n.text(
-            "Discard Annotations for Scroll Capture?",
-            zh: "进入长截屏并丢弃标注？"
-        )
-        alert.informativeText = CCXL10n.text(
-            "Scroll Capture stitches live scrolling frames without existing overlay annotations.",
-            zh: "长截屏会拼接实时滚动画面，当前选区上的标注将被丢弃。"
-        )
+        switch destination {
+        case .scroll:
+            alert.messageText = CCXL10n.text(
+                "Discard Annotations for Scroll Capture?",
+                zh: "进入长截屏并丢弃标注？"
+            )
+            alert.informativeText = CCXL10n.text(
+                "Scroll Capture stitches live scrolling frames without existing overlay annotations.",
+                zh: "长截屏会拼接实时滚动画面，当前选区上的标注将被丢弃。"
+            )
+        case .record:
+            alert.messageText = CCXL10n.text(
+                "Discard Annotations for Screen Recording?",
+                zh: "进入录屏并丢弃标注？"
+            )
+            alert.informativeText = CCXL10n.text(
+                "Switching to Screen Recording starts a live recording of this region without existing overlay annotations.",
+                zh: "切换到录屏会开始录制当前区域的实时画面，当前选区上的标注将被丢弃。"
+            )
+        case .delayedSnip:
+            alert.messageText = CCXL10n.text(
+                "Discard Annotations for Delayed Snip?",
+                zh: "进入延时截屏并丢弃标注？"
+            )
+            alert.informativeText = CCXL10n.text(
+                "Delayed Snip captures a fresh frame after the countdown without existing overlay annotations.",
+                zh: "延时截屏会在倒计时结束后重新截取当前区域，当前选区上的标注将被丢弃。"
+            )
+        }
         _ = alert.addButton(withTitle: CCXL10n.text("Cancel", zh: "取消"))
         let continueButton = alert.addButton(withTitle: CCXL10n.text("Continue", zh: "继续"))
         continueButton.hasDestructiveAction = true
         alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         return alert
+    }
+
+    internal static func makeScrollDiscardAnnotationsAlert() -> NSAlert {
+        makeDiscardAnnotationsAlert(for: .scroll)
+    }
+
+    internal static func runDiscardAnnotationsAlert(
+        for destination: DiscardAnnotationsDestination,
+        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
+        frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
+        activateSelf: () -> Void = { NSApp.activate() },
+        runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        reactivatePrevious: (NSRunningApplication) -> Void = { $0.activate() }
+    ) -> Bool {
+        let candidate = frontmostApplication()
+        let previousApp = (candidate?.processIdentifier != ownPID) ? candidate : nil
+        let alert = makeDiscardAnnotationsAlert(for: destination)
+        activateSelf()
+        let confirmed = runModal(alert) == .alertSecondButtonReturn
+        if let previousApp, !previousApp.isTerminated {
+            reactivatePrevious(previousApp)
+        }
+        return confirmed
     }
 
     internal static func runScrollDiscardAnnotationsAlert(
@@ -545,18 +638,17 @@ final class SnipOverlayController {
         runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
         reactivatePrevious: (NSRunningApplication) -> Void = { $0.activate() }
     ) -> Bool {
-        let candidate = frontmostApplication()
-        let previousApp = (candidate?.processIdentifier != ownPID) ? candidate : nil
-        let alert = makeScrollDiscardAnnotationsAlert()
-        activateSelf()
-        let confirmed = runModal(alert) == .alertSecondButtonReturn
-        if let previousApp, !previousApp.isTerminated {
-            reactivatePrevious(previousApp)
-        }
-        return confirmed
+        runDiscardAnnotationsAlert(
+            for: .scroll,
+            ownPID: ownPID,
+            frontmostApplication: frontmostApplication,
+            activateSelf: activateSelf,
+            runModal: runModal,
+            reactivatePrevious: reactivatePrevious
+        )
     }
 
-    private static func presentScrollDiscardAnnotationsAlert() -> Bool {
-        runScrollDiscardAnnotationsAlert()
+    private static func presentDiscardAnnotationsAlert(for destination: DiscardAnnotationsDestination) -> Bool {
+        runDiscardAnnotationsAlert(for: destination)
     }
 }

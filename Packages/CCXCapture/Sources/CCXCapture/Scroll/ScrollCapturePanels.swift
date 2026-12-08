@@ -149,6 +149,12 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    internal private(set) var makeKeyCallCountForTesting = 0
+
+    override func makeKey() {
+        makeKeyCallCountForTesting += 1
+        super.makeKey()
+    }
 
     private static func sanitizedWindowRect(_ rect: CGRect, fallback: CGRect) -> CGRect {
         let maxCoord: CGFloat = 1_000_000
@@ -506,8 +512,8 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             action: #selector(cancelPressed)
         )
 
-        finishActionButtons = [ocrBtn, pinBtn, saveBtn, copyBtn]
-        iconButtonsForTesting = [ocrBtn, pinBtn, saveBtn, copyBtn, cancelBtn]
+        finishActionButtons = [ocrBtn, saveBtn, pinBtn, copyBtn]
+        iconButtonsForTesting = [ocrBtn, saveBtn, pinBtn, copyBtn, cancelBtn]
 
         let controls: [NSView] = [
             dotView,
@@ -515,8 +521,8 @@ internal final class ScrollCaptureHUDPanel: NSPanel, NSWindowDelegate {
             autoButton,
             divider,
             ocrBtn,
-            pinBtn,
             saveBtn,
+            pinBtn,
             copyBtn,
             cancelBtn,
         ]

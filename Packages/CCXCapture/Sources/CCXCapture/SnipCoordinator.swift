@@ -18,8 +18,14 @@ public final class SnipCoordinator {
     private var lastSelectionByDisplay: [CGDirectDisplayID: CGRect] = [:]
     private var isScrollCaptureActive = false
 
+    /// Last magnifier color format chosen by the user (restored across snip sessions).
+    public private(set) var lastColorFormat: ColorFormat = .hex
     /// Invoked whenever Scroll Capture starts (`true`) or ends/cancels (`false`).
     public var onScrollCaptureStateChanged: ((Bool) -> Void)?
+    /// Invoked whenever the user cycles the Delayed Snip countdown preset from the Snip toolbar.
+    public var onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)?
+    internal var overlayForTesting: SnipOverlayController? { overlay }
+    internal var presentOverlayPanelsForTesting = true
     internal var scrollCaptureStarterForTesting: ((ScrollCaptureRequest, @escaping @MainActor (SnipOutcome) -> Void) -> Void)?
     internal var sessionCapturerForTesting: (@Sendable () async throws -> ScreenSnapshotEngine.DisplayCaptureSession)?
     internal var overlayPrepRunnerForTesting: (@MainActor (SmartElementDetector) async -> Void)?
@@ -160,10 +166,17 @@ public final class SnipCoordinator {
             shareableWindows: shareableWindows,
             selectionMode: selectionMode,
             initialStyle: lastAnnotationStyle,
+            initialColorFormat: lastColorFormat,
             previousSelections: lastSelectionByDisplay,
             initialSelection: initialSelection,
             onStyleUpdated: { [weak self] style in
                 self?.lastAnnotationStyle = style
+            },
+            onColorFormatChanged: { [weak self] format in
+                self?.lastColorFormat = format
+            },
+            onDelayedSnipDurationChanged: { [weak self] duration in
+                self?.onDelayedSnipDurationChanged?(duration)
             },
             onSelectionCommitted: { [weak self] displayID, rect in
                 self?.lastSelectionByDisplay[displayID] = rect
@@ -176,7 +189,7 @@ public final class SnipCoordinator {
             }
         )
         overlay = controller
-        controller.show()
+        controller.show(presentPanels: presentOverlayPanelsForTesting)
     }
 
     internal func beginScrollCaptureForTesting(
