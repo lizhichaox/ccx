@@ -219,6 +219,46 @@ extension ScrollImageStitcher {
         return (diffSum, changedSamples)
     }
 
+    /// A coarse scan can skip the exact displacement of thin text, especially over a footer
+    /// gradient. Match distinctive adjacent rows across the viewport before RGB verification.
+    private static func corroboratedRowShift(
+        previous: ColumnProfiles, current: ColumnProfiles, rows: Range<Int>, maxShift: Int
+    ) -> Int? {
+        let bands = 6
+        let width = previous.sigW
+        var votes = [Int: Int]()
+        previous.rowSignatures.withUnsafeBufferPointer { old in
+            current.rowSignatures.withUnsafeBufferPointer { new in
+                guard let oldBytes = old.baseAddress, let newBytes = new.baseAddress else { return }
+                for band in 0..<bands {
+                    let start = rows.lowerBound + rows.count * band / bands
+                    let end = min(rows.upperBound - 1, rows.lowerBound + rows.count * (band + 1) / bands)
+                    guard start < end,
+                          let anchor = (start..<end).max(by: { previous.rowContrast[$0] < previous.rowContrast[$1] }),
+                          previous.rowContrast[anchor] > 0, anchor > rows.lowerBound else { continue }
+                    let signature = oldBytes.advanced(by: anchor * width)
+                    var uniqueShift: Int?
+                    for shift in 1...min(maxShift, anchor - rows.lowerBound) {
+                        let candidate = anchor - shift
+                        guard current.rowEnergy[candidate] == previous.rowEnergy[anchor],
+                              memcmp(signature, newBytes.advanced(by: candidate * width), 2 * width) == 0
+                        else { continue }
+                        if uniqueShift != nil {
+                            uniqueShift = nil
+                            break
+                        }
+                        uniqueShift = shift
+                    }
+                    if let uniqueShift { votes[uniqueShift, default: 0] += 1 }
+                }
+            }
+        }
+        let best = votes.values.max() ?? 0
+        guard best >= 2 else { return nil }
+        let winners = votes.filter { $0.value == best }
+        return winners.count == 1 ? winners.first?.key : nil
+    }
+
     /// Estimates the downward scroll distance `dy > 0` between `previous` and `current`
     /// inside `[dynamicTop, dynamicBottom)` using a coarse luma scan + full-RGB overlap refinement.
     public static func estimateVerticalShift(
@@ -340,7 +380,10 @@ extension ScrollImageStitcher {
             }
         }
 
-        guard let chosenAnchorY = anchorY ?? bestContrastY,
+        // A rich paragraph near the top can scroll completely out of view. Prefer a textured
+        // band farther down when that paragraph would rule out ordinary scroll distances.
+        let lowerAnchor = anchorY.flatMap { $0 >= fallbackFloorY ? $0 : nil }
+        guard let chosenAnchorY = lowerAnchor ?? bestContrastY ?? anchorY,
               (anchorY != nil || bestContrastScore > 0) else {
             return nil
         }
@@ -429,6 +472,10 @@ extension ScrollImageStitcher {
                 candidateDys.insert(dy)
             }
         }
+        if let independentShift = corroboratedRowShift(previous: prevProf, current: currProf,
+                                                      rows: topBound..<bottomBound, maxShift: dynamicHeight - minOverlap) {
+            candidateDys.insert(independentShift)
+        }
         let orderedDys = candidateDys.sorted()
 
         var bestDy: Int?
@@ -483,7 +530,11 @@ extension ScrollImageStitcher {
                         }
                         guard !aborted, sampleChannels > 0 else { continue }
                         let mad = Double(totalAbsDiff) / Double(sampleChannels)
-                        if bestDy == nil || mad < bestMAD - 0.35 || (mad < bestMAD && bestMAD > 2.0) {
+                        // Keep the conservative bias for distant, near-tied repeats. Within
+                        // one coarse step, rank individual rows by their measured RGB error.
+                        let refiningPeak = bestDy.map { abs(dy - $0) <= coarseStep } ?? false
+                        if bestDy == nil || mad < bestMAD - 0.35
+                            || (mad < bestMAD && (refiningPeak || bestMAD > 2.0 || mad == 0)) {
                             bestMAD = mad
                             bestDy = dy
                         }

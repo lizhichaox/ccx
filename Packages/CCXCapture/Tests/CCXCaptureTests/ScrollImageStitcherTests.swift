@@ -15,14 +15,15 @@ struct ScrollImageStitcherTests {
         height: Int,
         stickyTop: Int = 0,
         stickyBottom: Int = 0,
-        blankRange: Range<Int>? = nil
+        blankRange: Range<Int>? = nil,
+        sparseAfter: Int? = nil
     ) throws -> CGImage {
         var bytes = [UInt8](repeating: 255, count: width * height * 4)
         for y in 0..<height {
             let inBlank = blankRange?.contains(y) ?? false
             for x in 0..<width {
                 let idx = (y * width + x) * 4
-                if inBlank {
+                if inBlank || (y >= (sparseAfter ?? height) && x >= width / 8) {
                     bytes[idx] = 248
                     bytes[idx + 1] = 248
                     bytes[idx + 2] = 248
@@ -77,7 +78,8 @@ struct ScrollImageStitcherTests {
         stickyTop: Int = 0,
         stickyFooter: [UInt8]? = nil,
         stickyBottom: Int = 0,
-        scrollbarThumbY: Int? = nil
+        scrollbarThumbY: Int? = nil,
+        floatingControls: Bool = false
     ) throws -> CGImage {
         let width = document.width
         let cropped = try #require(document.cropping(to: CGRect(x: 0, y: scrollY, width: width, height: viewportHeight)))
@@ -95,6 +97,22 @@ struct ScrollImageStitcherTests {
             let start = (viewportHeight - stickyBottom) * bytesPerRow
             let count = stickyBottom * bytesPerRow
             data.replaceSubrange(start..<(start + count), with: stickyFooter.prefix(count))
+        }
+        if floatingControls {
+            let centerY = viewportHeight - 60
+            for y in (centerY - 18)..<(centerY + 19) {
+                for x in 0..<width {
+                    let dx = x - width / 2
+                    let dy = y - centerY
+                    let inButton = dx * dx + dy * dy <= 18 * 18
+                    if inButton || dy == -16 {
+                        let pixel = y * bytesPerRow + x * 4
+                        data[pixel] = 255
+                        data[pixel + 1] = inButton ? 255 : 225
+                        data[pixel + 2] = inButton ? 255 : 195
+                    }
+                }
+            }
         }
         if let thumbY = scrollbarThumbY {
             let barXStart = max(0, width - 10)
@@ -187,6 +205,93 @@ struct ScrollImageStitcherTests {
         #expect(final.width == width)
         #expect(final.height == docHeight)
         #expect(try maxPixelChannelDiff(final, doc) == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func joinsWithoutRepeatingBottomFloatingControlsOrLosingCoveredDocumentRows(controlVisibleAtEnd: Bool) throws {
+        let viewportHeight = 420
+        let offsets = [0, 53, 94, 150, 281, 324, 402]
+        let document = try renderSyntheticDocument(width: 360, height: viewportHeight + offsets.last!)
+        let stitcher = ScrollImageStitcher(scale: 1)
+        for offset in offsets {
+            let image = try renderViewport(
+                from: document, scrollY: offset, viewportHeight: viewportHeight,
+                floatingControls: controlVisibleAtEnd || offset != offsets.last
+            )
+            #expect(stitcher.append(try #require(ScrollFrameBuffer(cgImage: image))))
+        }
+        #expect(stitcher.totalStitchedHeight == document.height)
+        let preview = try #require(stitcher.buildPreviewImage(maxWidth: document.width, maxHeight: document.height))
+        let final = try #require(stitcher.consumeAndBuildFinalImage())
+        let expected = try renderViewport(
+            from: document, scrollY: 0, viewportHeight: document.height, floatingControls: controlVisibleAtEnd
+        )
+        #expect(try maxPixelChannelDiff(preview, expected) == 0)
+        #expect(try maxPixelChannelDiff(final, expected) == 0)
+    }
+
+    @Test func findsExactScrollBetweenCoarseStepsOnThinRepeatedRows() throws {
+        let width = 480, viewportHeight = 780, displacement = 142
+        let height = viewportHeight + displacement
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: ScrollFrameBuffer.canonicalBitmapInfo.rawValue
+        ))
+        context.setFillColor(CGColor(gray: 0.97, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(gray: 0.2, alpha: 1))
+        var seed: UInt32 = 124
+        for y in stride(from: 0, to: height, by: 4) {
+            for x in stride(from: 16, to: width - 16, by: 10) {
+                seed = seed &* 1664525 &+ 1013904223
+                if seed >> 31 != 0 {
+                    context.fill(CGRect(x: x, y: y, width: 8, height: 1))
+                }
+            }
+        }
+        let page = try #require(context.makeImage())
+        let first = try renderViewport(from: page, scrollY: 0, viewportHeight: viewportHeight)
+        let next = try renderViewport(from: page, scrollY: displacement, viewportHeight: viewportHeight)
+        let match = ScrollImageStitcher.estimateVerticalShift(
+            previous: try #require(ScrollFrameBuffer(cgImage: first)),
+            current: try #require(ScrollFrameBuffer(cgImage: next)), dynamicTop: 0, dynamicBottom: viewportHeight - 48
+        )
+        #expect(match?.dy == displacement)
+    }
+
+    @Test func keepsEveryRowOfALowContrastPhotoOnAWideBlankPage() throws {
+        let width = 560, viewportHeight = 440, shift = 97
+        let height = viewportHeight + shift
+        var gray = [UInt8](repeating: 247, count: width * height)
+        for y in 0..<height {
+            for x in 48..<148 {
+                let stripe = (x * 3 + y * 2 + (y / 47) * 11) / 14
+                gray[y * width + x] = UInt8(212 + stripe % 18)
+            }
+        }
+        let provider = try #require(CGDataProvider(data: Data(gray) as CFData))
+        let page = try #require(CGImage(
+            width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: width,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+        ))
+        let stitcher = ScrollImageStitcher(scale: 1)
+        for offset in [0, shift] {
+            let rect = CGRect(x: 0, y: offset, width: width, height: viewportHeight)
+            let slice = try #require(page.cropping(to: rect))
+            #expect(stitcher.append(try #require(ScrollFrameBuffer(cgImage: slice))))
+        }
+        let image = try #require(stitcher.buildFinalImage())
+        try #require(image.height == height)
+        #expect(try maxPixelChannelDiff(image, page) == 0)
+    }
+
+    @Test func tracksAJumpPastDenseTextIntoASparseViewport() throws {
+        let doc = try renderSyntheticDocument(width: 640, height: 932, sparseAfter: 110)
+        let previous = try #require(ScrollFrameBuffer(cgImage: try renderViewport(from: doc, scrollY: 0, viewportHeight: 820)))
+        let current = try #require(ScrollFrameBuffer(cgImage: try renderViewport(from: doc, scrollY: 112, viewportHeight: 820)))
+        let shift = ScrollImageStitcher.estimateVerticalShift(previous: previous, current: current, dynamicTop: 0, dynamicBottom: 772)
+        #expect(shift?.dy == 112)
     }
 
     @Test func ignoresDuplicateAndUpwardScrollFrames() throws {
@@ -292,6 +397,8 @@ struct ScrollImageStitcherTests {
         #expect(stitcher.totalStitchedHeight == 520)
         let final = try #require(stitcher.buildFinalImage())
         #expect(final.height == 520)
+        let expected = try #require(doc.cropping(to: CGRect(x: 0, y: 0, width: width, height: 520)))
+        #expect(try maxPixelChannelDiff(final, expected) == 0)
     }
 
     @Test func buildsCompactPreviewImageWithinBounds() throws {
@@ -439,6 +546,12 @@ struct ScrollImageStitcherTests {
 
         let final = try #require(stitcher.buildFinalImage())
         let finalBuf = try #require(ScrollFrameBuffer(cgImage: final))
+
+        let initial = try makeViewportFrame(offset: 0, stepIndex: 0)
+        let sidebarArea = CGRect(x: 0, y: topBarH, width: 70, height: viewportH - topBarH - 48)
+        let initialSidebar = try #require(initial.cropping(to: sidebarArea))
+        let finalSidebar = try #require(final.cropping(to: sidebarArea))
+        #expect(try maxPixelChannelDiff(finalSidebar, initialSidebar) == 0)
 
         // Verify center scrolling columns match `centerDoc` pixel-for-pixel across `[topBarH, docHeight - footerH)`.
         finalBuf.bgraData.withUnsafeBytes { fRaw in
@@ -1168,7 +1281,7 @@ struct ScrollImageStitcherTests {
         }
         let final = try #require(stitcher.consumeAndBuildFinalImage())
         #expect(try maxPixelChannelDiff(final, doc) == 0)
-        #expect(releaseTrace.count >= shifts.count)
+        #expect(releaseTrace.count == shifts.count - 1) // One committed strip per join, followed by the live tail.
         #expect(releaseTrace.first?.index == 0)
         #expect(releaseTrace.last?.remaining == 0)
         for pair in zip(releaseTrace, releaseTrace.dropFirst()) {
