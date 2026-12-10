@@ -9,6 +9,21 @@ import XCTest
 final class AppTerminationAndArbiterTests: XCTestCase {
     private final class DummyConsumer {}
 
+    func testCaptureEntryAndPresentationYieldToModalDialog() {
+        let delegate = AppDelegate()
+        let alert = NSAlert()
+        alert.messageText = "Pending confirmation"
+        let session = NSApp.beginModalSession(for: alert.window)
+        defer {
+            NSApp.endModalSession(session)
+            alert.window.orderOut(nil)
+        }
+        XCTAssertTrue(NSApp.modalWindow === alert.window)
+        XCTAssertFalse(delegate.prepareForCaptureSession())
+        XCTAssertFalse(delegate.snipCoordinator.canPresentOverlay())
+        XCTAssertFalse(delegate.snipCoordinator.isSessionActive)
+    }
+
     // MARK: - Termination & Relaunch Policy Tests
 
     func testTerminationDecisionAllowsIdleAndNonBlockingActivities() {

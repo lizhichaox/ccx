@@ -66,6 +66,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.toast = ToastHUD()
         super.init()
 
+        snipCoordinator.canPresentOverlay = { [weak self] in self?.canPresentCaptureOverDialogs() ?? false }
+
         let observerLock = self.didBecomeActiveObserverLock
         teardownBag.register {
             let observer = observerLock.withLock { box -> UncheckedSendableBox<NSObjectProtocol>? in
@@ -385,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let decision = Self.evaluateTerminationDecision(
             activityArbiter: activityArbiter,
             isPresentingSavePanel: fileSaveCoordinator.isPresentingSavePanel,
-            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingRecordingSaves,
+            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingSaves,
             recordingPhase: recordingCoordinator.phase
         )
 
@@ -414,7 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Self.hasNonRecordingTerminationBlocker(
             activityArbiter: activityArbiter,
             isPresentingSavePanel: fileSaveCoordinator.isPresentingSavePanel,
-            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingRecordingSaves
+            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingSaves
         ) {
             return cancelTermination(showBlockedToast: true)
         }
@@ -481,6 +483,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .snip:
             if delayedSnipController.isCountingDown {
                 delayedSnipController.triggerNow()
+            } else if snipCoordinator.isSessionActive {
+                snipCoordinator.cancelInteractiveCapture()
             } else if recordingCoordinator.isSessionActive, recordingCoordinator.phase == .ready {
                 recordingCoordinator.switchToSnip()
             } else {
@@ -544,10 +548,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || pinManager.canReopenClosedPin
     }
 
-    func prepareForCaptureSession() -> Bool {
-        pendingLaunchTask?.cancel()
-        pendingLaunchTask = nil
-
+    private func canPresentCaptureOverDialogs() -> Bool {
+        if let dialog = NSApp.modalWindow ?? NSApp.windows.first(where: { $0.isVisible && $0.attachedSheet != nil })?.attachedSheet {
+            NSApp.activate()
+            dialog.makeKeyAndOrderFront(nil)
+            return false
+        }
         if fileSaveCoordinator.isPresentingSavePanel {
             if !fileSaveCoordinator.focusActiveSavePanelIfPresent() {
                 toast.show(
@@ -557,6 +563,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             return false
         }
+        return true
+    }
+
+    func prepareForCaptureSession() -> Bool {
+        pendingLaunchTask?.cancel()
+        pendingLaunchTask = nil
+
+        guard canPresentCaptureOverDialogs() else { return false }
         if activityArbiter.isActive(.scrollCapture) {
             toast.show(
                 CCXL10n.text("Finish Scroll Capture First", zh: "请先完成当前长截屏"),
@@ -585,8 +599,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard prepareForCaptureSession() else { return }
         let snipToken = activityArbiter.begin(.snipSession)
         snipCoordinator.startSnip(mode: .snip, initialSelection: initialSelection) { [weak self] outcome in
-            defer { snipToken.end() }
-            self?.handle(outcome)
+            self?.handle(outcome, snipToken: snipToken)
         }
     }
 
@@ -594,8 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard prepareForCaptureSession() else { return }
         let snipToken = activityArbiter.begin(.snipSession)
         snipCoordinator.startSnip(mode: .ocr) { [weak self] outcome in
-            defer { snipToken.end() }
-            self?.handle(outcome)
+            self?.handle(outcome, snipToken: snipToken)
         }
     }
 
@@ -603,14 +615,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard prepareForCaptureSession() else { return }
         let snipToken = activityArbiter.begin(.snipSession)
         snipCoordinator.startSnip(mode: .record) { [weak self] outcome in
-            defer { snipToken.end() }
-            self?.handle(outcome)
+            self?.handle(outcome, snipToken: snipToken)
         }
     }
 
     // MARK: - Snip & Recording Outcomes
 
-    private func handle(_ outcome: SnipOutcome) {
+    private func handle(_ outcome: SnipOutcome, snipToken: ActivityToken) {
+        defer {
+            snipToken.end()
+            fileSaveCoordinator.drainPendingSavesIfIdle()
+        }
         switch outcome {
         case .pin(let result):
             let entry = record(result)

@@ -2633,13 +2633,14 @@ struct SnipOverlayViewTests {
             onRequestScrollCapture: { unannotatedScrollRequests.append($0) },
             onFinish: { _ in }
         )
-        cleanController.confirmScrollDiscardAnnotationsHandler = { _ in
+        cleanController.confirmDiscardAnnotationsHandler = { _, _ in
             unannotatedConfirmCalls += 1
             return false
         }
         let cleanView = SnipOverlayView(snapshot: snapshot, topInset: 0)
         cleanController.attachViewForTesting(cleanView)
         try selectRect(CGRect(x: 40, y: 40, width: 200, height: 120), on: cleanView)
+        cleanView.toolbar.onToolSelected?(.mosaic)
         cleanView.keyDown(with: try makeKeyEvent(characters: "l", modifiers: [], keyCode: 37))
         #expect(unannotatedConfirmCalls == 0)
         #expect(unannotatedScrollRequests.count == 1)
@@ -2666,7 +2667,7 @@ struct SnipOverlayViewTests {
             style: AnnotationStyle(color: .blue, size: .medium)
         ))
 
-        annotatedController.confirmScrollDiscardAnnotationsHandler = { count in
+        annotatedController.confirmDiscardAnnotationsHandler = { _, count in
             promptedCounts.append(count)
             return false
         }
@@ -2677,7 +2678,7 @@ struct SnipOverlayViewTests {
         #expect(annotatedView.annotations.items.count == 2)
 
         // Confirming transitions cleanly to Scroll Capture.
-        annotatedController.confirmScrollDiscardAnnotationsHandler = { count in
+        annotatedController.confirmDiscardAnnotationsHandler = { _, count in
             promptedCounts.append(count)
             return true
         }

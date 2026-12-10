@@ -92,7 +92,7 @@ extension AppDelegate {
             validatedBundlePath: AppRelauncher.validatedBundlePath(),
             activityArbiter: activityArbiter,
             isPresentingSavePanel: fileSaveCoordinator.isPresentingSavePanel,
-            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingRecordingSaves
+            hasPendingRecordingSaves: fileSaveCoordinator.hasPendingSaves
         ) {
         case .missingValidBundle:
             NSSound.beep()

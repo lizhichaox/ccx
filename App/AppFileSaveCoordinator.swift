@@ -15,9 +15,9 @@ final class AppFileSaveCoordinator {
         _ completion: @escaping @MainActor (URL?) -> Void
     ) -> NSWindow?
 
-    typealias RecordingSaveFailurePrompt = @MainActor (
-        _ label: String,
-        _ description: String
+    typealias RecordingRecoveryPrompt = @MainActor (
+        _ title: String,
+        _ message: String
     ) -> Bool
 
     private static let lastSaveDirectoryKey = "CCXLastSaveDirectory"
@@ -35,9 +35,9 @@ final class AppFileSaveCoordinator {
         return formatter
     }()
 
-    private struct PendingRecordingSave {
-        let result: RecordingResult
-        let onComplete: (@MainActor (Bool) -> Void)?
+    private enum PendingSave {
+        case image(CGImage)
+        case recording(RecordingResult, (@MainActor (Bool) -> Void)?)
     }
 
     private let clipboardStore: ClipboardStore
@@ -45,7 +45,7 @@ final class AppFileSaveCoordinator {
     private let userDefaults: UserDefaults
     private let pasteboardDirectoryProvider: @Sendable () -> URL
     private let recordingSavePanelPresenter: RecordingSavePanelPresenter?
-    private let recordingSaveFailurePrompt: RecordingSaveFailurePrompt?
+    private let recordingRecoveryPrompt: RecordingRecoveryPrompt?
 
     var onNotice: (@MainActor (String, String) -> Void)?
     var onClipboardOrHistoryUpdated: (@MainActor () -> Void)?
@@ -54,10 +54,10 @@ final class AppFileSaveCoordinator {
     private(set) var isPresentingSavePanel = false
     private weak var activeSavePanel: NSWindow?
     private(set) var activeRecordingSave: RecordingResult?
-    private var pendingRecordingSaves: [PendingRecordingSave] = []
+    private var pendingSaves: [PendingSave] = []
 
-    var hasPendingRecordingSaves: Bool { !pendingRecordingSaves.isEmpty }
-    var pendingRecordingSaveCount: Int { pendingRecordingSaves.count }
+    var hasPendingSaves: Bool { !pendingSaves.isEmpty }
+    var pendingSaveCount: Int { pendingSaves.count }
     var hasActiveSaveDialogWindow: Bool { activeSavePanel != nil }
 
     init(
@@ -66,14 +66,14 @@ final class AppFileSaveCoordinator {
         userDefaults: UserDefaults = .standard,
         pasteboardDirectoryProvider: @escaping @Sendable () -> URL = { AppFileSaveCoordinator.defaultPasteboardRecordingsDirectoryURL() },
         recordingSavePanelPresenter: RecordingSavePanelPresenter? = nil,
-        recordingSaveFailurePrompt: RecordingSaveFailurePrompt? = nil
+        recordingRecoveryPrompt: RecordingRecoveryPrompt? = nil
     ) {
         self.clipboardStore = clipboardStore
         self.activityArbiter = activityArbiter
         self.userDefaults = userDefaults
         self.pasteboardDirectoryProvider = pasteboardDirectoryProvider
         self.recordingSavePanelPresenter = recordingSavePanelPresenter
-        self.recordingSaveFailurePrompt = recordingSaveFailurePrompt
+        self.recordingRecoveryPrompt = recordingRecoveryPrompt
     }
 
     // MARK: - Active Panel Focus & Termination Cleanup
@@ -91,16 +91,21 @@ final class AppFileSaveCoordinator {
             PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: activeRecordingSave.fileURL)
             self.activeRecordingSave = nil
         }
-        for pending in pendingRecordingSaves {
-            PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: pending.result.fileURL)
+        for case let .recording(result, _) in pendingSaves {
+            PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: result.fileURL)
         }
-        pendingRecordingSaves.removeAll()
-        syncPendingRecordingSaveCondition()
+        pendingSaves.removeAll()
+        syncPendingSaveCondition()
     }
 
     // MARK: - PNG Saving
 
     func presentSavePanel(for image: CGImage) {
+        if activityArbiter.isActive(.snipSession) {
+            pendingSaves.append(.image(image))
+            syncPendingSaveCondition()
+            return
+        }
         if isPresentingSavePanel {
             if focusActiveSavePanelIfPresent() {
                 onNotice?(
@@ -141,14 +146,14 @@ final class AppFileSaveCoordinator {
 
                 guard response == .OK, let url = panel.url else {
                     panelToken.end()
-                    self.drainPendingRecordingSavesIfIdle()
+                    self.drainPendingSavesIfIdle()
                     return
                 }
                 self.userDefaults.set(url.deletingLastPathComponent().path, forKey: Self.lastSaveDirectoryKey)
 
                 let exportToken = self.activityArbiter.begin(.backgroundExport)
                 panelToken.end()
-                self.drainPendingRecordingSavesIfIdle()
+                self.drainPendingSavesIfIdle()
 
                 Task.detached(priority: .userInitiated) {
                     defer { exportToken.end() }
@@ -167,14 +172,11 @@ final class AppFileSaveCoordinator {
                         }
                     } catch {
                         let description = Self.userFriendlySaveError(error)
-                        await MainActor.run {
-                            NSApp.activate()
-                            let alert = NSAlert()
-                            alert.alertStyle = .warning
-                            alert.messageText = CCXL10n.text("Could Not Save PNG", zh: "无法保存 PNG")
-                            alert.informativeText = description
-                            alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-                            alert.runModal()
+                        await MainActor.run { [weak self] in
+                            self?.onNotice?(
+                                CCXL10n.text("Could Not Save PNG — \(description)", zh: "无法保存 PNG：\(description)"),
+                                "exclamationmark.triangle"
+                            )
                         }
                     }
                 }
@@ -366,7 +368,7 @@ final class AppFileSaveCoordinator {
                 self.isPresentingSavePanel = false
                 self.activeSavePanel = nil
                 defer {
-                    self.drainPendingRecordingSavesIfIdle()
+                    self.drainPendingSavesIfIdle()
                     panelToken.end()
                 }
 
@@ -443,28 +445,28 @@ final class AppFileSaveCoordinator {
         }
     }
 
-    private func syncPendingRecordingSaveCondition() {
-        activityArbiter.setCondition(.savePanel, active: !pendingRecordingSaves.isEmpty)
+    private func syncPendingSaveCondition() {
+        activityArbiter.setCondition(.savePanel, active: !pendingSaves.isEmpty)
     }
 
-    private func drainPendingRecordingSavesIfIdle() {
-        guard !isPresentingSavePanel else { return }
-        if !pendingRecordingSaves.isEmpty {
-            let next = pendingRecordingSaves.removeFirst()
-            syncPendingRecordingSaveCondition()
-            presentSavePanel(for: next.result, onComplete: next.onComplete)
-        } else {
-            syncPendingRecordingSaveCondition()
+    func drainPendingSavesIfIdle() {
+        guard !isPresentingSavePanel, !activityArbiter.isActive(.snipSession), !pendingSaves.isEmpty else { return }
+        let next = pendingSaves.removeFirst()
+        switch next {
+        case .image(let image): presentSavePanel(for: image)
+        case let .recording(result, completion): presentSavePanel(for: result, onComplete: completion)
         }
+        syncPendingSaveCondition()
     }
 
     func presentSavePanel(
         for result: RecordingResult,
         onComplete: (@MainActor (Bool) -> Void)? = nil
     ) {
-        if isPresentingSavePanel {
-            pendingRecordingSaves.append(PendingRecordingSave(result: result, onComplete: onComplete))
-            syncPendingRecordingSaveCondition()
+        if activityArbiter.isActive(.snipSession) || isPresentingSavePanel {
+            pendingSaves.append(.recording(result, onComplete))
+            syncPendingSaveCondition()
+            guard isPresentingSavePanel else { return }
             if focusActiveSavePanelIfPresent() {
                 onNotice?(
                     CCXL10n.text("Finish Save Dialog First", zh: "请先完成当前保存窗口"),
@@ -495,6 +497,11 @@ final class AppFileSaveCoordinator {
             self.activeSavePanel = nil
 
             guard let url = selectedURL else {
+                // A standalone recovery panel has no completed HUD to return the file to.
+                let keepStandaloneRecording = onComplete == nil && self.promptToKeepRecording(
+                    title: CCXL10n.text("Discard Unsaved Recording?", zh: "丢弃尚未保存的录屏？"),
+                    message: CCXL10n.text("Choose a location to keep this recording.", zh: "请选择保存位置以保留这段录屏。")
+                )
                 self.isPresentingSavePanel = false
                 if self.activeRecordingSave?.fileURL == result.fileURL {
                     self.activeRecordingSave = nil
@@ -502,10 +509,12 @@ final class AppFileSaveCoordinator {
                 if let onComplete {
                     // Preserve result.fileURL so RecordingCoordinator restores the Completed HUD.
                     onComplete(false)
+                } else if keepStandaloneRecording {
+                    self.presentSavePanel(for: result)
                 } else {
                     PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: result.fileURL)
                 }
-                self.drainPendingRecordingSavesIfIdle()
+                self.drainPendingSavesIfIdle()
                 panelToken.end()
                 return
             }
@@ -515,7 +524,6 @@ final class AppFileSaveCoordinator {
             let label = result.format.label
             let exportToken = self.activityArbiter.begin(.backgroundExport)
             panelToken.end()
-            onComplete?(true)
 
             Task.detached(priority: .userInitiated) {
                 defer { exportToken.end() }
@@ -527,33 +535,38 @@ final class AppFileSaveCoordinator {
                             self.activeRecordingSave = nil
                         }
                         self.isPresentingSavePanel = false
+                        onComplete?(true)
                         self.onNotice?(
                             CCXL10n.text("Saved \(label)", zh: "已保存 \(label)"),
                             "square.and.arrow.down"
                         )
-                        self.drainPendingRecordingSavesIfIdle()
+                        self.drainPendingSavesIfIdle()
                     }
                 } catch {
                     let description = Self.userFriendlySaveError(error)
                     await MainActor.run { [weak self] in
                         guard let self else { return }
-                        let shouldChooseAnother = self.promptRecordingSaveFailure(
-                            label: label,
-                            description: description
+                        let shouldChooseAnother = self.promptToKeepRecording(
+                            title: CCXL10n.text("Could Not Save \(label)", zh: "无法保存 \(label)"),
+                            message: CCXL10n.text(
+                                "\(description)\n\nYour recording has been preserved so you can choose another location.",
+                                zh: "\(description)\n\n已保留录屏文件，你可以选择其他保存位置。"
+                            )
                         )
                         if shouldChooseAnother {
                             self.isPresentingSavePanel = false
                             if self.activeRecordingSave?.fileURL == result.fileURL {
                                 self.activeRecordingSave = nil
                             }
-                            self.presentSavePanel(for: result)
+                            self.presentSavePanel(for: result, onComplete: onComplete)
                         } else {
                             if self.activeRecordingSave?.fileURL == result.fileURL {
                                 self.activeRecordingSave = nil
                             }
                             self.isPresentingSavePanel = false
                             PrivateFileSecurity.removeOwnedRegularFileIfPresent(at: result.fileURL)
-                            self.drainPendingRecordingSavesIfIdle()
+                            onComplete?(true) // Explicit discard also relinquishes the completed HUD.
+                            self.drainPendingSavesIfIdle()
                         }
                     }
                 }
@@ -591,23 +604,18 @@ final class AppFileSaveCoordinator {
         }
     }
 
-    private func promptRecordingSaveFailure(label: String, description: String) -> Bool {
-        if let recordingSaveFailurePrompt {
-            return recordingSaveFailurePrompt(label, description)
-        }
+    private func promptToKeepRecording(title: String, message: String) -> Bool {
+        if let recordingRecoveryPrompt { return recordingRecoveryPrompt(title, message) }
         NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = CCXL10n.text("Could Not Save \(label)", zh: "无法保存 \(label)")
-        alert.informativeText = CCXL10n.text(
-            "\(description)\n\nYour recording has been preserved so you can choose another location.",
-            zh: "\(description)\n\n已保留录屏文件，你可以选择其他保存位置。"
-        )
+        alert.messageText = title
+        alert.informativeText = message
         alert.addButton(withTitle: CCXL10n.text("Choose Another Location…", zh: "选择其他位置…"))
         let discardButton = alert.addButton(withTitle: CCXL10n.text("Discard Recording", zh: "丢弃录屏"))
         discardButton.hasDestructiveAction = true
         alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        return alert.runModal() == .alertFirstButtonReturn
+        return alert.runModal() != .alertSecondButtonReturn
     }
 
     func quickSaveRecording(_ result: RecordingResult, revealInFinder: Bool) {

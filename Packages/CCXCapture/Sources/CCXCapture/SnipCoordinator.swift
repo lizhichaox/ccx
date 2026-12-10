@@ -24,6 +24,9 @@ public final class SnipCoordinator {
     public var onScrollCaptureStateChanged: ((Bool) -> Void)?
     /// Invoked whenever the user cycles the Delayed Snip countdown preset from the Snip toolbar.
     public var onDelayedSnipDurationChanged: ((DelayedSnipDuration) -> Void)?
+    /// Recheck the host's dialog state after the asynchronous snapshot and before ordering panels.
+    public var canPresentOverlay: @MainActor () -> Bool = { true }
+    var snapshotTimeout: Duration = .seconds(20)
     internal var overlayForTesting: SnipOverlayController? { overlay }
     internal var presentOverlayPanelsForTesting = true
     internal var scrollCaptureStarterForTesting: ((ScrollCaptureRequest, @escaping @MainActor (SnipOutcome) -> Void) -> Void)?
@@ -67,6 +70,7 @@ public final class SnipCoordinator {
         overlayPrepTask = prepTask
 
         let customCapturer = sessionCapturerForTesting
+        let timeout = snapshotTimeout
         captureTask = Task { [weak self] in
             defer {
                 prepTask.cancel()
@@ -75,22 +79,33 @@ public final class SnipCoordinator {
                 }
             }
             do {
-                let session: ScreenSnapshotEngine.DisplayCaptureSession
-                if let customCapturer {
-                    session = try await customCapturer()
-                } else {
-                    session = try await ScreenSnapshotEngine.captureSession(
-                        geometries: geometries,
-                        includeShareableWindows: mode == .snip
-                    )
+                let result: Result<ScreenSnapshotEngine.DisplayCaptureSession, Error>? = await withTimeoutRace(timeout: timeout) {
+                    do {
+                        if let customCapturer { return .success(try await customCapturer()) }
+                        return .success(try await ScreenSnapshotEngine.captureSession(
+                            geometries: geometries,
+                            includeShareableWindows: mode == .snip
+                        ))
+                    } catch {
+                        return .failure(error)
+                    }
                 }
                 guard !Task.isCancelled else { return }
+                guard let result else {
+                    self?.finish(.failed(CCXL10n.text("Screen capture timed out. Please try again.", zh: "截屏超时，请重试。")))
+                    return
+                }
+                let session = try result.get()
                 // Bound waiting on overlay AX pre-capture so a hung WidgetKit XPC can never stall snip launch.
                 let prepCompleted = await Self.awaitTask(prepTask, timeoutNanoseconds: 160_000_000)
                 if !prepCompleted {
                     detector.finalizePendingOverlayFallbackIfNeeded()
                 }
                 guard let self, self.isSessionActive, !Task.isCancelled else { return }
+                guard self.canPresentOverlay() else {
+                    self.finish(.cancelled)
+                    return
+                }
                 PermissionManager.setScreenRecordingVerified(true)
                 self.presentOverlay(
                     snapshots: session.snapshots,
@@ -133,6 +148,16 @@ public final class SnipCoordinator {
     public func cancelActiveSnip() {
         guard isSessionActive else { return }
         finish(.cancelled)
+    }
+
+    /// Repeating the global Snip shortcut lets the user exit even if a panel lost key focus.
+    /// Leave pending snapshots and exports alone so a repeated key cannot interrupt them.
+    public func cancelInteractiveCapture() {
+        if let overlay, !overlay.isClosed, !overlay.isFinishing {
+            cancelActiveSnip()
+        } else if let scrollController {
+            scrollController.handleGlobalEscapeKeyDown(modifiers: [])
+        }
     }
 
     /// Clears remembered per-display selection bounds so prior regions cannot be recalled.

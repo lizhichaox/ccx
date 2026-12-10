@@ -137,57 +137,164 @@ struct OverlayLifecycleAndPerformanceTests {
         #expect(weakView == nil)
     }
 
-    // MARK: - P0: Full-Screen Alert Space Behavior & Previous App Focus Restoration
-
-    @Test func scrollDiscardAnnotationsAlertUsesSafeFullScreenCollectionBehaviorAndRestoresPreviousApp() {
-        let alert = SnipOverlayController.makeScrollDiscardAnnotationsAlert()
-        #expect(alert.window.collectionBehavior == [.canJoinAllSpaces, .fullScreenAuxiliary])
-        #expect(!alert.window.collectionBehavior.contains(.moveToActiveSpace))
-        #expect(alert.window.level.rawValue == NSWindow.Level.screenSaver.rawValue + 1)
-
-        // When frontmost app is NOT ownPID, `runScrollDiscardAnnotationsAlert` activates self,
-        // runs the modal, and reactivates the previous app on both confirm and cancel.
-        let currentApp = NSRunningApplication.current
-        let otherOwnPID = currentApp.processIdentifier + 1
-        for (response, expectedConfirmed) in [
-            (NSApplication.ModalResponse.alertSecondButtonReturn, true),
-            (NSApplication.ModalResponse.alertFirstButtonReturn, false),
-        ] {
-            var events: [String] = []
-            let confirmed = SnipOverlayController.runScrollDiscardAnnotationsAlert(
-                ownPID: otherOwnPID,
-                frontmostApplication: { currentApp },
-                activateSelf: { events.append("activateSelf") },
-                runModal: { presentedAlert in
-                    #expect(presentedAlert.window.collectionBehavior == [.canJoinAllSpaces, .fullScreenAuxiliary])
-                    events.append("runModal")
-                    return response
-                },
-                reactivatePrevious: { app in
-                    #expect(app === currentApp)
-                    events.append("reactivatePrevious")
-                }
-            )
-            #expect(confirmed == expectedConfirmed)
-            #expect(events == ["activateSelf", "runModal", "reactivatePrevious"])
+    @Test func mosaicScrollConfirmationIsAttachedAndReleasesTheOverlay() async throws {
+        let snapshot = try makeSnapshot(size: CGSize(width: 700, height: 480), scale: 1)
+        let rect = CGRect(x: 30, y: 50, width: 240, height: 160)
+        var requests: [ScrollCaptureRequest] = []
+        let controller = SnipOverlayController(
+            snapshots: [snapshot],
+            detector: SmartElementDetector(enableAccessibility: false),
+            initialSelection: (snapshot.displayID, rect),
+            onRequestScrollCapture: { requests.append($0) },
+            onFinish: { _ in Issue.record("Unexpected snip outcome") }
+        )
+        controller.show(presentPanels: false)
+        defer { controller.close() }
+        let panel = try #require(controller.panels.first)
+        let view = try #require(controller.viewsForTesting.first)
+        view.toolbar.onToolSelected?(.mosaic)
+        let start = CGPoint(x: rect.minX + 30, y: rect.minY + 30)
+        let end = CGPoint(x: rect.midX, y: rect.midY)
+        view.mouseDown(with: try makeMouseEvent(type: .leftMouseDown, at: start))
+        view.mouseDragged(with: try makeMouseEvent(type: .leftMouseDragged, at: end))
+        view.mouseUp(with: try makeMouseEvent(type: .leftMouseUp, at: end))
+        let mark = try #require(view.annotations.items.first)
+        guard case .mosaic = mark.kind else {
+            Issue.record("Expected a committed mosaic")
+            return
         }
 
-        // When CCX itself is already frontmost, no redundant reactivation is attempted.
-        var selfEvents: [String] = []
-        let cancelled = SnipOverlayController.runScrollDiscardAnnotationsAlert(
-            ownPID: currentApp.processIdentifier,
-            frontmostApplication: { currentApp },
-            activateSelf: { selfEvents.append("activateSelf") },
-            runModal: { _ in
-                selfEvents.append("runModal")
-                return .alertFirstButtonReturn
-            },
-            reactivatePrevious: { _ in
-                selfEvents.append("reactivatePrevious")
-            }
-        )
-        #expect(!cancelled)
-        #expect(selfEvents == ["activateSelf", "runModal"])
+        view.handleToolbar(.scroll)
+        let firstSheet = try #require(panel.attachedSheet)
+        view.handleToolbar(.scroll)
+        #expect(panel.sheets.count == 1)
+        #expect(requests.isEmpty)
+        let escape = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: firstSheet.windowNumber, context: nil, characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53
+        ))
+        #expect(firstSheet.performKeyEquivalent(with: escape))
+        for _ in 0..<100 where controller.isDiscardConfirmationInFlight {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!controller.isDiscardConfirmationInFlight)
+        #expect(view.annotations.items.first?.id == mark.id)
+        #expect(view.selectedRect == rect)
+        #expect(!controller.isClosed)
+
+        view.handleToolbar(.scroll)
+        let secondSheet = try #require(panel.attachedSheet)
+        panel.endSheet(secondSheet, returnCode: .alertSecondButtonReturn)
+        for _ in 0..<100 where requests.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(requests.map(\.localRect) == [rect])
+        #expect(controller.isClosed)
+        #expect(!panel.isVisible)
+        #expect(panel.contentView == nil)
+    }
+
+    @Test func snipShortcutCancelsWithDiscardSheetOpenAcrossDisplays() async throws {
+        let first = try makeSnapshot()
+        let second = try makeSnapshot(displayID: 2, origin: CGPoint(x: 250, y: 0))
+        let rect = CGRect(x: 20, y: 20, width: 120, height: 80)
+        let coordinator = SnipCoordinator()
+        coordinator.presentOverlayPanelsForTesting = false
+        coordinator.overlayPrepRunnerForTesting = { _ in }
+        coordinator.sessionCapturerForTesting = {
+            ScreenSnapshotEngine.DisplayCaptureSession(snapshots: [first, second], shareableWindows: [:])
+        }
+        var outcomes: [SnipOutcome] = []
+        coordinator.startSnip(initialSelection: (second.displayID, rect)) { outcomes.append($0) }
+        defer { coordinator.cancelActiveSnip() }
+        coordinator.cancelInteractiveCapture()
+        #expect(coordinator.isSessionActive)
+        for _ in 0..<100 where coordinator.overlayForTesting == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let overlay = try #require(coordinator.overlayForTesting)
+        let panels = overlay.panels
+        let view = try #require(overlay.viewsForTesting.last)
+        let parent = try #require(view.window)
+        view.annotations.commit(AnnotationItem(kind: .mosaic(rect, .pixelate), style: AnnotationStyle()))
+        view.handleToolbar(.scroll)
+        #expect(parent.attachedSheet != nil)
+        #expect(panels.first?.attachedSheet == nil)
+        coordinator.cancelInteractiveCapture()
+        coordinator.cancelInteractiveCapture()
+        #expect(!coordinator.isSessionActive)
+        #expect(outcomes.count == 1)
+        guard case .cancelled = outcomes.first else {
+            Issue.record("Expected one cancelled session")
+            return
+        }
+        #expect(panels.allSatisfy { !$0.isVisible && $0.contentView == nil })
+        for _ in 0..<100 where parent.attachedSheet != nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(parent.attachedSheet == nil)
+    }
+
+    @Test func dialogOpenedDuringSnapshotSuppressesThePendingOverlay() async throws {
+        let snapshot = try makeSnapshot()
+        let coordinator = SnipCoordinator()
+        coordinator.presentOverlayPanelsForTesting = false
+        coordinator.overlayPrepRunnerForTesting = { _ in }
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish(); coordinator.cancelActiveSnip() }
+        coordinator.sessionCapturerForTesting = {
+            for await _ in gate { break }
+            return .init(snapshots: [snapshot], shareableWindows: [:])
+        }
+        var outcomes: [SnipOutcome] = []
+        coordinator.startSnip { outcomes.append($0) }
+        coordinator.canPresentOverlay = { false }
+        release.finish()
+        for _ in 0..<200 where outcomes.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(outcomes.count == 1)
+        guard case .cancelled = outcomes.first else {
+            Issue.record("Expected the pending snip to yield to the dialog")
+            return
+        }
+        #expect(coordinator.overlayForTesting == nil)
+        #expect(!coordinator.isSessionActive)
+    }
+
+    @Test func stalledSnapshotReleasesSessionAndLateSnapshotCannotReopenOverlay() async throws {
+        let snapshot = try makeSnapshot()
+        let coordinator = SnipCoordinator()
+        coordinator.snapshotTimeout = .milliseconds(60)
+        coordinator.presentOverlayPanelsForTesting = false
+        coordinator.overlayPrepRunnerForTesting = { _ in }
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let lateCaptureReturned = OSAllocatedUnfairLock(initialState: false)
+        var outcomes: [SnipOutcome] = []
+        coordinator.sessionCapturerForTesting = {
+            // An independent wait models a framework callback that ignores task cancellation.
+            await Task.detached { for await _ in gate { break } }.value
+            lateCaptureReturned.withLock { $0 = true }
+            return .init(snapshots: [snapshot], shareableWindows: [:])
+        }
+        defer {
+            release.finish()
+            coordinator.cancelActiveSnip()
+        }
+        coordinator.startSnip { outcomes.append($0) }
+        for _ in 0..<200 where outcomes.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        guard case .failed = outcomes.first else {
+            Issue.record("A stalled snapshot must report a failure")
+            return
+        }
+        #expect(!coordinator.isSessionActive)
+        coordinator.sessionCapturerForTesting = { .init(snapshots: [snapshot], shareableWindows: [:]) }
+        coordinator.snapshotTimeout = .seconds(20)
+        coordinator.startSnip { outcomes.append($0) }
+        for _ in 0..<200 where coordinator.overlayForTesting == nil { try await Task.sleep(for: .milliseconds(10)) }
+        let retry = try #require(coordinator.overlayForTesting)
+        release.finish()
+        for _ in 0..<200 where !lateCaptureReturned.withLock({ $0 }) { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(lateCaptureReturned.withLock { $0 })
+        #expect(coordinator.overlayForTesting === retry)
+        #expect(outcomes.count == 1)
+        coordinator.cancelInteractiveCapture()
+        #expect(retry.isClosed)
+        #expect(outcomes.count == 2)
+        #expect(coordinator.overlayForTesting == nil)
     }
 
     // MARK: - P0 + P1: Conditional Cursor Reset & GPU Cache Clearing in close()

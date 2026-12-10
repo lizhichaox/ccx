@@ -71,9 +71,8 @@ final class SnipOverlayController {
     var totalCachedSilhouetteBytes = 0
     var resolvedSilhouetteOrder: [CGWindowID] = []
     var isFinishing = false
-    private var isDiscardConfirmationInFlight = false
+    private(set) var isDiscardConfirmationInFlight = false
     var isClosed = false
-    internal var confirmScrollDiscardAnnotationsHandler: ((Int) -> Bool)?
     internal var confirmDiscardAnnotationsHandler: ((DiscardAnnotationsDestination, Int) -> Bool)?
     internal var cursorResetHandlerForTesting: (@MainActor @Sendable () -> Void)?
     internal var viewsForTesting: [SnipOverlayView] { views }
@@ -313,7 +312,7 @@ final class SnipOverlayController {
         }
         view.shouldBecomeKeyOnHover = { [weak self] in
             guard let self else { return true }
-            return !self.views.contains { !$0.machine.isHovering }
+            return !self.isDiscardConfirmationInFlight && !self.views.contains { !$0.machine.isHovering }
         }
         view.onSelectionChanged = { [weak self, weak view] localRect in
             guard let self, let view else { return }
@@ -377,7 +376,6 @@ final class SnipOverlayController {
         resolvedSilhouetteOrder.removeAll()
         shareableWindows.removeAll()
         snapshots.removeAll()
-        confirmScrollDiscardAnnotationsHandler = nil
         confirmDiscardAnnotationsHandler = nil
 
         let resetCursor: @MainActor @Sendable () -> Void = cursorResetHandlerForTesting ?? { NSCursor.arrow.set() }
@@ -436,6 +434,9 @@ final class SnipOverlayController {
                 }
                 for boxedPanel in state.panels {
                     let panel = boxedPanel.value
+                    if let sheet = panel.attachedSheet {
+                        panel.endSheet(sheet, returnCode: .cancel)
+                    }
                     panel.makeFirstResponder(nil)
                     panel.orderOut(nil)
                     panel.contentView = nil
@@ -458,6 +459,20 @@ final class SnipOverlayController {
     private func finish(_ action: OverlayAction, from view: SnipOverlayView) {
         guard !isClosed, !isFinishing, !isDiscardConfirmationInFlight else { return }
 
+        let destination: DiscardAnnotationsDestination? = switch action {
+        case .scroll: .scroll
+        case .record: .record
+        case .delayedSnip: .delayedSnip
+        default: nil
+        }
+        if let destination, !view.annotations.items.isEmpty {
+            confirmDiscardAnnotations(for: destination, action: action, from: view)
+        } else {
+            complete(action, from: view)
+        }
+    }
+
+    private func complete(_ action: OverlayAction, from view: SnipOverlayView) {
         let renderError = CCXL10n.text("Could not render selected region", zh: "无法渲染选区图像")
 
         switch action {
@@ -470,7 +485,6 @@ final class SnipOverlayController {
         case let .quickSave(rect):
             finishImageExport(rect: rect, from: view, renderError: renderError, buildOutcome: SnipOutcome.quickSave)
         case let .scroll(rect):
-            guard confirmDiscardAnnotationsIfNeeded(for: .scroll, from: view) else { return }
             let initialResult = Self.makeResult(localRect: rect, snapshot: view.snapshot, detachFromSnapshot: true)
             if initialResult != nil {
                 onSelectionCommitted?(view.snapshot.displayID, rect)
@@ -503,7 +517,6 @@ final class SnipOverlayController {
             close()
             onFinish(outcome)
         case let .record(rect):
-            guard confirmDiscardAnnotationsIfNeeded(for: .record, from: view) else { return }
             let standardized = rect.standardized
             let localBounds = CGRect(origin: .zero, size: view.snapshot.screenFrame.size)
             let clipped = standardized.intersection(localBounds)
@@ -522,7 +535,6 @@ final class SnipOverlayController {
                 scale: scale
             )))
         case let .delayedSnip(rect, duration):
-            guard confirmDiscardAnnotationsIfNeeded(for: .delayedSnip, from: view) else { return }
             let standardized = rect.standardized
             let localBounds = CGRect(origin: .zero, size: view.snapshot.screenFrame.size)
             let clipped = standardized.intersection(localBounds)
@@ -543,29 +555,45 @@ final class SnipOverlayController {
         }
     }
 
-    private func confirmDiscardAnnotationsIfNeeded(
+    private func confirmDiscardAnnotations(
         for destination: DiscardAnnotationsDestination,
+        action: OverlayAction,
         from view: SnipOverlayView
-    ) -> Bool {
-        let annotationCount = view.annotations.items.count
-        guard annotationCount > 0 else { return true }
-        isDiscardConfirmationInFlight = true
-        let confirmed: Bool
+    ) {
         if let handler = confirmDiscardAnnotationsHandler {
-            confirmed = handler(destination, annotationCount)
-        } else if destination == .scroll, let scrollHandler = confirmScrollDiscardAnnotationsHandler {
-            confirmed = scrollHandler(annotationCount)
-        } else {
-            confirmed = Self.presentDiscardAnnotationsAlert(for: destination)
+            isDiscardConfirmationInFlight = true
+            let confirmed = handler(destination, view.annotations.items.count)
+            isDiscardConfirmationInFlight = false
+            if confirmed, !isClosed, !isFinishing { complete(action, from: view) }
+            return
         }
-        isDiscardConfirmationInFlight = false
-        guard !isClosed, !isFinishing else { return false }
-        if !confirmed, let panel = view.window {
-            panel.makeKeyAndOrderFront(nil)
-            panel.makeFirstResponder(view)
-            view.invalidateCursor()
+        guard let parent = view.window else { return }
+        isDiscardConfirmationInFlight = true
+
+        // A sheet blocks its parent only. Hide the other displays' overlays so a click there
+        // cannot reset the selection or steal keyboard focus while the user is deciding.
+        let siblings = panels.filter { $0 !== parent && $0.isVisible }
+        for panel in siblings { panel.orderOut(nil) }
+
+        let previousApp = NSWorkspace.shared.frontmostApplication
+        NSApp.activate()
+        let alert = Self.makeDiscardAnnotationsAlert(for: destination)
+        alert.beginSheetModal(for: parent) { [weak self, weak view] response in
+            if let previousApp, previousApp.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+               NSApp.isActive, !previousApp.isTerminated {
+                previousApp.activate()
+            }
+            guard let self, let view, !self.isClosed, !self.isFinishing else { return }
+            self.isDiscardConfirmationInFlight = false
+            if response == .alertSecondButtonReturn {
+                self.complete(action, from: view)
+            } else {
+                for panel in siblings { panel.orderFrontRegardless() }
+                view.window?.makeKeyAndOrderFront(nil)
+                view.window?.makeFirstResponder(view)
+                view.invalidateCursor()
+            }
         }
-        return confirmed
     }
 
     internal static func makeDiscardAnnotationsAlert(for destination: DiscardAnnotationsDestination) -> NSAlert {
@@ -600,55 +628,12 @@ final class SnipOverlayController {
                 zh: "延时截屏会在倒计时结束后重新截取当前区域，当前选区上的标注将被丢弃。"
             )
         }
-        _ = alert.addButton(withTitle: CCXL10n.text("Cancel", zh: "取消"))
+        let cancelButton = alert.addButton(withTitle: CCXL10n.text("Cancel", zh: "取消"))
+        cancelButton.keyEquivalent = "\u{1b}"
         let continueButton = alert.addButton(withTitle: CCXL10n.text("Continue", zh: "继续"))
         continueButton.hasDestructiveAction = true
         alert.window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         alert.window.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 1)
         return alert
-    }
-
-    internal static func makeScrollDiscardAnnotationsAlert() -> NSAlert {
-        makeDiscardAnnotationsAlert(for: .scroll)
-    }
-
-    internal static func runDiscardAnnotationsAlert(
-        for destination: DiscardAnnotationsDestination,
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
-        frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
-        activateSelf: () -> Void = { NSApp.activate() },
-        runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
-        reactivatePrevious: (NSRunningApplication) -> Void = { $0.activate() }
-    ) -> Bool {
-        let candidate = frontmostApplication()
-        let previousApp = (candidate?.processIdentifier != ownPID) ? candidate : nil
-        let alert = makeDiscardAnnotationsAlert(for: destination)
-        activateSelf()
-        let confirmed = runModal(alert) == .alertSecondButtonReturn
-        if let previousApp, !previousApp.isTerminated {
-            reactivatePrevious(previousApp)
-        }
-        return confirmed
-    }
-
-    internal static func runScrollDiscardAnnotationsAlert(
-        ownPID: pid_t = ProcessInfo.processInfo.processIdentifier,
-        frontmostApplication: () -> NSRunningApplication? = { NSWorkspace.shared.frontmostApplication },
-        activateSelf: () -> Void = { NSApp.activate() },
-        runModal: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
-        reactivatePrevious: (NSRunningApplication) -> Void = { $0.activate() }
-    ) -> Bool {
-        runDiscardAnnotationsAlert(
-            for: .scroll,
-            ownPID: ownPID,
-            frontmostApplication: frontmostApplication,
-            activateSelf: activateSelf,
-            runModal: runModal,
-            reactivatePrevious: reactivatePrevious
-        )
-    }
-
-    private static func presentDiscardAnnotationsAlert(for destination: DiscardAnnotationsDestination) -> Bool {
-        runDiscardAnnotationsAlert(for: destination)
     }
 }

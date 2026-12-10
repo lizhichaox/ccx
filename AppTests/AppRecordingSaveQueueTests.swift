@@ -98,7 +98,7 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         XCTAssertEqual(presentedResults.count, 1)
         XCTAssertEqual(presentedResults.first, first)
         XCTAssertEqual(coordinator.activeRecordingSave, first)
-        XCTAssertEqual(coordinator.pendingRecordingSaveCount, 1)
+        XCTAssertEqual(coordinator.pendingSaveCount, 1)
         XCTAssertTrue(coordinator.isPresentingSavePanel)
         XCTAssertTrue(arbiter.isActive(.savePanel))
         XCTAssertFalse(arbiter.canTerminateNow)
@@ -113,7 +113,7 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: first.fileURL.path))
         XCTAssertEqual(presentedResults[1], second)
         XCTAssertEqual(coordinator.activeRecordingSave, second)
-        XCTAssertEqual(coordinator.pendingRecordingSaveCount, 0)
+        XCTAssertEqual(coordinator.pendingSaveCount, 0)
 
         // Complete save #2 and confirm both files remain intact with zero overwrite.
         completions[1](dest2)
@@ -127,12 +127,14 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         XCTAssertTrue(arbiter.canTerminateNow)
     }
 
-    func testCancelPreservesFileWithCompletionAndCleansOwnedRegularFileWithoutCompletion() async throws {
+    func testCancelRestoresHUDOrRequiresExplicitDiscardOfStandaloneRecording() async throws {
         let pasteboard = InMemoryClipboardPasteboard()
         let clipboardStore = ClipboardStore(pasteboard: pasteboard, userDefaults: userDefaults)
         let arbiter = ActivityArbiter()
 
         var completions: [@MainActor (URL?) -> Void] = []
+        var keepRecording = true
+        var promptCount = 0
         let coordinator = AppFileSaveCoordinator(
             clipboardStore: clipboardStore,
             activityArbiter: arbiter,
@@ -140,6 +142,10 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             recordingSavePanelPresenter: { _, _, _, completion in
                 completions.append(completion)
                 return nil
+            },
+            recordingRecoveryPrompt: { _, _ in
+                promptCount += 1
+                return keepRecording
             }
         )
 
@@ -154,10 +160,18 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         XCTAssertFalse(coordinator.isPresentingSavePanel)
         XCTAssertTrue(arbiter.canTerminateNow)
 
-        // 2. Without onComplete callback (standalone fallback): Cancel unlinks owned regular file.
+        XCTAssertEqual(promptCount, 0)
+
+        // 2. Without a HUD owner, cancellation must offer to keep the only copy.
         let disposable = try makeRecordingResult(name: "disposable.mp4", contents: "DELETE-ME")
         coordinator.presentSavePanel(for: disposable, onComplete: nil)
         completions[1](nil)
+        XCTAssertEqual(promptCount, 1)
+        XCTAssertEqual(try Data(contentsOf: disposable.fileURL), Data("DELETE-ME".utf8))
+        XCTAssertTrue(coordinator.isPresentingSavePanel)
+        keepRecording = false
+        let retry = try XCTUnwrap(completions.dropFirst(2).first)
+        retry(nil)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: disposable.fileURL.path))
         XCTAssertTrue(arbiter.canTerminateNow)
@@ -176,12 +190,63 @@ final class AppRecordingSaveQueueTests: XCTestCase {
             screenRect: CGRect(x: 0, y: 0, width: 100, height: 100)
         )
         coordinator.presentSavePanel(for: symlinkRecording, onComplete: nil)
-        completions[2](nil)
+        completions[3](nil)
 
         var st = stat()
         XCTAssertEqual(Darwin.lstat(symlinkURL.path, &st), 0)
         XCTAssertEqual(st.st_mode & S_IFMT, S_IFLNK)
         XCTAssertEqual(try Data(contentsOf: victimTarget), Data("DO-NOT-DELETE".utf8))
+    }
+
+    func testRecordingRecoveryPanelWaitsUntilSnipReleasesAllDisplays() throws {
+        let arbiter = ActivityArbiter()
+        var selections: [@MainActor (URL?) -> Void] = []
+        let coordinator = AppFileSaveCoordinator(
+            clipboardStore: ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: userDefaults),
+            activityArbiter: arbiter, userDefaults: userDefaults,
+            recordingSavePanelPresenter: { _, _, _, selection in selections.append(selection); return nil }
+        )
+        let token = arbiter.begin(.snipSession)
+        let recording = try makeRecordingResult(name: "deferred.mp4", contents: "KEEP")
+        var results: [Bool] = []
+        coordinator.presentSavePanel(for: recording) { results.append($0) }
+        coordinator.drainPendingSavesIfIdle()
+        XCTAssertTrue(selections.isEmpty)
+        XCTAssertTrue(arbiter.isActive(.savePanel))
+        token.end()
+        coordinator.drainPendingSavesIfIdle()
+        let selection = try XCTUnwrap(selections.first)
+        selection(nil)
+        XCTAssertEqual(results, [false])
+        XCTAssertEqual(try Data(contentsOf: recording.fileURL), Data("KEEP".utf8))
+        XCTAssertFalse(arbiter.isActive(.savePanel))
+    }
+
+    func testFailedSaveThenCancelRetryPreservesRecordingAndRestoresOwner() async throws {
+        let arbiter = ActivityArbiter()
+        var panels: [@MainActor (URL?) -> Void] = []
+        var results: [Bool] = []
+        let coordinator = AppFileSaveCoordinator(
+            clipboardStore: ClipboardStore(pasteboard: InMemoryClipboardPasteboard(), userDefaults: userDefaults),
+            activityArbiter: arbiter,
+            userDefaults: userDefaults,
+            recordingSavePanelPresenter: { _, _, _, selection in
+                panels.append(selection)
+                return nil
+            },
+            recordingRecoveryPrompt: { _, _ in true }
+        )
+        let recording = try makeRecordingResult(name: "retry.mp4", contents: "ORIGINAL")
+        coordinator.presentSavePanel(for: recording) { results.append($0) }
+        panels[0](tempRoot.appendingPathComponent("missing/recording.mp4"))
+        await waitUntil { panels.count == 2 }
+        XCTAssertTrue(results.isEmpty)
+        let retry = try XCTUnwrap(panels.dropFirst().first)
+        retry(nil)
+        XCTAssertEqual(results, [false])
+        XCTAssertEqual(try Data(contentsOf: recording.fileURL), Data("ORIGINAL".utf8))
+        await waitUntil { arbiter.canTerminateNow }
+        XCTAssertTrue(arbiter.canTerminateNow)
     }
 
     func testSaveFailureDiscardCleansUpAndDrainsNextQueuedRecording() async throws {
@@ -202,7 +267,7 @@ final class AppRecordingSaveQueueTests: XCTestCase {
                 completions.append(completion)
                 return nil
             },
-            recordingSaveFailurePrompt: { _, _ in
+            recordingRecoveryPrompt: { _, _ in
                 failurePromptCalled = true
                 return false // Discard Recording
             }
@@ -261,12 +326,12 @@ final class AppRecordingSaveQueueTests: XCTestCase {
         coordinator.presentSavePanel(for: active)
         coordinator.presentSavePanel(for: queued)
         coordinator.presentSavePanel(for: symlinkQueued)
-        XCTAssertEqual(coordinator.pendingRecordingSaveCount, 2)
+        XCTAssertEqual(coordinator.pendingSaveCount, 2)
 
         coordinator.cleanupPendingRecordingSavesOnTerminate()
 
         XCTAssertNil(coordinator.activeRecordingSave)
-        XCTAssertEqual(coordinator.pendingRecordingSaveCount, 0)
+        XCTAssertEqual(coordinator.pendingSaveCount, 0)
         XCTAssertFalse(FileManager.default.fileExists(atPath: active.fileURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: queued.fileURL.path))
         XCTAssertEqual(try Data(contentsOf: victim), Data("SAFE".utf8))

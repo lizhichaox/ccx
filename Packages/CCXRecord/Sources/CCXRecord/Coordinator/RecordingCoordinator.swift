@@ -51,8 +51,8 @@ public final class RecordingCoordinator {
     ///
     /// While in flight, the session stays active with the completed control panel temporarily hidden
     /// and duplicate actions ignored. Invoke the completion closure on `@MainActor` with `true` once
-    /// the save is confirmed/handed off (tearing down the session with `.cancelled` and
-    /// `deleteStagedFile: false` so `result.fileURL` stays intact without re-triggering `.save`),
+    /// the file is saved or explicitly discarded (tearing down the session with `.cancelled` and
+    /// `deleteStagedFile: false` to avoid another deletion or a second `.save` outcome),
     /// or `false` if the user cancels the save dialog (restoring the completed HUD with
     /// `result.fileURL` preserved). When `nil`, Save As falls back to legacy `.save(result)` output.
     public var onRequestSavePanel: ((RecordingResult, @escaping @MainActor (Bool) -> Void) -> Void)?
@@ -466,7 +466,7 @@ public final class RecordingCoordinator {
             borderPanel?.orderOut(nil)
             controlPanel?.setTemporarilyHidden(true)
             controlPanel?.orderOut(nil)
-            requestSavePanel(result) { [weak self] didSave in
+            requestSavePanel(result) { [weak self] didFinish in
                 guard let self,
                       self.isSessionActive,
                       self.sessionGeneration == generation,
@@ -476,7 +476,7 @@ public final class RecordingCoordinator {
                     return
                 }
                 self.isSavePanelInFlight = false
-                if didSave {
+                if didFinish {
                     self.tearDown(outcome: .cancelled, deleteStagedFile: false)
                 } else {
                     if !self.isBorderHiddenForDisconnectedDisplay {
