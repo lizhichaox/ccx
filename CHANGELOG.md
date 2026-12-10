@@ -2,6 +2,14 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.13.2] - 2026-12-10
+
+### Fixed
+
+- Switching from an annotated snip to Scroll Capture, recording, or a delayed snip now shows the discard prompt on the selected display. Cancel keeps the annotations. Pressing the global Snip shortcut again exits an interactive capture even if its overlay lost keyboard focus.
+- Scroll Capture now joins frames inside their overlap to prevent bottom floating controls from repeating. It preserves rows when scrolling from dense text into whitespace and when neighboring rows in a low-contrast photo look nearly identical.
+- Screenshot overlays yield to open dialogs and recover after a screen capture timeout. Cancelling a recording save retry returns to the completed recording. When there is no recording HUD, CCX asks before discarding the file.
+
 ## [0.13.1] - 2026-12-08
 
 ### Improved

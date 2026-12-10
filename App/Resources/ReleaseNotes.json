@@ -1,6 +1,51 @@
 {
   "entries": [
     {
+      "version": "0.13.2",
+      "date": "2026-12-10",
+      "summary": {
+        "en": "Fixes for stuck captures, scroll capture seams, and recording saves",
+        "zhHans": "修复截屏无法退出、长截图拼接漏行和录屏保存问题"
+      },
+      "sections": [
+        {
+          "kind": "fixed",
+          "items": [
+            {
+              "title": {
+                "en": "Switching from mosaic to Scroll Capture",
+                "zhHans": "从马赛克切换到长截屏"
+              },
+              "detail": {
+                "en": "The discard prompt stays on the display with the selection. Cancel keeps your edits. Press the global Snip shortcut again to exit an interactive snip or scroll capture.",
+                "zhHans": "丢弃标注的确认框会显示在选区所在的屏幕上。取消可保留标注，再按一次全局截屏快捷键可退出当前截屏或长截屏。"
+              }
+            },
+            {
+              "title": {
+                "en": "Scroll capture seams and missing rows",
+                "zhHans": "长截图中的悬浮按钮重影和正文缺行"
+              },
+              "detail": {
+                "en": "Bottom floating controls no longer repeat along the image. Stitching preserves rows when scrolling from text into empty space or across low-contrast photos.",
+                "zhHans": "修复了页面底部悬浮按钮沿长图重复出现的问题，也修复了从密集文字滚入留白区域、或拼接低对比度照片时可能漏掉像素行的问题。"
+              }
+            },
+            {
+              "title": {
+                "en": "Capture startup and recording saves",
+                "zhHans": "截图启动与录屏保存"
+              },
+              "detail": {
+                "en": "Snips yield to open dialogs and recover when screen capture times out. If saving a recording fails, cancelling the retry returns to the completed recording. Standalone saves ask before discarding the only copy.",
+                "zhHans": "截图会避开当前对话框，取屏超时后可以重新开始。录屏另存失败后取消重试，可返回已完成的录屏；没有录屏控制栏时，丢弃前会再次确认。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.13.1",
       "date": "2026-12-08",
       "summary": {
