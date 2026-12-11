@@ -2,9 +2,11 @@ import Foundation
 
 /// Enforces strict HTTPS host and path allowlisting for GitHub Releases metadata and downloads.
 public enum AppUpdateURLPolicy {
-    public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/lizhichaox/ccx/releases/latest")!
-    public static let releasesPageURL = URL(string: "https://github.com/lizhichaox/ccx/releases/latest")!
-    public static let releasesIndexURL = URL(string: "https://github.com/lizhichaox/ccx/releases")!
+    // The bridge build still starts at the current owner. Switch this only after the transfer.
+    private static let primaryRepository = "lizhichaox/ccx"
+    public static let latestReleaseAPIURL = URL(string: "https://api.github.com/repos/\(primaryRepository)/releases/latest")!
+    public static let releasesPageURL = URL(string: "https://github.com/\(primaryRepository)/releases/latest")!
+    public static let releasesIndexURL = URL(string: "https://github.com/\(primaryRepository)/releases")!
 
     private static let allowedExactHosts: Set<String> = [
         "github.com",
@@ -14,12 +16,16 @@ public enum AppUpdateURLPolicy {
         "github-releases.githubusercontent.com",
     ]
 
-    private static let allowedGitHubAPIPrefix = "/repos/lizhichaox/ccx/"
-    private static let allowedGitHubReleasePrefix = "/lizhichaox/ccx/releases/"
+    private static let repositories = ["lizhichaox/ccx", "gh-csteix/ccx"]
+    // An API redirect may use the stable numeric repository ID. Only permit the latest release.
+    private static let latestReleasePaths = Set(
+        repositories.map { "/repos/\($0)/releases/latest" } + ["/repositories/1467289876/releases/latest"]
+    )
+    private static let releasePrefixes = repositories.map { "/\($0)/releases/" }
 
     /// Returns `true` only for credential-free `https://` URLs targeting exact official GitHub
     /// release hosts with safe, non-empty, traversal-free, control-character-free paths.
-    /// Requests to `api.github.com` are additionally restricted strictly under `/repos/lizhichaox/ccx/`.
+    /// Only the CCX latest-release endpoint is permitted on the API host.
     public static func isAllowedDownloadURL(_ url: URL) -> Bool {
         let rawString = url.absoluteString
         guard !rawString.contains("\\"),
@@ -62,16 +68,12 @@ public enum AppUpdateURLPolicy {
         }
 
         if host == "api.github.com" {
-            return hasScopedPrefix(
-                allowedGitHubAPIPrefix,
-                decodedPath: decodedPath,
-                standardizedPath: standardizedPath
-            )
+            return decodedPath == standardizedPath && latestReleasePaths.contains(decodedPath.lowercased())
         }
         return true
     }
 
-    /// Returns `true` only for `https://api.github.com/repos/lizhichaox/ccx/...` URLs with safe paths.
+    /// Returns `true` only for an approved CCX metadata URL on the GitHub API host.
     public static func isAllowedGitHubAPIURL(_ url: URL) -> Bool {
         guard isAllowedDownloadURL(url),
               url.host?.lowercased() == "api.github.com"
@@ -82,7 +84,7 @@ public enum AppUpdateURLPolicy {
     }
 
     /// Returns `true` only when `url` passes `isAllowedDownloadURL`, scopes `github.com` paths strictly
-    /// under `/lizhichaox/ccx/releases/`, ensures `*.githubusercontent.com` asset URLs have safe
+    /// to CCX releases under either owner, ensures `*.githubusercontent.com` asset URLs have safe
     /// non-empty HTTPS paths, and excludes `api.github.com` for release pages and asset downloads.
     public static func isAllowedRepoReleaseURL(_ url: URL, requireGitHubHost: Bool) -> Bool {
         guard isAllowedDownloadURL(url),
@@ -91,11 +93,9 @@ public enum AppUpdateURLPolicy {
             return false
         }
         if host == "github.com" {
-            return hasScopedPrefix(
-                allowedGitHubReleasePrefix,
-                decodedPath: url.path,
-                standardizedPath: url.standardized.path
-            )
+            return releasePrefixes.contains {
+                hasScopedPrefix($0, decodedPath: url.path, standardizedPath: url.standardized.path)
+            }
         }
         if requireGitHubHost || host == "api.github.com" {
             return false
