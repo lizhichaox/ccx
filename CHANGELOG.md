@@ -2,6 +2,13 @@
 
 All notable changes to **CCX (Control · Command · X)** are documented in this file.
 
+## [0.13.3] - 2026-12-12
+
+### Improved
+
+- In-app updates now recognize CCX releases at both `lizhichaox/ccx` and `gh-csteix/ccx`, including GitHub redirects to the same repository ID. Manifest signature, archive, and Developer ID checks remain in place.
+- Install this version before the repository moves. If an earlier version cannot check for updates after the move, download the latest universal DMG from the [CCX releases page](https://github.com/lizhichaox/ccx/releases/latest), quit CCX, and replace the app in Applications.
+
 ## [0.13.2] - 2026-12-10
 
 ### Fixed

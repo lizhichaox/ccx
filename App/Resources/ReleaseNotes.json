@@ -1,6 +1,31 @@
 {
   "entries": [
     {
+      "version": "0.13.3",
+      "date": "2026-12-12",
+      "summary": {
+        "en": "Update support for CCX’s new GitHub address",
+        "zhHans": "应用内更新兼容新的 GitHub 地址"
+      },
+      "sections": [
+        {
+          "kind": "improved",
+          "items": [
+            {
+              "title": {
+                "en": "In-app updates after the repository move",
+                "zhHans": "仓库迁移后仍可在应用内更新"
+              },
+              "detail": {
+                "en": "CCX recognizes releases from both lizhichaox/ccx and gh-csteix/ccx. It continues to verify the signed checksums and the app’s Developer ID before installation.",
+                "zhHans": "CCX 可识别 lizhichaox/ccx 和 gh-csteix/ccx 两个地址的发布版本。安装前仍会验证校验清单的签名、文件校验值和应用的开发者签名。"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.13.2",
       "date": "2026-12-10",
       "summary": {
